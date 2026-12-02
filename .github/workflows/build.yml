@@ -119,7 +119,7 @@ jobs:
       - name: Download previous signed viewer for comparison
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release download v0.1.0-preview.2 --pattern CommaMirror.apk --dir previous
+        run: gh release download v0.1.0-preview.3 --pattern CommaMirror.apk --dir previous
       - uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools emulator system-images;android-29;default;x86_64'
@@ -198,9 +198,9 @@ jobs:
 
             This prerelease contains the Comma Mirror Android viewer and Manager/USB installation packages for parked evaluation. The viewer is intended to display the final ZoomPilot render while parked.
 
-            The sender installer migrates managed preview.2 installations and prints the private LAN address. Browser and Android viewers share the latest image without viewer credentials. The project-signed APK upgrades preview.2. Upgrading directly from preview.1 may require removing the previous app first.
+            The sender installer migrates managed preview.2 installations and prints the private LAN address. Browser and Android viewers share the latest image without viewer credentials. The APK uses the existing project signing key. Upgrading directly from preview.1 may require removing the previous app first.
 
-            The optional signed launcher mod targets the installed viewer and requires compatible HMG-API 1.1.0 or later. Follow the installation guide for the launcher and parked diagnostic checks.
+            The optional signed launcher mod only registers a tile for the installed viewer. It requires compatible HMG-API 1.1.0 or later. Follow the installation guide for the launcher and parked diagnostic checks.
 
             ## Hardware Acceptance: Pending
 

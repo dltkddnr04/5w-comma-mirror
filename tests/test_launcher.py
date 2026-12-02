@@ -13,14 +13,13 @@ class LauncherModTest(unittest.TestCase):
     def setUp(self):
         self.mod = json.loads((MOD_DIR / "mod.json").read_text(encoding="utf-8"))
 
-    def test_manifest_is_a_guarded_launcher_only_mod(self):
+    def test_manifest_is_a_launcher_only_mod_with_strict_schema(self):
         self.assertEqual(self.mod["id"], "comma-mirror")
+        self.assertEqual(self.mod["version"], "0.1.1")
         self.assertEqual(self.mod["hmgapi"], ">=1.1.0")
         self.assertEqual(set(self.mod), {
             "id", "name", "version", "hmgapi", "description", "provides",
-            "not_while_driving",
         })
-        self.assertEqual(self.mod["not_while_driving"], [PACKAGE])
         self.assertEqual(set(self.mod["provides"]), {"launcher"})
         self.assertEqual(self.mod["provides"]["launcher"], [{
             "id": "comma-mirror",

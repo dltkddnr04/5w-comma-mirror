@@ -19,7 +19,7 @@ Perform these checks while parked on the specific Gen5W firmware and comma four 
 - Use a high-speed camera encompassing both screens or an equivalent calibrated procedure to compare end-to-end latency with the 100 ms target. Record median and tail latency along with the test conditions.
 - Compare CPU and GPU utilization, framebuffer memory traffic where measurable, network throughput, temperature, inference cadence and UI frame time with mirroring disabled and enabled. Verify that ZoomPilot's existing inference and rendering cadence is preserved.
 - The current preview caps capture at 5 FPS. Record 20 FPS as an achieved result only after reaching it in a sustained test on the target hardware.
-- Demonstrate stock rear camera and OEM alerts preempt the app, and that the firmware's motion restrictions remain in force. The manual park confirmation is a user acknowledgement.
+- Demonstrate stock rear camera and OEM alerts preempt the app, and that the firmware's motion restrictions remain in force.
 - Run the packaged uninstaller and confirm the service stays disabled after reboot, managed credentials are removed, the renderer bytes and ownership are restored, and ZoomPilot starts normally.
 
 Hardware Acceptance is pending physical testing.

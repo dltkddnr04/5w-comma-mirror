@@ -161,7 +161,7 @@ def main():
         subprocess.run(("adb", "install", "-r", str(previous_apk)), check=True, timeout=60)
         launch()
         time.sleep(2)
-        (evidence / "preview-2.png").write_bytes(screenshot())
+        (evidence / "preview-3.png").write_bytes(screenshot())
         adb("shell", "am", "force-stop", APP)
 
     subprocess.run(("adb", "install", "-r", "out/CommaMirror.apk"), check=True, timeout=60)
@@ -174,14 +174,14 @@ def main():
         set_field("server_port", str(port))
         tap_id("save_settings")
         png = wait_color(True, 160 / 90)
-        (evidence / "preview-3-video.png").write_bytes(png)
+        (evidence / "preview-4-video.png").write_bytes(png)
         adb("shell", "am", "force-stop", APP)
         launch()
         wait_color(True, 160 / 90)
     wait_color(False)
     with mock_stream(jpeg(240, 80), port):
         png = wait_color(True, 3)
-        (evidence / "preview-3-wide.png").write_bytes(png)
+        (evidence / "preview-4-wide.png").write_bytes(png)
     print("Emulator persisted and autoconnected, preserved two aspect ratios, cleared stale output and recovered after sender restart")
 
 
