@@ -27,8 +27,17 @@ def dump_ui():
 
 
 def tap_id(name):
-    node = next(node for node in dump_ui().iter("node")
-                if node.get("resource-id", "").endswith(":id/" + name))
+    deadline = time.monotonic() + 18
+    while time.monotonic() < deadline:
+        root = dump_ui()
+        node = next((item for item in root.iter("node")
+                     if item.get("resource-id", "").endswith(":id/" + name)), None)
+        if node is not None:
+            break
+        time.sleep(0.2)
+    else:
+        print(ET.tostring(root, encoding="unicode"))
+        raise AssertionError(f"Android control unavailable: {name}")
     x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.attrib["bounds"]))
     adb("shell", "input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2))
 
@@ -115,7 +124,10 @@ def jpeg(width, height):
 
 
 def launch():
-    adb("shell", "am", "start", "-n", f"{APP}/com.nemesis.viewer.MainActivity")
+    result = adb("shell", "am", "start", "-W", "-n", f"{APP}/com.nemesis.viewer.MainActivity")
+    print(result.decode(errors="replace").strip(), flush=True)
+    if b"Error:" in result:
+        raise AssertionError("Android activity could not be started")
 
 
 def set_field(name, value):
@@ -129,10 +141,10 @@ def set_field(name, value):
 def main():
     evidence = Path("emulator-evidence")
     evidence.mkdir(exist_ok=True)
-    adb("shell", "wm", "size", "720x1280")
+    adb("shell", "wm", "size", "1280x720")
     adb("shell", "wm", "density", "160")
     adb("shell", "settings", "put", "system", "accelerometer_rotation", "0")
-    adb("shell", "settings", "put", "system", "user_rotation", "1")
+    adb("shell", "settings", "put", "system", "user_rotation", "0")
 
     previous_apk = Path("previous/CommaMirror.apk")
     if previous_apk.is_file():
@@ -147,6 +159,7 @@ def main():
         adb("reverse", f"tcp:{port}", f"tcp:{port}")
         launch()
         time.sleep(2)
+        (evidence / "preview-3-startup.png").write_bytes(screenshot())
         tap_id("open_settings")
         set_field("server_host", "127.0.0.1")
         set_field("server_port", str(port))
@@ -164,4 +177,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        print(adb("logcat", "-b", "crash", "-d", "-t", "80").decode(errors="replace"), flush=True)
+        raise
