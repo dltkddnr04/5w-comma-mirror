@@ -16,4 +16,4 @@ Download the preview artifact from the [successful build run](https://github.com
 4. Enter the viewer token and confirm the vehicle is parked. Select **Connect** to discover the sender when the address is blank. If discovery times out, enter the sender's private IPv4 address and port manually. Android Back returns from the viewer.
 5. To remove the app, select its row in **My Packages** and tap **Uninstall**.
 
-The archive contains the ordinary Android viewer and package descriptors. The preview uses a debug APK. Plan on uninstalling one preview before installing another if they carry different signing keys.
+The archive contains the ordinary Android viewer and package descriptors. Distribution builds use the pinned project key. The first project-signed package may require uninstalling the previously published v0.1.0-preview.1 before reinstalling. See [signing migration](signing.md#migration-from-v010-preview1).

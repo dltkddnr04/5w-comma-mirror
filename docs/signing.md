@@ -1,0 +1,52 @@
+# Android release signing
+
+Distribution APKs use the project's RSA-3072 key. Local release builds and trusted GitHub Actions builds use the same key and check the APK's signer against the committed public certificate fingerprint. The APK must support Signature Scheme v1 for Android API 19.
+
+## Certificate
+
+The SHA-256 fingerprint is `e432234fbeec48a539c39bc7071c7d077f0e897e73e4bfa0b324dd0a03b5302e`. The build reads it from [android/release-cert-sha256.txt](../android/release-cert-sha256.txt).
+
+## Local release builds
+
+Use JDK 17 and the Android SDK with platform 35 and Build Tools 35.0.0. Keep `secrets/comma-mirror-release.jks` and the credentials file `secrets/signing.env` under the ignored `secrets/` directory. The directory should have mode `0700` and both files mode `0600`.
+
+The credentials file exports `ANDROID_SIGNING_STORE_PASSWORD`, `ANDROID_SIGNING_KEY_ALIAS` and `ANDROID_SIGNING_KEY_PASSWORD`. Load it in a subshell so the values remain scoped to that build. Set `ANDROID_SIGNING_KEYSTORE` only to use an alternate path to the same key.
+
+```bash
+(
+    . ./secrets/signing.env
+    bash scripts/build_preview_apk.sh
+    python3 scripts/package.py android/app/build/sdk-preview/CommaMirror.apk
+)
+```
+
+The build fails if credentials or the keystore are missing, the signer differs from the pinned certificate, or v1 verification fails. The Gradle debug build is for local development.
+
+## GitHub Actions
+
+Use repository Actions Secrets named `ANDROID_SIGNING_KEYSTORE_BASE64`, `ANDROID_SIGNING_STORE_PASSWORD`, `ANDROID_SIGNING_KEY_ALIAS` and `ANDROID_SIGNING_KEY_PASSWORD`. Base64-encode the keystore file and provide it on standard input to `gh secret set`. Provide the remaining values on standard input as well. Keep shell tracing disabled when handling these values. Base64 is an encoding and the encoded key needs the same protection as the original file.
+
+Trusted builds restore the keystore into the runner's temporary directory for the signing step and remove it on exit. Pull requests run checks without the project key. Tag builds package the verified APK. Uploads contain the APK, package archives, sender bundle and checksum manifest.
+
+## Key generation, backup and recovery
+
+Initial provisioning was performed once with JDK `keytool -genkeypair`, a JKS keystore, `-keyalg RSA -keysize 3072 -sigalg SHA256withRSA -validity 10950`, and separate randomly generated store and key passwords. The provisioning command supplied passwords through `-storepass:env` and `-keypass:env`. It exported the public certificate with `keytool -exportcert` and calculated the SHA-256 fingerprint of the DER bytes.
+
+Store an encrypted backup of the JKS in restricted team storage and keep the alias and both passwords in an approved password manager. Verify recovery by restoring the backups to a private location, loading the recovered credentials, and comparing the public certificate with the committed fingerprint:
+
+```bash
+(
+    set -o pipefail
+    . ./secrets/signing.env
+    keytool -exportcert -storetype JKS \
+        -keystore secrets/comma-mirror-release.jks \
+        -storepass:env ANDROID_SIGNING_STORE_PASSWORD \
+        -alias "$ANDROID_SIGNING_KEY_ALIAS" | shasum -a 256
+)
+```
+
+After recovery, re-register the same four repository secrets if needed and build a signed APK to verify access to the private key. Use this key for subsequent releases. A replacement key changes the APK signing identity and can require a new install. Stop release work and recover the original backup if the key is unavailable.
+
+## Migration from v0.1.0-preview.1
+
+The published `v0.1.0-preview.1` used a build-generated preview key. Moving to the persistent project certificate may require removing the old app through NEMESIS Manager and reinstalling the new package. Record any connection settings you need before removal.

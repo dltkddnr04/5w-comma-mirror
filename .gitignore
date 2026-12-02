@@ -4,3 +4,7 @@ __pycache__/
 build/
 local.properties
 out/
+/secrets/
+*.jks
+*.keystore
+*.p12

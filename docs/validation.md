@@ -4,7 +4,7 @@
 
 Review the GitHub Actions run for the tested commit. The workflow runs Python syntax, unit, protocol and installer checks, builds the APK with the Android SDK and runs Android API lint. It verifies the APK signature for Android API 19, verifies both ZIP layouts and uploads their checksums. The emulator check uses the actual HTTP sender with a synthetic JPEG to test visible frames, stale-frame removal and recovery.
 
-Preview APKs are debug signed. For a distributable upgrade path, sign builds with a stable project key and verify uninstall/reinstall behavior. A tagged build creates a GitHub prerelease.
+Distribution APKs use the pinned project certificate. CI verifies API 19 and v1 signatures before packaging. A tagged build creates a GitHub prerelease. The first project-signed build may require uninstalling the build-generated-key v0.1.0-preview.1 APK. See [signing and recovery](signing.md).
 
 ## Hardware Acceptance
 

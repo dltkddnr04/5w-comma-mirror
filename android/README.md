@@ -10,7 +10,7 @@ Requirements: JDK 17, Gradle 8.9, and Android SDK Platform 35.
 gradle -p android assembleDebug
 ```
 
-The APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`.
+The development APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`. Use the [project signing procedure](../docs/signing.md) for local distribution builds.
 
 Application ID: `io.github.dltkddnr04.commamirror`
 Launcher activity: `com.nemesis.viewer.MainActivity`
