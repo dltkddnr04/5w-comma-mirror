@@ -23,11 +23,17 @@ HOOK_RELATIVE = Path("openpilot/system/ui/lib/zoompilot_capture.py")
 MARKER = "# ZOOMPILOT_CAPTURE_HOOK"
 CALL = (
   "        try:\n"
-  "          _zoompilot_capture(rl.cpu.screen())  # ZOOMPILOT_CAPTURE_HOOK\n"
+  "          if _zoompilot_capture is not None:\n"
+  "            _zoompilot_capture(rl.cpu.screen)  # ZOOMPILOT_CAPTURE_HOOK\n"
   "        except Exception:\n"
   "          pass  # Optional capture cannot interrupt rendering.\n"
 )
-IMPORT = "from .zoompilot_capture import capture as _zoompilot_capture  # ZOOMPILOT_CAPTURE_HOOK\n"
+IMPORT = (
+  "try:  # ZOOMPILOT_CAPTURE_HOOK\n"
+  "  from .zoompilot_capture import capture as _zoompilot_capture\n"
+  "except Exception:\n"
+  "  _zoompilot_capture = None\n"
+)
 
 
 def blob_sha(data: bytes) -> str:

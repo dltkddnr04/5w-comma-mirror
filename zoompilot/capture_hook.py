@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 
 
 def _capture_settings() -> tuple[str, str]:
-  """Read persistent user config at import time; renderer calls do no I/O."""
+  """Read persistent user config from the background worker."""
   url = os.environ.get("ZOOMPILOT_CAPTURE_URL", "")
   token = os.environ.get("ZOOMPILOT_CAPTURE_TOKEN", "")
   if url and token:
@@ -32,7 +32,8 @@ def _capture_settings() -> tuple[str, str]:
   )).expanduser()
   try:
     metadata = config_path.lstat()
-    if not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & 0o077:
+    if (not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & 0o077
+        or metadata.st_uid != os.getuid() or metadata.st_size > 4096):
       return url.rstrip("/"), token
     config = json.loads(config_path.read_text(encoding="utf-8"))
     if not isinstance(config, dict):
@@ -113,7 +114,7 @@ def _check_interest(now: float) -> bool:
     interested = False
     if status == 200:
       value = json.loads(payload.decode("utf-8"))
-      interested = value.get("interested") is True
+      interested = isinstance(value, dict) and value.get("interested") is True
   except (OSError, ValueError, http.client.HTTPException):
     interested = False
   with _lock:
@@ -121,7 +122,7 @@ def _check_interest(now: float) -> bool:
     return _interested
 
 
-def capture(screen) -> None:
+def capture(read_screen) -> None:
   """Queue the latest screen only while an authenticated client is waiting."""
   global _worker_started, _last_capture_time
   if not _worker_started:
@@ -140,6 +141,7 @@ def capture(screen) -> None:
     return
   try:
     # raylib's CPU framebuffer is mutable and reused by the next frame.
+    screen = read_screen()
     height, width = screen.shape[:2]
     if width < 1 or height < 1 or width > _MAX_WIDTH or height > _MAX_HEIGHT or width * height > _MAX_PIXELS:
       return
