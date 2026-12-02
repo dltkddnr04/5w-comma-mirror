@@ -1,0 +1,14 @@
+# Compatibility
+
+| Upstream | Ref examined | Evidence |
+| --- | --- | --- |
+| ZoomPilot stable branch | [62258a0d7ca1cbcf2267013bf2f77319fddb3ba0](https://github.com/zoompilot/zoompilot/commit/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0) | The [application render loop](https://github.com/zoompilot/zoompilot/blob/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0/openpilot/system/ui/lib/application.py) draws the widget stack in Python/Raylib and exposes a CPU screen buffer through `rl.cpu.screen()`. The existing `RECORD` option sends the buffer through a queue to FFmpeg and writes MP4. |
+| ZoomPilot development head | [9597764bc3083546b1c5c103b20f8cc57cb60838](https://github.com/zoompilot/zoompilot/commit/9597764bc3083546b1c5c103b20f8cc57cb60838) | Recorded for tracking. Compatibility must be established per source revision. |
+| NEMESIS 1.16.9 | [809e966ecdda4d6483ed8188fa80e84a95a5e458](https://github.com/xwtk/hmg_nemesis/commit/809e966ecdda4d6483ed8188fa80e84a95a5e458) | The [package spec](https://github.com/xwtk/hmg_nemesis/blob/809e966ecdda4d6483ed8188fa80e84a95a5e458/05-Packages.md) shows descriptor 1.1, APK app entries, USB install and ordinary Manager launch/removal. It references KitKat for the documented unit. |
+| Comma4-UI-Streamer | [4cd44f05083df45eee18c39af0d895329b07758a](https://github.com/peterclampton/Comma4-UI-Streamer/commit/4cd44f05083df45eee18c39af0d895329b07758a) | Uses Raylib texture readback and Pillow JPEG on the render callback, keeps a latest JPEG, and exposes browser/MJPEG, snapshot and telemetry endpoints. Installer modifies application and launch environment and reapplies its patch at boot. Its regex expects a render texture member absent in the examined ZoomPilot source. The documented 20 FPS patch default is a target, with no benchmark found. MIT source was consulted for comparison. |
+
+[comma four specifications](https://www.comma.ai/shop/comma-four) identify Snapdragon 845 MAX and Wi-Fi. The [AGNOS builder](https://github.com/commaai/agnos-builder) identifies AGNOS as Ubuntu-based and lists comma four support. Confirm the installed AGNOS release, Python environment, active display backend, CPU buffer layout and actual capture resolution on the test device.
+
+Android API 19 is a provisional compatibility floor based on the NEMESIS documentation. Gen5W firmware variants, codec enumeration, H.264 profiles and sustained decoding throughput remain unmeasured. NEMESIS package compatibility metadata uses `any` because an exact vehicle/firmware allowlist has yet to be measured. The supported test configuration is already-installed NEMESIS 1.16.9 on an Android-based Gen5W.
+
+Verify that the stock AP allows IP traffic between the AVNT and comma four and whether it forwards discovery datagrams. The AP name alone gives no evidence of routing or isolation.

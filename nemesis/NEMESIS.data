@@ -1,0 +1,14 @@
+[nemesis]
+version=1.1
+id=comma.mirror
+name=5W Comma Mirror
+type=application
+package-version=0.1.0
+short-desc=Read-only parked mirroring test
+os=any
+models=any
+
+[app.0]
+kind=apk
+path=app/CommaMirror.apk
+package=io.github.dltkddnr04.commamirror
