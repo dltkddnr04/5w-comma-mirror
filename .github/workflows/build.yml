@@ -91,4 +91,43 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
-        run: gh release create "$RELEASE_TAG" --verify-tag --prerelease --generate-notes out/*
+        run: |
+          set -euo pipefail
+          cd out
+
+          expected_files=$(printf '%s\n' \
+            CommaMirror.apk \
+            comma.mirror.zip \
+            comma.mirror-usb.zip \
+            comma-mirror-sender.tar.gz \
+            SHA256SUMS | sort)
+          actual_files=$(find . -maxdepth 1 -type f -printf '%f\n' | sort)
+          test "$actual_files" = "$expected_files"
+
+          expected_checksum_files=$(printf '%s\n' \
+            CommaMirror.apk \
+            comma.mirror.zip \
+            comma.mirror-usb.zip \
+            comma-mirror-sender.tar.gz | sort)
+          actual_checksum_files=$(awk '{print $2}' SHA256SUMS | sort)
+          test "$actual_checksum_files" = "$expected_checksum_files"
+          sha256sum --check SHA256SUMS
+
+          gh release create "$RELEASE_TAG" \
+            --verify-tag \
+            --prerelease \
+            --generate-notes \
+            --notes '## Parked-testing preview
+
+            This prerelease contains the Comma Mirror Android viewer and Manager/USB installation packages for parked evaluation. The viewer is intended to display the final ZoomPilot render while parked.
+
+            ## Hardware Acceptance: Pending
+
+            Physical parked testing remains pending on the named devices, including OEM UI priority checks and rollback. This software release does not claim hardware acceptance.
+
+            SHA256SUMS verifies the four downloadable files.' \
+            CommaMirror.apk \
+            comma.mirror.zip \
+            comma.mirror-usb.zip \
+            comma-mirror-sender.tar.gz \
+            SHA256SUMS
