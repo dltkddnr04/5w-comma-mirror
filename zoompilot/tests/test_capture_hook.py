@@ -1,0 +1,193 @@
+import copy
+import io
+import json
+import queue
+import sys
+import time
+import types
+import unittest
+from contextlib import redirect_stdout
+from unittest.mock import Mock, patch
+
+from zoompilot import capture_hook
+
+
+class SyntheticArray:
+    def __init__(self, rows, dtype=None):
+        self.rows = rows
+        self.shape = (len(rows), len(rows[0]), 4)
+        self.ndim = 3
+        self.dtype = dtype if dtype is not None else "uint8"
+
+    def copy(self):
+        return SyntheticArray(copy.deepcopy(self.rows), self.dtype)
+
+    def flipped(self):
+        return SyntheticArray(list(reversed(self.rows)), self.dtype)
+
+    def __getitem__(self, key):
+        # The hook's `[..., :3]` removes alpha after vertical orientation.
+        if key == (..., slice(None, 3)):
+            return [
+                [pixel[:3] for pixel in row]
+                for row in self.rows
+            ]
+        raise AssertionError(f"unexpected synthetic array index: {key!r}")
+
+
+class SyntheticFrameTests(unittest.TestCase):
+    def setUp(self):
+        self.metrics = copy.deepcopy(capture_hook._DIAGNOSTICS)
+        self.error_print_state = (capture_hook._last_error_print_time, capture_hook._last_printed_error)
+
+    def tearDown(self):
+        capture_hook._DIAGNOSTICS.clear()
+        capture_hook._DIAGNOSTICS.update(self.metrics)
+        capture_hook._last_error_print_time, capture_hook._last_printed_error = self.error_print_state
+
+    def test_rgba_orientation_and_jpeg_worker_path(self):
+        test_case = self
+        expected_rgb = [
+            [[0, 0, 0], [0, 255, 0]],
+            [[0, 0, 255], [255, 255, 255]],
+        ]
+        bottom_up = SyntheticArray([
+            [[0, 0, 255, 255], [255, 255, 255, 255]],
+            [[0, 0, 0, 255], [0, 255, 0, 255]],
+        ])
+        fake_numpy = types.ModuleType("numpy")
+        fake_numpy.uint8 = "uint8"
+        fake_numpy.asarray = lambda value: value
+        fake_numpy.flipud = lambda value: value.flipped()
+
+        class FakeImage:
+            @staticmethod
+            def fromarray(rgb, mode):
+                test_case.assertEqual(mode, "RGB")
+                test_case.assertEqual(rgb, expected_rgb)
+                return FakeImage()
+
+            def save(self, output, format, quality, optimize):
+                test_case.assertEqual((format, quality, optimize), ("JPEG", 82, False))
+                output.write(b"\xff\xd8synthetic-jpeg\xff\xd9")
+
+        fake_pil = types.ModuleType("PIL")
+        fake_pil.Image = FakeImage
+        before = capture_hook._diagnostic_snapshot()
+        with patch.dict(sys.modules, {"numpy": fake_numpy, "PIL": fake_pil}):
+            jpeg = capture_hook._encode_frame(bottom_up)
+        self.assertEqual(jpeg, b"\xff\xd8synthetic-jpeg\xff\xd9")
+        after = capture_hook._diagnostic_snapshot()
+        self.assertEqual(after["encoded"], before["encoded"] + 1)
+        self.assertEqual(after["jpeg_bytes"], len(jpeg))
+
+    def test_capture_only_reads_while_interest_is_active(self):
+        screen = SyntheticArray([[[0, 0, 0, 255]]])
+        frames = queue.Queue(maxsize=1)
+        with patch.object(capture_hook, "_frames", frames), \
+             patch.object(capture_hook, "_worker_started", True), \
+             patch.object(capture_hook, "_interested", False):
+            reader = Mock()
+            capture_hook.capture(reader)
+            reader.assert_not_called()
+
+        with patch.object(capture_hook, "_frames", frames), \
+             patch.object(capture_hook, "_worker_started", True), \
+             patch.object(capture_hook, "_interested", True), \
+             patch.object(capture_hook, "_last_capture_time", 0.0):
+            capture_hook.capture(lambda: screen)
+        self.assertEqual(frames.get_nowait().rows, screen.rows)
+        after = capture_hook._diagnostic_snapshot()
+        self.assertGreaterEqual(after["calls"], self.metrics["calls"] + 2)
+        self.assertGreaterEqual(after["captures"], self.metrics["captures"] + 1)
+
+    def test_screen_read_failure_is_counted_and_contained(self):
+        with patch.object(capture_hook, "_worker_started", True), \
+             patch.object(capture_hook, "_interested", True), \
+             patch.object(capture_hook, "_last_capture_time", 0.0), \
+             redirect_stdout(io.StringIO()):
+            capture_hook.capture(Mock(side_effect=RuntimeError("sensitive detail")))
+        after = capture_hook._diagnostic_snapshot()
+        self.assertEqual(after["capture_errors"], self.metrics["capture_errors"] + 1)
+        self.assertEqual(after["error_code"], "screen_read")
+
+    def test_bad_frame_dtype_or_layout_is_rejected(self):
+        frames = queue.Queue(maxsize=1)
+        invalid_frames = [
+            SyntheticArray([[[0, 0, 0, 255]]], dtype="float32"),
+            SyntheticArray([[[0, 0, 0, 255]]]),
+        ]
+        invalid_frames[1].shape = (1, 1, 3)
+        with patch.object(capture_hook, "_frames", frames), \
+             patch.object(capture_hook, "_worker_started", True), \
+             patch.object(capture_hook, "_interested", True), \
+             patch.object(capture_hook, "_last_capture_time", 0.0), \
+             patch.object(capture_hook, "_MIN_CAPTURE_INTERVAL_SECONDS", 0.0), \
+             redirect_stdout(io.StringIO()):
+            for frame in invalid_frames:
+                capture_hook.capture(lambda frame=frame: frame)
+        after = capture_hook._diagnostic_snapshot()
+        self.assertEqual(after["capture_errors"], self.metrics["capture_errors"] + 2)
+        self.assertEqual(after["error_code"], "frame_layout")
+        self.assertTrue(frames.empty())
+
+    def test_encoder_failure_is_counted_and_redacted(self):
+        fake_numpy = types.ModuleType("numpy")
+        fake_numpy.uint8 = "uint8"
+        fake_numpy.asarray = lambda value: value
+        fake_numpy.flipud = lambda value: value.flipped()
+
+        class BrokenImage:
+            @staticmethod
+            def fromarray(_rgb, mode):
+                return BrokenImage()
+
+            def save(self, *_args, **_kwargs):
+                raise RuntimeError("private encoder stack detail")
+
+        fake_pil = types.ModuleType("PIL")
+        fake_pil.Image = BrokenImage
+        frame = SyntheticArray([[[0, 0, 0, 255]]])
+        with patch.dict(sys.modules, {"numpy": fake_numpy, "PIL": fake_pil}), \
+             redirect_stdout(io.StringIO()) as output:
+            with self.assertRaises(RuntimeError):
+                capture_hook._encode_frame(frame)
+        after = capture_hook._diagnostic_snapshot()
+        self.assertEqual(after["encode_errors"], self.metrics["encode_errors"] + 1)
+        self.assertEqual(after["error_code"], "encoder")
+        self.assertNotIn("private encoder stack detail", output.getvalue())
+
+    def test_idle_callback_budget_does_not_read_screen(self):
+        reader = Mock()
+        with patch.object(capture_hook, "_worker_started", True), \
+             patch.object(capture_hook, "_interested", False):
+            started = time.perf_counter()
+            for _ in range(1000):
+                capture_hook.capture(reader)
+            elapsed = time.perf_counter() - started
+        reader.assert_not_called()
+        self.assertLess(elapsed, 0.25)
+
+    def test_diagnostic_payload_is_fixed_and_redacted(self):
+        snapshot = capture_hook._diagnostic_snapshot()
+        self.assertEqual(snapshot["version"], 1)
+        self.assertEqual(set(snapshot), set(capture_hook._DIAGNOSTICS))
+        serialized = str(snapshot).lower()
+        for private_field in ("token", "password", "traceback", "path", "url"):
+            self.assertNotIn(private_field, serialized)
+
+    def test_diagnostics_publish_is_bounded_and_uses_publisher_route(self):
+        with patch.object(capture_hook, "_request", return_value=(204, b"")) as request, \
+             patch.object(capture_hook, "_last_diagnostic_time", 0.0):
+            capture_hook._publish_diagnostics(time.monotonic())
+        args, kwargs = request.call_args
+        self.assertEqual(args, ("/v1/capture/diagnostics",))
+        self.assertEqual(kwargs["method"], "POST")
+        self.assertEqual(kwargs["content_type"], "application/json")
+        body = kwargs["body"]
+        self.assertLessEqual(len(body), 4096)
+        self.assertEqual(set(json.loads(body)), set(capture_hook._DIAGNOSTICS))
+
+
+if __name__ == "__main__":
+    unittest.main()

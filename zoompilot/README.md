@@ -50,6 +50,15 @@ interface, while this hook only talks to the loopback publisher. Frame
 dimensions are capped at 3840×2160 and 8,294,400 pixels, and capture is capped
 at five frames per second while a viewer is active.
 
+The worker posts a fixed, redacted v1 diagnostics snapshot to the authenticated
+loopback publisher at `POST /v1/capture/diagnostics` every five seconds. It
+contains bounded counters for helper loads/calls, interest checks, captures,
+queue drops, encoding and uploads; recent copy/interest/encode/upload timings;
+frame dimensions, JPEG size and capture FPS; and a fixed error code. It never
+includes the token, URL, file paths, exception text or traceback. Errors are
+also written to the sender service log as a rate-limited enum-only line. The
+renderer callback does no logging, HTTP, configuration reads or JPEG work.
+
 To revert:
 
 ```sh
@@ -64,5 +73,7 @@ it never waits for encoding or network I/O, and hook exceptions are contained
 before returning to the UI loop. Pillow and NumPy must be available in the
 OpenPilot UI environment for JPEG uploads. The pinned source documents that the
 CPU screen rows are bottom-up; the encoder flips them for normal image display.
+The pinned recorder reads this screen as four-channel RGBA (`-pix_fmt rgba`);
+the hook rejects other dtypes/layouts and removes alpha only after flipping.
 
 The packaged installer automates initial provisioning and registers a dedicated sender service. It uses `/data/5w-comma-mirror/capture.json` for persistent configuration on AGNOS. The helper checks that location before falling back to the private per-user file. An explicit `ZOOMPILOT_CAPTURE_CONFIG` path overrides both locations. See the [installation guide](../docs/installation.md) for the normal setup, diagnostics and removal commands.
