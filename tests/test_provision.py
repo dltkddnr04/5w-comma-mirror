@@ -1,6 +1,10 @@
 import os
+import json
+import pwd
+import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,13 +19,15 @@ class FakeRunner:
 
     def __init__(self, *, fail_start=False):
         self.calls = []
-        self.fail_start = fail_start
+        self.start_failures_remaining = 1 if fail_start else 0
 
     def __call__(self, args, **kwargs):
         args = list(args)
         self.calls.append(args)
         if args[0] == "systemctl":
-            failed = self.fail_start and args[1:3] == ["enable", "--now"]
+            failed = args[1:3] == ["enable", "--now"] and self.start_failures_remaining > 0
+            if failed:
+                self.start_failures_remaining -= 1
             return subprocess.CompletedProcess(args, 1 if failed else 0,
                                                stdout="", stderr="simulated start failure" if failed else "")
         if args[0] == str(provision.sys.executable) and args[1].endswith("install_capture.py"):
@@ -63,6 +69,24 @@ class ProvisionTests(unittest.TestCase):
         self.user_home.mkdir()
         self.ui_uid = os.getuid()
         self.runner = FakeRunner()
+        self.preview2_sources = {
+            "__init__.py": b'"""Preview.2 comma sender."""\n',
+            "frame_sender.py": b"PREVIEW2_SENDER = True\n",
+            "discovery.py": b"PREVIEW2_DISCOVERY = True\n",
+        }
+        self.preview2_blobs = mock.patch.dict(
+            provision_system.PREVIEW2_MODULE_BLOBS,
+            {name: provision._git_blob_sha(data) for name, data in self.preview2_sources.items()},
+            clear=True,
+        )
+        self.preview2_blobs.start()
+        self.addCleanup(self.preview2_blobs.stop)
+        self.preview2_capture_helper = subprocess.run(
+            ["git", "show", "v0.1.0-preview.2:zoompilot/capture_hook.py"],
+            check=True, capture_output=True,
+        ).stdout
+        self.assertEqual(provision._git_blob_sha(self.preview2_capture_helper),
+                         provision_system.PREVIEW2_CAPTURE_HELPER_BLOB)
 
         self.system_patches = [
             mock.patch.object(provision_system, "get_ui_user", return_value=("comma", self.ui_uid, self.user_home)),
@@ -75,12 +99,82 @@ class ProvisionTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def install(self, runner=None, ready=True):
+    def install(self, runner=None, ready=True, *, interface=None, viewer_host=None):
         return provision.install(
             self.root, runner=runner or self.runner, state_dir=self.state,
             unit_dir=self.unit_dir, ui_user=("comma", self.ui_uid, self.user_home),
-            readiness_check=lambda _address, _publisher: ready,
+            interface=interface, viewer_host=viewer_host,
+            readiness_check=lambda _address: ready,
         )
+
+    def make_preview2_install(self, state_mode, *, interface="wlan0", viewer_host=None):
+        """Create the preview.2 v1 state shape with its original two-token env."""
+        capture_installer.install(self.root)
+        helper = self.root / capture_installer.HOOK_RELATIVE
+        helper.write_bytes(self.preview2_capture_helper)
+        self.state.mkdir(mode=state_mode)
+        self.state.chmod(state_mode)
+        package = self.state / provision.PACKAGE_DIR
+        package.mkdir(mode=0o755)
+        for name, contents in self.preview2_sources.items():
+            (package / name).write_bytes(contents)
+            (package / name).chmod(0o644)
+        (self.state / provision.ENV_FILE).write_text(
+            "COMMA_VIEWER_TOKEN=preview2-viewer-token\n"
+            "COMMA_PUBLISHER_TOKEN=preview2-publisher-token\n"
+        )
+        (self.state / provision.ENV_FILE).chmod(0o600)
+        (self.state / provision.CAPTURE_FILE).write_bytes(
+            provision._capture_config("preview2-publisher-token")
+        )
+        (self.state / provision.CAPTURE_FILE).chmod(0o600)
+        legacy_manifest = {
+            "version": 1,
+            "openpilot_root": str(self.root.resolve()),
+            "unit_path": str(self.unit),
+            "user": "comma",
+            "uid": self.ui_uid,
+            "interface": interface,
+            "viewer_host": viewer_host,
+            "viewer_token": "preview2-viewer-token",
+            "publisher_token": "preview2-publisher-token",
+        }
+        (self.state / provision.MANIFEST).write_text(
+            json.dumps(legacy_manifest, sort_keys=True, separators=(",", ":")) + "\n"
+        )
+        (self.state / provision.MANIFEST).chmod(0o600)
+        old_unit = provision_system.sender_unit_text_preview2(
+            python=str(Path(provision.sys.executable)), user="comma", state_dir=self.state,
+            interface=interface, viewer_host=viewer_host,
+        )
+        self.unit.write_text(old_unit)
+        self.unit.chmod(0o644)
+
+    @staticmethod
+    def snapshot_tree(*roots):
+        snapshot = {}
+        for root in roots:
+            if not root.exists():
+                snapshot[root] = None
+                continue
+            paths = [root, *sorted(root.rglob("*"))]
+            for path in paths:
+                metadata = path.lstat()
+                snapshot[path] = (
+                    metadata.st_mode & 0o777,
+                    metadata.st_uid,
+                    metadata.st_gid,
+                    path.read_bytes() if path.is_file() and not path.is_symlink() else None,
+                    path.is_symlink(),
+                    os.readlink(path) if path.is_symlink() else None,
+                )
+        return snapshot
+
+    def assert_snapshot_equal(self, expected):
+        # Rebuild each expected root recursively, including absent roots.
+        roots = {path for path in expected if path in (self.state, self.unit, self.root)}
+        actual = self.snapshot_tree(*roots)
+        self.assertEqual(actual, expected)
 
     def test_preflight_conflict_refuses_without_mutations(self):
         self.unit.write_bytes(b"administrator-owned unit\n")
@@ -107,7 +201,9 @@ class ProvisionTests(unittest.TestCase):
         state_manifest = (self.state / provision.MANIFEST).read_bytes()
         second = self.install()
         env = (self.state / provision.ENV_FILE).read_text()
-        self.assertEqual(first["viewer_token"], second["viewer_token"])
+        self.assertNotIn("viewer_token", first)
+        self.assertNotIn("viewer_token", second)
+        self.assertEqual(first["address"], second["address"])
         self.assertEqual(first["address"], "192.168.1.9")
         self.assertIn("COMMA_PUBLISHER_TOKEN=existing-publisher-token\n", env)
         self.assertEqual((self.state / provision.CAPTURE_FILE).read_bytes(), provision._capture_config("existing-publisher-token"))
@@ -142,7 +238,7 @@ class ProvisionTests(unittest.TestCase):
         self.assertEqual(result["hook"], "verified")
         self.assertEqual(result["endpoint"], "192.168.1.9:8765")
         self.assertEqual(result["publisher"], "ready")
-        self.assertNotIn(installed["viewer_token"], str(result))
+        self.assertNotIn("viewer_token", installed)
 
     def test_service_start_failure_rolls_back_all_managed_changes(self):
         self.unit_dir.joinpath("unrelated.service").write_bytes(b"leave this alone\n")
@@ -183,6 +279,86 @@ class ProvisionTests(unittest.TestCase):
         self.assertEqual(capture_path.read_bytes(), original_capture)
         self.assertEqual(unrelated.read_bytes(), unrelated_bytes)
         self.assertEqual(unrelated.stat().st_mode & 0o777, unrelated_mode)
+
+    def test_preview2_install_migrates_both_root_modes_and_bind_modes(self):
+        cases = (
+            (0o711, "wlan0", None),
+            (0o755, "", "192.168.1.45"),
+        )
+        for state_mode, interface, viewer_host in cases:
+            with self.subTest(state_mode=oct(state_mode), viewer_host=viewer_host):
+                self.make_preview2_install(state_mode, interface=interface, viewer_host=viewer_host)
+                result = self.install(interface=interface, viewer_host=viewer_host)
+                manifest = json.loads((self.state / provision.MANIFEST).read_text())
+                env = (self.state / provision.ENV_FILE).read_text()
+                self.assertEqual(self.state.stat().st_mode & 0o777, 0o755)
+                self.assertEqual(manifest["version"], 2)
+                self.assertNotIn("viewer_token", manifest)
+                self.assertEqual(manifest["publisher_token"], "preview2-publisher-token")
+                self.assertEqual(
+                    (self.root / capture_installer.HOOK_RELATIVE).read_bytes(),
+                    capture_installer.hook_path().read_bytes(),
+                )
+                self.assertNotIn("COMMA_VIEWER_TOKEN", env)
+                self.assertIn("COMMA_PUBLISHER_TOKEN=preview2-publisher-token\n", env)
+                self.assertNotIn("viewer_token", result)
+                self.assertEqual(manifest["interface"], interface)
+                self.assertEqual(manifest["viewer_host"], viewer_host)
+                if viewer_host:
+                    self.assertIn("--viewer-host 192.168.1.45", self.unit.read_text())
+                else:
+                    self.assertIn("--viewer-interface wlan0", self.unit.read_text())
+                provision.uninstall(
+                    runner=self.runner, openpilot_root=self.root, state_dir=self.state,
+                    unit_dir=self.unit_dir,
+                )
+                self.assertEqual(self.renderer.read_bytes(), self.pristine)
+
+    def test_preview2_migration_failure_restores_every_file_and_mode(self):
+        self.make_preview2_install(0o755, interface="", viewer_host="192.168.1.45")
+        before = self.snapshot_tree(self.state, self.unit, self.root)
+        failing_runner = FakeRunner(fail_start=True)
+        with mock.patch.object(provision, "_wait_for_preview2_sender", return_value=True):
+            with self.assertRaisesRegex(provision.ProvisionError, "service start failed"):
+                self.install(failing_runner, interface="", viewer_host="192.168.1.45")
+        self.assert_snapshot_equal(before)
+        self.assertEqual(
+            (self.root / capture_installer.HOOK_RELATIVE).read_bytes(),
+            self.preview2_capture_helper,
+        )
+        self.assertIn(["systemctl", "enable", "--now", provision.UNIT_NAME], failing_runner.calls)
+        self.assertGreaterEqual(
+            sum(call == ["systemctl", "enable", "--now", provision.UNIT_NAME] for call in failing_runner.calls),
+            2,
+            "rollback should restart the preview.2 service after restoring its files",
+        )
+
+    @unittest.skipUnless(sys.platform == "linux", "the deployed sender import runs on Linux")
+    def test_staged_sender_imports_as_unprivileged_user(self):
+        if os.geteuid() != 0:
+            self.skipTest("CI runs this permission check under sudo")
+        try:
+            nobody = pwd.getpwnam("nobody")
+        except KeyError:
+            self.skipTest("no nobody account is available")
+        if not shutil.which("runuser"):
+            self.skipTest("runuser is unavailable")
+        self.base.chmod(0o755)
+        provision.install(
+            self.root, runner=self.runner, state_dir=self.state, unit_dir=self.unit_dir,
+            ui_user=(nobody.pw_name, nobody.pw_uid, self.user_home),
+            readiness_check=lambda _address: True,
+        )
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(self.state)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        script = "import comma.frame_sender; assert hasattr(comma.frame_sender, 'ViewerServer')"
+        command = ["runuser", "-u", nobody.pw_name, "--", sys.executable, "-B", "-c", script]
+        self.state.chmod(0o711)
+        denied = subprocess.run(command, env=env, cwd=self.base, capture_output=True, text=True)
+        self.assertNotEqual(denied.returncode, 0, "0711 root-owned staging must not expose module names")
+        self.state.chmod(0o755)
+        subprocess.run(command, check=True, env=env, cwd=self.base, capture_output=True, text=True)
 
 
 class ProvisionSystemTests(unittest.TestCase):

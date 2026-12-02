@@ -29,6 +29,12 @@ DEFAULT_OPENPILOT_ROOTS = (
     Path("/data/zoompilot"),
 )
 AGNOS_PYTHON = Path("/usr/local/venv/bin/python")
+PREVIEW2_MODULE_BLOBS = {
+    "__init__.py": "5aa6818b14cfcf00933e784015c992732a7b7cc7",
+    "discovery.py": "6103cad51a04e4744c170e0c2e379cf8a1b27eb5",
+    "frame_sender.py": "e3c660bbedb368f28b71971662ac004803e59a82",
+}
+PREVIEW2_CAPTURE_HELPER_BLOB = "3bf5e6f36c68204b4c5d4b67f257d7d37dcb37c4"
 
 
 def _run(args: list[str], *, timeout: float = 5.0) -> subprocess.CompletedProcess[str] | None:
@@ -352,6 +358,57 @@ def sender_unit_text(
             host_ip = ipaddress.IPv4Address(viewer_host)
         except ipaddress.AddressValueError as exc:
             raise ValueError("fixed viewer host must be a private IPv4 address") from exc
+        if not any(host_ip in ipaddress.IPv4Network(network) for network in (
+            "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+        )):
+            raise ValueError("fixed viewer host must be an RFC1918 IPv4 address")
+    address = ["--viewer-host", viewer_host] if viewer_host else ["--viewer-interface", interface]
+    args = [python, "-m", "comma.frame_sender", *address, "--discovery"]
+    exec_start = " ".join(shlex.quote(arg) for arg in args)
+    return (
+        "[Unit]\n"
+        "Description=5W Comma Mirror frame sender\n"
+        "Wants=network-online.target\n"
+        "After=network-online.target boot.service comma.service\n"
+        "\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"User={user}\n"
+        f"WorkingDirectory={state_dir}\n"
+        f"Environment=PYTHONPATH={state_dir}\n"
+        "Environment=PYTHONDONTWRITEBYTECODE=1\n"
+        f"EnvironmentFile={state_dir}/secrets.env\n"
+        f"ExecStart={exec_start}\n"
+        "Restart=on-failure\n"
+        "RestartSec=3\n"
+        "NoNewPrivileges=true\n"
+        "PrivateTmp=true\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
+    )
+
+
+def sender_unit_text_preview2(
+    *,
+    python: str,
+    user: str,
+    state_dir: Path,
+    interface: str,
+    viewer_host: str | None = None,
+) -> str:
+    """Render the exact preview.2 unit for safe migration/rollback checks."""
+    if not Path(python).is_absolute():
+        raise ValueError("sender Python executable must be an absolute path")
+    if not user or any(char in user for char in "\n\r"):
+        raise ValueError("sender account must be a non-empty single-line username")
+    state_dir = Path(state_dir).resolve()
+    if viewer_host and interface:
+        raise ValueError("choose either a Wi-Fi interface or a fixed viewer host")
+    if not interface and not viewer_host:
+        raise ValueError("a Wi-Fi interface or fixed private viewer host is required")
+    if viewer_host:
+        host_ip = ipaddress.IPv4Address(viewer_host)
         if not any(host_ip in ipaddress.IPv4Network(network) for network in (
             "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
         )):
