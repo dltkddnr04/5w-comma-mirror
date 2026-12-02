@@ -37,6 +37,10 @@ class InstallerTests(unittest.TestCase):
       installer.install(root)
       helper = root / installer.HOOK_RELATIVE
       self.assertTrue(helper.exists())
+      installed = renderer.read_bytes()
+      installer.install(root)
+      self.assertEqual(renderer.read_bytes(), installed)
+      installer.uninstall(root)
       installer.uninstall(root)
       self.assertEqual(renderer.read_bytes(), self.pristine)
       self.assertFalse(helper.exists())

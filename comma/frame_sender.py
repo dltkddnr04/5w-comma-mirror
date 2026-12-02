@@ -158,10 +158,6 @@ def make_viewer_handler(frames: LatestFrame, token: str):
             if not self._authorized():
                 self._reply(401)
                 return
-            if self.path == "/v1/capture/interest":
-                body = json.dumps({"interested": frames.interested()}).encode("ascii")
-                self._reply(200, body, "application/json")
-                return
             if self.path != "/v1/frame":
                 self._reply(404)
                 return

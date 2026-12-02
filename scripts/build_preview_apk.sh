@@ -7,7 +7,7 @@ tools="$sdk/build-tools/35.0.0"
 platform="$sdk/platforms/android-35/android.jar"
 project=android/app/src/main
 build=android/app/build/sdk-preview
-mkdir -p "$build"/{generated,classes,dex,lint/src}
+mkdir -p "$build"/{generated,classes,dex,lint/src,lint/bin/classes}
 cp -R "$project/java/." "$build/lint/src/"
 cp -R "$project/res" "$build/lint/"
 python3 - "$project/AndroidManifest.xml" "$build/lint/AndroidManifest.xml" <<'PY'
@@ -46,4 +46,5 @@ fi
     --ks-key-alias preview --v1-signing-enabled true --min-sdk-version 19 \
     --out "$build/CommaMirror.apk" "$build/aligned.apk"
 lint_tool=$(find "$sdk/cmdline-tools" -path '*/bin/lint' | sort | tail -1)
+cp -R "$build/classes/." "$build/lint/bin/classes/"
 "$lint_tool" --check NewApi,InlinedApi --exitcode "$build/lint"

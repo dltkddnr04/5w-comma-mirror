@@ -38,7 +38,7 @@ public final class MainActivity extends Activity {
     private static final long EMPTY_BACKOFF_MS = 200L;
     private static final long ERROR_BACKOFF_MS = 500L;
     private static final long STALE_AFTER_MS = 1500L;
-    private static final String DEFAULT_HOST = "10.0.2.2"; // Android emulator host loopback alias.
+    private static final long DISCOVERY_RETRY_MS = 5000L;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService network = Executors.newSingleThreadExecutor();
@@ -63,6 +63,7 @@ public final class MainActivity extends Activity {
     private boolean connected;
     private boolean resumed;
     private long generation;
+    private long nextDiscoveryAt;
     private long lastSequence;
     private String streamEpoch;
     private long lastFrameAt;
@@ -142,7 +143,7 @@ public final class MainActivity extends Activity {
         discoverButton = new Button(this);
         discoverButton.setId(R.id.discover_server);
         discoverButton.setText("Discover server");
-        discoverButton.setOnClickListener(v -> discoverServer());
+        discoverButton.setOnClickListener(v -> discoverServer(false));
         settings.addView(discoverButton, new LinearLayout.LayoutParams(-1, dp(42)));
         fullscreenButton = new Button(this);
         fullscreenButton.setId(R.id.fullscreen_toggle);
@@ -251,12 +252,12 @@ public final class MainActivity extends Activity {
 
     private void loadSettings() {
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-        hostInput.setText(prefs.getString("host", DEFAULT_HOST));
-        portInput.setText(prefs.getString("port", "8080"));
+        hostInput.setText(prefs.getString("host", ""));
+        portInput.setText(prefs.getString("port", "8765"));
         tokenInput.setText(prefs.getString("token", ""));
     }
 
-    private void discoverServer() {
+    private void discoverServer(boolean connectAfter) {
         if (connected || discovering) return;
         String token = tokenInput.getText().toString().trim();
         if (token.isEmpty()) {
@@ -279,6 +280,7 @@ public final class MainActivity extends Activity {
                 discovering = false;
                 connectButton.setEnabled(true);
                 discoverButton.setEnabled(!connected);
+                if (!resumed || !token.equals(tokenInput.getText().toString().trim())) return;
                 if (found == null) {
                     setDiagnostic(failure == null
                             ? "No server found · enter private IPv4 and port manually"
@@ -289,6 +291,7 @@ public final class MainActivity extends Activity {
                 portInput.setText(Integer.toString(found.port));
                 saveSettings(false);
                 setDiagnostic("Discovered " + found.host + ":" + found.port + " · settings saved");
+                if (connectAfter && parkedCheck.isChecked()) toggleConnection();
             });
         });
     }
@@ -308,16 +311,18 @@ public final class MainActivity extends Activity {
             return;
         }
         if (!parkedCheck.isChecked()) {
-            setDiagnostic("Confirm the vehicle is parked before connecting");
-            clearFrame("No frame available");
+            clearFrame("Confirm the vehicle is parked before connecting");
+            return;
+        }
+        if (hostInput.getText().toString().trim().isEmpty()) {
+            discoverServer(true);
             return;
         }
         final Config config;
         try {
             config = readConfig();
         } catch (IllegalArgumentException error) {
-            setDiagnostic(error.getMessage());
-            clearFrame("No frame available");
+            clearFrame(error.getMessage());
             return;
         }
         saveSettings(false);
@@ -332,6 +337,7 @@ public final class MainActivity extends Activity {
         totalFrameBytes = 0;
         emptyResponses = 0;
         networkErrors = 0;
+        nextDiscoveryAt = 0;
         connectButton.setText("Disconnect");
         discoverButton.setEnabled(false);
         setDiagnostic("Connecting to " + config.host + ":" + config.port);
@@ -372,14 +378,34 @@ public final class MainActivity extends Activity {
     private void requestFrame(long requestGeneration, Config config) {
         if (!connected || !resumed || requestGeneration != generation) return;
         final long requestStartedAt = android.os.SystemClock.uptimeMillis();
+        final boolean canDiscover = requestStartedAt >= nextDiscoveryAt && !config.host.equals("127.0.0.1");
+        final long sequenceBefore = lastSequence;
+        final String epochBefore = streamEpoch;
         network.execute(() -> {
-            final FrameResult result = fetch(config, lastSequence);
+            final FrameResult result = fetch(config, sequenceBefore, epochBefore);
+            Discovery.Result candidate = null;
+            final boolean discover = canDiscover && result.transportFailure;
+            if (discover) {
+                try { candidate = Discovery.discover(config.token); }
+                catch (Exception ignored) { }
+            }
+            final Discovery.Result found = candidate;
             main.post(() -> {
                 if (!connected || !resumed || requestGeneration != generation) {
                     if (result.bitmap != null) result.bitmap.recycle();
                     return;
                 }
                 handleResult(result, requestGeneration);
+                if (discover) nextDiscoveryAt = android.os.SystemClock.uptimeMillis() + DISCOVERY_RETRY_MS;
+                if (found != null && (!found.host.equals(config.host) || found.port != config.port)) {
+                    hostInput.setText(found.host);
+                    portInput.setText(Integer.toString(found.port));
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                            .putString("host", found.host).putString("port", Integer.toString(found.port)).apply();
+                    setDiagnostic("Reconnecting to discovered address " + found.host);
+                    requestFrame(requestGeneration, new Config(found.host, found.port, config.token));
+                    return;
+                }
                 long elapsed = android.os.SystemClock.uptimeMillis() - requestStartedAt;
                 long delay = result.bitmap != null ? Math.max(0L, FRAME_POLL_MS - elapsed)
                         : (result.unavailable ? EMPTY_BACKOFF_MS : ERROR_BACKOFF_MS);
@@ -388,7 +414,7 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private FrameResult fetch(Config config, long sequenceBefore) {
+    private FrameResult fetch(Config config, long sequenceBefore, String epochBefore) {
         HttpURLConnection connection = null;
         try {
             URL url = new URL("http://" + config.host + ":" + config.port + "/v1/frame");
@@ -412,7 +438,7 @@ public final class MainActivity extends Activity {
             if (sequence <= 0) return FrameResult.error("Frame sequence must be positive");
             String epoch = connection.getHeaderField("X-Frame-Epoch");
             if (epoch != null) epoch = epoch.trim();
-            boolean newEpoch = epoch != null && !epoch.isEmpty() && !epoch.equals(streamEpoch);
+            boolean newEpoch = epoch != null && !epoch.isEmpty() && !epoch.equals(epochBefore);
             if (!newEpoch && sequence <= sequenceBefore) return FrameResult.error("Stale frame sequence " + sequence);
             if (newEpoch) sequenceBefore = 0;
             int length = connection.getContentLength();
@@ -430,7 +456,7 @@ public final class MainActivity extends Activity {
             return FrameResult.frame(bitmap, sequence, bytes.length, epoch);
         } catch (Exception e) {
             String message = e.getMessage();
-            return FrameResult.error(message == null ? e.getClass().getSimpleName() : message);
+            return FrameResult.transportError(message == null ? e.getClass().getSimpleName() : message);
         } finally {
             if (connection != null) connection.disconnect();
         }
@@ -502,6 +528,7 @@ public final class MainActivity extends Activity {
 
     private void stopConnection(String message) {
         connected = false;
+        parkedCheck.setChecked(false);
         fullscreenButton.setEnabled(false);
         setFullscreen(false);
         generation++;
@@ -567,15 +594,17 @@ public final class MainActivity extends Activity {
 
     private static final class FrameResult {
         final Bitmap bitmap; final long sequence; final int bytes; final String message;
-        final String epoch; final boolean unavailable;
-        private FrameResult(Bitmap bitmap, long sequence, int bytes, String message, String epoch, boolean unavailable) {
+        final String epoch; final boolean unavailable; final boolean transportFailure;
+        private FrameResult(Bitmap bitmap, long sequence, int bytes, String message, String epoch, boolean unavailable, boolean transportFailure) {
             this.bitmap = bitmap; this.sequence = sequence; this.bytes = bytes;
             this.message = message; this.epoch = epoch; this.unavailable = unavailable;
+            this.transportFailure = transportFailure;
         }
         static FrameResult frame(Bitmap bitmap, long sequence, int bytes, String epoch) {
-            return new FrameResult(bitmap, sequence, bytes, null, epoch, false);
+            return new FrameResult(bitmap, sequence, bytes, null, epoch, false, false);
         }
-        static FrameResult unavailable(String message) { return new FrameResult(null, 0, 0, message, null, true); }
-        static FrameResult error(String message) { return new FrameResult(null, 0, 0, "Frame unavailable: " + message, null, false); }
+        static FrameResult unavailable(String message) { return new FrameResult(null, 0, 0, message, null, true, false); }
+        static FrameResult error(String message) { return new FrameResult(null, 0, 0, "Frame unavailable: " + message, null, false, false); }
+        static FrameResult transportError(String message) { return new FrameResult(null, 0, 0, "Connection error: " + message, null, false, true); }
     }
 }

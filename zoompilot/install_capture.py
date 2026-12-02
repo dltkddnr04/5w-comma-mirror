@@ -81,12 +81,19 @@ def install(root: Path) -> None:
   if renderer.is_symlink():
     raise ValueError(f"refusing install through renderer symlink: {renderer}")
   source = renderer.read_bytes()
+  helper_bytes = hook_path().read_bytes()
+  # Repeating the same install must never create another hook or overwrite edits.
+  pristine = source.replace(CALL.encode(), b"", 1).replace(IMPORT.encode(), b"", 1)
+  if (pristine != source and blob_sha(pristine) == UPSTREAM_BLOB
+      and source == modified_source(pristine) and not helper.is_symlink()
+      and helper.is_file() and helper.read_bytes() == helper_bytes):
+    print("Capture hook already installed")
+    return
   if blob_sha(source) != UPSTREAM_BLOB:
     raise ValueError(f"refusing install: {renderer} is not pinned upstream blob {UPSTREAM_BLOB}")
   if helper.exists():
     raise ValueError(f"refusing install: helper already exists: {helper}")
   updated = modified_source(source)
-  helper_bytes = hook_path().read_bytes()
   # Establish ownership of the helper path before replacing renderer source.
   with helper.open("xb") as output:
     output.write(helper_bytes)
@@ -106,6 +113,9 @@ def uninstall(root: Path) -> None:
   if renderer.is_symlink() or helper.is_symlink():
     raise ValueError("refusing uninstall through symlinks")
   source = renderer.read_bytes()
+  if blob_sha(source) == UPSTREAM_BLOB and not helper.exists():
+    print("Capture hook already absent")
+    return
   pristine = source.decode("utf-8")
   if pristine.count(CALL) != 1 or pristine.count(IMPORT) != 1:
     raise ValueError("refusing uninstall: renderer hook is missing or was edited")
