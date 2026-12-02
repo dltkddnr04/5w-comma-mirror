@@ -48,15 +48,16 @@ def replace_if_unchanged(path: Path, expected: bytes, updated: bytes) -> None:
   """Atomically replace one regular file only if it still has expected bytes."""
   if path.is_symlink() or not path.is_file():
     raise ValueError(f"refusing to replace non-regular file: {path}")
+  original = path.stat()
   fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.zoompilot-", dir=path.parent)
   temporary = Path(temporary_name)
   try:
     with os.fdopen(fd, "wb") as output:
       output.write(updated)
       output.flush()
+      preserve_metadata(output.fileno(), original)
       os.fsync(output.fileno())
-    os.chmod(temporary, stat.S_IMODE(path.stat().st_mode))
-    if path.read_bytes() != expected:
+    if path.is_symlink() or not os.path.samestat(original, path.stat()) or path.read_bytes() != expected:
       raise ValueError(f"refusing to replace file changed during operation: {path}")
     os.replace(temporary, path)
   finally:
@@ -64,6 +65,13 @@ def replace_if_unchanged(path: Path, expected: bytes, updated: bytes) -> None:
       temporary.unlink()
     except FileNotFoundError:
       pass
+
+
+def preserve_metadata(fd: int, original: os.stat_result) -> None:
+  current = os.fstat(fd)
+  if (current.st_uid, current.st_gid) != (original.st_uid, original.st_gid):
+    os.fchown(fd, original.st_uid, original.st_gid)
+  os.fchmod(fd, stat.S_IMODE(original.st_mode))
 
 
 def modified_source(pristine: bytes) -> bytes:
@@ -102,7 +110,16 @@ def install(root: Path) -> None:
   updated = modified_source(source)
   # Establish ownership of the helper path before replacing renderer source.
   with helper.open("xb") as output:
-    output.write(helper_bytes)
+    created = os.fstat(output.fileno())
+    try:
+      output.write(helper_bytes)
+      output.flush()
+      preserve_metadata(output.fileno(), renderer.stat())
+      os.fsync(output.fileno())
+    except Exception:
+      if not helper.is_symlink() and os.path.samestat(created, helper.stat()):
+        helper.unlink()
+      raise
   try:
     replace_if_unchanged(renderer, source, updated)
   except Exception:

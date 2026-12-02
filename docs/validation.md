@@ -11,6 +11,7 @@ Distribution APKs use the pinned project certificate. CI verifies API 19 and v1 
 Perform these checks while parked on the specific Gen5W firmware and comma four build. Record the AGNOS release, ZoomPilot SHA, NEMESIS version, Android API level, firmware ID and advertised codec profiles.
 
 - Confirm the stock AP permits receiver-to-sender traffic. Test discovery, manual addressing and recovery after an IP change.
+- On supported AGNOS, run the packaged installer and verify sender startup, the reported Wi-Fi address and token reuse after a repeated install. Reboot while parked and verify the service and capture are available without running setup again.
 - Install, launch and uninstall through NEMESIS Manager. Confirm backing out returns to stock UI.
 - Compare the original and receiver display side by side through settings, pop-ups and display sleep. Verify bounds, pixel orientation and aspect ratio.
 - Interrupt Wi-Fi, stop capture and stop the sender separately. Check that the latest visible frame clears and recovery does not reuse a cached frame.
@@ -19,6 +20,6 @@ Perform these checks while parked on the specific Gen5W firmware and comma four 
 - Compare CPU and GPU utilization, framebuffer memory traffic where measurable, network throughput, temperature, inference cadence and UI frame time with mirroring disabled and enabled. Verify that ZoomPilot's existing inference and rendering cadence is preserved.
 - The current preview caps capture at 5 FPS. Record 20 FPS as an achieved result only after reaching it in a sustained test on the target hardware.
 - Demonstrate stock rear camera and OEM alerts preempt the app, and that the firmware's motion restrictions remain in force. The manual park confirmation is a user acknowledgement.
-- Remove the sender and confirm exact restoration of the original capture file and normal ZoomPilot startup.
+- Run the packaged uninstaller and confirm the service stays disabled after reboot, managed credentials are removed, the renderer bytes and ownership are restored, and ZoomPilot starts normally.
 
 Hardware Acceptance is pending physical testing.

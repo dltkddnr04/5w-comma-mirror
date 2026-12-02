@@ -2,9 +2,26 @@
 
 ## Comma four test setup
 
-Extract `comma-mirror-sender.tar.gz` into a directory owned by the AGNOS user running the UI. Follow the [capture installer guide](../zoompilot/README.md) for the exact supported renderer, environment dependencies, private configuration file and rollback. Perform this setup with the device and vehicle parked.
+Join the comma four to the vehicle's private Wi-Fi while parked. Download and extract `comma-mirror-sender.tar.gz` from the [GitHub releases](https://github.com/dltkddnr04/5w-comma-mirror/releases). From the extracted directory, run:
 
-Provision two different random tokens. Supply the viewer and publisher tokens through `COMMA_VIEWER_TOKEN` and `COMMA_PUBLISHER_TOKEN` in the sender process environment. Set the private capture configuration to the publisher token and port 8766. Start `python3 -m comma.frame_sender --viewer-interface <wifi-interface> --discovery` from the unpacked directory. Discover the actual interface name on the sender during setup. Use `--viewer-host <comma-private-ip>` in place of `--viewer-interface` for a fixed address. The app's connection form takes the viewer token and defaults to port 8765. The source bundle can run directly with Python. Automatic AGNOS boot/service provisioning remains pending.
+```sh
+sudo ./comma/install.sh
+```
+
+The installer identifies the ZoomPilot checkout, checks the pinned renderer and Python dependencies, selects the addressed Wi-Fi interface, writes a private capture configuration under `/data/5w-comma-mirror`, and enables and starts the dedicated sender service. Installation prints the viewer token and address to enter on Gen5W. Keep that output private. After installing, reboot the comma four while parked to load the renderer hook. The service is enabled for subsequent boots.
+
+The installer refuses unsupported renderers, conflicting files and ambiguous Wi-Fi interfaces. Use `--openpilot-root /path/to/openpilot` or `--interface wlan0` to disambiguate a known installation. Revert a previous manual renderer patch with its own installer first. Installation checks dependencies already available on the device. The pinned AGNOS boot script mounts `/home` on a volatile overlay, so provisioning state and capture settings live under `/data`. [AGNOS boot source](https://github.com/commaai/agnos-builder/blob/80a7ead0292c317c3df7e8eceb94e87dfafbad05/userspace/root/usr/comma/boot.sh)
+
+On verified AGNOS ext4, setup and removal temporarily follow the AGNOS package helper's root remount pattern to write or remove the dedicated unit and enablement link, then restore the original mount state. Unsupported mounts cause setup to stop. The installer changes only its own unit, managed data and the pinned ZoomPilot capture hook. [AGNOS package setup source](https://github.com/commaai/agnos-builder/blob/80a7ead0292c317c3df7e8eceb94e87dfafbad05/userspace/root/usr/comma/apt_setup.sh)
+
+Use the same extracted bundle for diagnostics and removal:
+
+```sh
+sudo ./comma/status.sh
+sudo ./comma/uninstall.sh
+```
+
+Status checks the installation and service without printing tokens. Uninstall stops and disables the service, removes its managed files, and restores the pinned renderer bytes. Reboot while parked to unload the running capture helper. See the [capture installer guide](../zoompilot/README.md) for the source-compatibility gate.
 
 ## Gen5W
 

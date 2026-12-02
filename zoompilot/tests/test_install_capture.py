@@ -34,15 +34,21 @@ class InstallerTests(unittest.TestCase):
       renderer = root / installer.RENDERER_RELATIVE
       renderer.parent.mkdir(parents=True)
       renderer.write_bytes(self.pristine)
+      renderer.chmod(0o640)
+      owner = (renderer.stat().st_uid, renderer.stat().st_gid)
       installer.install(root)
       helper = root / installer.HOOK_RELATIVE
       self.assertTrue(helper.exists())
+      for path in (renderer, helper):
+        self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+        self.assertEqual((path.stat().st_uid, path.stat().st_gid), owner)
       installed = renderer.read_bytes()
       installer.install(root)
       self.assertEqual(renderer.read_bytes(), installed)
       installer.uninstall(root)
       installer.uninstall(root)
       self.assertEqual(renderer.read_bytes(), self.pristine)
+      self.assertEqual(renderer.stat().st_mode & 0o777, 0o640)
       self.assertFalse(helper.exists())
 
   def test_install_refuses_modified_source(self):

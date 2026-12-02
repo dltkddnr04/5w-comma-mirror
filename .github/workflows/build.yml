@@ -85,6 +85,9 @@ jobs:
           cd out
           sha256sum comma-mirror-sender.tar.gz >> SHA256SUMS
           sha256sum -c SHA256SUMS
+          for script in install status uninstall; do
+            tar -xOzf comma-mirror-sender.tar.gz "comma-mirror-sender/comma/$script.sh" | sh -n
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: comma-mirror-parked-preview
@@ -164,6 +167,8 @@ jobs:
             --notes '## Parked-testing preview
 
             This prerelease contains the Comma Mirror Android viewer and Manager/USB installation packages for parked evaluation. The viewer is intended to display the final ZoomPilot render while parked.
+
+          The sender bundle includes installer, status and uninstaller scripts. The APK uses the project signing key. Upgrading from v0.1.0-preview.1 may require removing the previous app before reinstalling.
 
             ## Hardware Acceptance: Pending
 

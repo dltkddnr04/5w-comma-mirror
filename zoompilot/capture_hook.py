@@ -21,15 +21,22 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 
+_MANAGED_CONFIG = Path("/data/5w-comma-mirror/capture.json")
+
+
 def _capture_settings() -> tuple[str, str]:
   """Read persistent user config from the background worker."""
   url = os.environ.get("ZOOMPILOT_CAPTURE_URL", "")
   token = os.environ.get("ZOOMPILOT_CAPTURE_TOKEN", "")
   if url and token:
     return url.rstrip("/"), token
-  config_path = Path(os.environ.get(
-    "ZOOMPILOT_CAPTURE_CONFIG", str(Path.home() / ".config/zoompilot/capture.json")
-  )).expanduser()
+  override = os.environ.get("ZOOMPILOT_CAPTURE_CONFIG")
+  if override:
+    config_path = Path(override).expanduser()
+  else:
+    config_path = _MANAGED_CONFIG
+    if not config_path.exists():
+      config_path = Path.home() / ".config/zoompilot/capture.json"
   try:
     metadata = config_path.lstat()
     if (not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & 0o077

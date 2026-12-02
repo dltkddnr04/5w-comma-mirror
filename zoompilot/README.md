@@ -65,9 +65,4 @@ before returning to the UI loop. Pillow and NumPy must be available in the
 OpenPilot UI environment for JPEG uploads. The pinned source documents that the
 CPU screen rows are bottom-up; the encoder flips them for normal image display.
 
-Boot integration remains manual: provision distinct persistent publisher and
-viewer tokens, start `comma/frame_sender.py` as a per-user service with the
-viewer bound to loopback or the intended private interface, and create the
-private capture config above. The UI hook has no effect until the helper is
-installed and a viewer pull refreshes the capture-interest lease. This task
-does not change system startup files or enable the hook.
+The packaged installer automates initial provisioning and registers a dedicated sender service. It uses `/data/5w-comma-mirror/capture.json` for persistent configuration on AGNOS. The helper checks that location before falling back to the private per-user file. An explicit `ZOOMPILOT_CAPTURE_CONFIG` path overrides both locations. See the [installation guide](../docs/installation.md) for the normal setup, diagnostics and removal commands.
