@@ -14,8 +14,10 @@ Perform these checks while parked on the specific Gen5W firmware and comma four 
 - Install, launch and uninstall through NEMESIS Manager. Confirm backing out returns to stock UI.
 - Compare the original and receiver display side by side through settings, pop-ups and display sleep. Verify bounds, pixel orientation and aspect ratio.
 - Interrupt Wi-Fi, stop capture and stop the sender separately. Check that the latest visible frame clears and recovery does not reuse a cached frame.
-- Measure receive/render FPS, bandwidth and CPU/GPU, temperature and UI frame time with and without capture. Use a high-speed camera encompassing both screens or an equivalent calibrated procedure for end-to-end latency. Record median and tail latency.
-- The initial capture cap is 5 FPS to constrain copy and encode load ahead of these measurements. Raising it toward the 30 FPS target requires comparing UI timing and thermals on the target device.
+- Measure capture, receive and display FPS independently on the stock AP. Compare the sustained display rate with the 20 FPS target. Record median and tail capture intervals against the 50 ms cadence target. Under encoder or network load, verify that the newest frame replaces older pending work and that recovery produces no catch-up burst.
+- Use a high-speed camera encompassing both screens or an equivalent calibrated procedure to compare end-to-end latency with the 100 ms target. Record median and tail latency along with the test conditions.
+- Compare CPU and GPU utilization, framebuffer memory traffic where measurable, network throughput, temperature, inference cadence and UI frame time with mirroring disabled and enabled. Verify that ZoomPilot's existing inference and rendering cadence is preserved.
+- The current preview caps capture at 5 FPS. Record 20 FPS as an achieved result only after reaching it in a sustained test on the target hardware.
 - Demonstrate stock rear camera and OEM alerts preempt the app, and that the firmware's motion restrictions remain in force. The manual park confirmation is a user acknowledgement.
 - Remove the sender and confirm exact restoration of the original capture file and normal ZoomPilot startup.
 
