@@ -1,5 +1,13 @@
 # Preview installation
 
+## Comma four test setup
+
+Extract `comma-mirror-sender.tar.gz` into a directory owned by the AGNOS user running the UI. Follow the [capture installer guide](../zoompilot/README.md) for the exact supported renderer, environment dependencies, private configuration file and rollback. Perform this setup with the device and vehicle parked.
+
+Provision two different random tokens. Supply the viewer and publisher tokens through `COMMA_VIEWER_TOKEN` and `COMMA_PUBLISHER_TOKEN` in the sender process environment. Set the private capture configuration to the publisher token and port 8766. Start `python3 -m comma.frame_sender --viewer-host <comma-private-ip>` from the unpacked directory. The application's connection form takes the viewer token and port 8765. The source bundle can run directly with Python. Automatic AGNOS boot/service provisioning remains pending.
+
+## Gen5W
+
 Download the preview artifact from the [successful build run](https://github.com/dltkddnr04/5w-comma-mirror/actions/workflows/build.yml). Extract the artifact and use `comma.mirror-usb.zip` for USB installation.
 
 1. Park the vehicle and leave the Android head unit running. Use an existing NEMESIS 1.16.9 installation.

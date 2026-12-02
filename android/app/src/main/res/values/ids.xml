@@ -3,6 +3,7 @@
     <item name="server_port" type="id" />
     <item name="bearer_token" type="id" />
     <item name="save_settings" type="id" />
+    <item name="discover_server" type="id" />
     <item name="connect_toggle" type="id" />
     <item name="frame_image" type="id" />
     <item name="frame_placeholder" type="id" />

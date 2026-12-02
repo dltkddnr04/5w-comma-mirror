@@ -1,7 +1,6 @@
 package com.nemesis.viewer;
 
 import android.app.Activity;
-import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -13,7 +12,6 @@ import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
 import android.view.View;
-import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -21,11 +19,11 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.app.AlertDialog;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
-import java.net.InetAddress;
 import java.net.Proxy;
 import java.net.URL;
 import java.util.Locale;
@@ -52,6 +50,9 @@ public final class MainActivity extends Activity {
     private ImageView frameView;
     private Button connectButton;
     private Button fullscreenButton;
+    private Button discoverButton;
+    private boolean discovering;
+    private boolean destroyed;
     private LinearLayout settingsScroll;
     private ScrollView settingsViewport;
     private TextView titleView;
@@ -65,6 +66,11 @@ public final class MainActivity extends Activity {
     private long lastSequence;
     private String streamEpoch;
     private long lastFrameAt;
+    private long priorFrameAt;
+    private long framesShown;
+    private long totalFrameBytes;
+    private long emptyResponses;
+    private long networkErrors;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -82,7 +88,7 @@ public final class MainActivity extends Activity {
         root.setPadding(dp(16), dp(10), dp(16), dp(12));
 
         titleView = new TextView(this);
-        titleView.setText("Frame Viewer");
+        titleView.setText("5W Comma Mirror");
         titleView.setTextSize(22);
         titleView.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         titleView.setTextColor(Color.rgb(23, 36, 53));
@@ -98,8 +104,8 @@ public final class MainActivity extends Activity {
 
         settingsScroll = new LinearLayout(this);
         settingsScroll.setOrientation(LinearLayout.VERTICAL);
-        ScrollView settingsViewport = new ScrollView(this);
-        settingsScroll.setFillViewport(false);
+        settingsViewport = new ScrollView(this);
+        settingsViewport.setFillViewport(false);
         LinearLayout settings = new LinearLayout(this);
         settings.setOrientation(LinearLayout.VERTICAL);
         addLabel(settings, "Private IPv4 address");
@@ -133,6 +139,11 @@ public final class MainActivity extends Activity {
         connectLp.leftMargin = dp(8);
         buttons.addView(connectButton, connectLp);
         settings.addView(buttons);
+        discoverButton = new Button(this);
+        discoverButton.setId(R.id.discover_server);
+        discoverButton.setText("Discover server");
+        discoverButton.setOnClickListener(v -> discoverServer());
+        settings.addView(discoverButton, new LinearLayout.LayoutParams(-1, dp(42)));
         fullscreenButton = new Button(this);
         fullscreenButton.setId(R.id.fullscreen_toggle);
         fullscreenButton.setText("Full screen");
@@ -167,7 +178,11 @@ public final class MainActivity extends Activity {
         Button diagnosticsButton = new Button(this);
         diagnosticsButton.setId(R.id.fullscreen_diagnostics);
         diagnosticsButton.setText("Diagnostics");
-        diagnosticsButton.setOnClickListener(v -> diagnostic.requestFocus());
+        diagnosticsButton.setOnClickListener(v -> new AlertDialog.Builder(this)
+                .setTitle("Frame diagnostics")
+                .setMessage(diagnostic.getText())
+                .setPositiveButton("OK", null)
+                .show());
         LinearLayout.LayoutParams diagnosticsLp = new LinearLayout.LayoutParams(0, dp(42), 1);
         diagnosticsLp.leftMargin = dp(4);
         fullscreenToolbar.addView(diagnosticsButton, diagnosticsLp);
@@ -199,7 +214,8 @@ public final class MainActivity extends Activity {
         diagnostic.setTextSize(12);
         diagnostic.setTextColor(Color.rgb(66, 79, 96));
         diagnostic.setGravity(Gravity.CENTER_VERTICAL);
-        root.addView(diagnostic, new LinearLayout.LayoutParams(-1, dp(32)));
+        diagnostic.setMaxLines(2);
+        root.addView(diagnostic, new LinearLayout.LayoutParams(-1, dp(42)));
         setContentView(root);
     }
 
@@ -240,6 +256,43 @@ public final class MainActivity extends Activity {
         tokenInput.setText(prefs.getString("token", ""));
     }
 
+    private void discoverServer() {
+        if (connected || discovering) return;
+        String token = tokenInput.getText().toString().trim();
+        if (token.isEmpty()) {
+            setDiagnostic("Enter the bearer token before discovery; manual host and port entry is available");
+            return;
+        }
+        discovering = true;
+        discoverButton.setEnabled(false);
+        connectButton.setEnabled(false);
+        setDiagnostic("Searching the local network · you can also enter host and port manually");
+        network.execute(() -> {
+            Discovery.Result result = null;
+            String error = null;
+            try { result = Discovery.discover(token); }
+            catch (Exception e) { error = e.getMessage() == null ? "Discovery failed" : e.getMessage(); }
+            final Discovery.Result found = result;
+            final String failure = error;
+            main.post(() -> {
+                if (destroyed) return;
+                discovering = false;
+                connectButton.setEnabled(true);
+                discoverButton.setEnabled(!connected);
+                if (found == null) {
+                    setDiagnostic(failure == null
+                            ? "No server found · enter private IPv4 and port manually"
+                            : "Discovery failed · enter host and port manually (" + failure + ")");
+                    return;
+                }
+                hostInput.setText(found.host);
+                portInput.setText(Integer.toString(found.port));
+                saveSettings(false);
+                setDiagnostic("Discovered " + found.host + ":" + found.port + " · settings saved");
+            });
+        });
+    }
+
     private void saveSettings(boolean showMessage) {
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                 .putString("host", hostInput.getText().toString().trim())
@@ -274,7 +327,13 @@ public final class MainActivity extends Activity {
         lastSequence = 0;
         streamEpoch = null;
         lastFrameAt = 0;
+        priorFrameAt = 0;
+        framesShown = 0;
+        totalFrameBytes = 0;
+        emptyResponses = 0;
+        networkErrors = 0;
         connectButton.setText("Disconnect");
+        discoverButton.setEnabled(false);
         setDiagnostic("Connecting to " + config.host + ":" + config.port);
         requestFrame(generation, config);
     }
@@ -312,6 +371,7 @@ public final class MainActivity extends Activity {
 
     private void requestFrame(long requestGeneration, Config config) {
         if (!connected || !resumed || requestGeneration != generation) return;
+        final long requestStartedAt = android.os.SystemClock.uptimeMillis();
         network.execute(() -> {
             final FrameResult result = fetch(config, lastSequence);
             main.post(() -> {
@@ -320,7 +380,8 @@ public final class MainActivity extends Activity {
                     return;
                 }
                 handleResult(result, requestGeneration);
-                long delay = result.bitmap != null ? FRAME_POLL_MS
+                long elapsed = android.os.SystemClock.uptimeMillis() - requestStartedAt;
+                long delay = result.bitmap != null ? Math.max(0L, FRAME_POLL_MS - elapsed)
                         : (result.unavailable ? EMPTY_BACKOFF_MS : ERROR_BACKOFF_MS);
                 main.postDelayed(() -> requestFrame(requestGeneration, config), delay);
             });
@@ -413,10 +474,19 @@ public final class MainActivity extends Activity {
                     clearFrame("Frame expired · waiting for update");
                 }
             }, STALE_AFTER_MS);
-            setDiagnostic("Frame " + result.sequence + " · " + result.bytes + " bytes");
+            framesShown++;
+            totalFrameBytes += result.bytes;
+            long interval = priorFrameAt == 0 ? 0 : lastFrameAt - priorFrameAt;
+            priorFrameAt = lastFrameAt;
+            setDiagnostic(String.format(Locale.US, "Frame %d · %d B · shown %d / %d B · gaps %d · Δ %d ms",
+                    result.sequence, result.bytes, framesShown, totalFrameBytes, emptyResponses, interval));
             if (old != null && old != result.bitmap && !old.isRecycled()) old.recycle();
+        } else if (result.unavailable) {
+            emptyResponses++;
+            setDiagnostic("No frame (204) · gaps " + emptyResponses + " · last #" + lastSequence + " remains until expiry");
         } else {
-            clearFrame(result.message);
+            networkErrors++;
+            clearFrame(result.message + " · errors " + networkErrors);
         }
     }
 
@@ -437,6 +507,7 @@ public final class MainActivity extends Activity {
         generation++;
         main.removeCallbacksAndMessages(null);
         connectButton.setText("Connect");
+        discoverButton.setEnabled(!discovering);
         clearFrame(message);
     }
 
@@ -484,6 +555,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        destroyed = true;
         network.shutdownNow();
         super.onDestroy();
     }

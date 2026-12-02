@@ -12,10 +12,15 @@ import hmac
 import ipaddress
 import json
 import os
+import socket
+import struct
+import sys
 import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from comma.discovery import DISCOVERY_PORT, DiscoveryResponder
 
 
 MAX_FRAME_BYTES = 8 * 1024 * 1024
@@ -94,6 +99,19 @@ def _is_loopback(host: str) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return host.lower() == "localhost"
+
+
+def _is_allowed_viewer_host(host: str) -> bool:
+    if _is_loopback(host):
+        return True
+    try:
+        address = ipaddress.IPv4Address(host)
+    except ipaddress.AddressValueError:
+        return False
+    return any(
+        address in ipaddress.IPv4Network(network)
+        for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+    )
 
 
 def _authorized(headers, token_bytes: bytes) -> bool:
@@ -204,25 +222,6 @@ def make_publisher_handler(frames: LatestFrame, token: str):
     return Handler
 
 
-def make_handler(frames: LatestFrame, token: str, fixture_enabled: bool = True):
-    """Compatibility handler used by in-memory unit tests and local fixtures."""
-    parent = _base_handler(token)
-    viewer = make_viewer_handler(frames, token)
-    publisher = make_publisher_handler(frames, token)
-
-    class Handler(parent):
-        def do_GET(self) -> None:  # noqa: N802
-            viewer.do_GET(self)
-
-        def do_POST(self) -> None:  # noqa: N802
-            if not fixture_enabled or not _is_loopback(self.client_address[0]):
-                self._reply(403)
-                return
-            publisher.do_POST(self)
-
-    return Handler
-
-
 class BoundedThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -258,59 +257,131 @@ class PublisherServer(BoundedThreadingHTTPServer):
 
 class ViewerServer(BoundedThreadingHTTPServer):
     def __init__(self, address: tuple[str, int], frames: LatestFrame, token: str):
-        if not _is_loopback(address[0]):
-            try:
-                parsed = ipaddress.ip_address(address[0])
-            except ValueError as exc:
-                raise ValueError("viewer bind must be loopback or a private IPv4/IPv6 address") from exc
-            if not parsed.is_private:
-                raise ValueError("viewer bind must be loopback or a private IPv4/IPv6 address")
+        if not _is_allowed_viewer_host(address[0]):
+            raise ValueError("viewer bind must be loopback or an RFC1918 IPv4 address")
         super().__init__(address, make_viewer_handler(frames, token))
 
 
-class FixtureServer(PublisherServer):
-    """Legacy alias for the loopback-only fixture publisher."""
+def _interface_ipv4(interface: str) -> str | None:
+    """Read a Linux interface's current IPv4 address without shelling out."""
+    if sys.platform != "linux":
+        raise ValueError("--viewer-interface is supported on Linux only")
+    if not interface or len(interface.encode("utf-8")) > 15:
+        raise ValueError("Linux interface name must be 1 to 15 bytes")
+    import fcntl
 
-    pass
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        request = struct.pack("256s", interface.encode("utf-8"))
+        try:
+            result = fcntl.ioctl(sock.fileno(), 0x8915, request)  # SIOCGIFADDR
+        except OSError as exc:
+            if exc.errno in (19, 99):  # ENODEV / EADDRNOTAVAIL
+                return None
+            raise
+    return socket.inet_ntoa(result[20:24])
 
 
 def serve(
-    viewer_host: str,
+    viewer_host: str | None,
     viewer_port: int,
     viewer_token: str,
     publisher_port: int,
     publisher_token: str,
     max_bytes: int = MAX_FRAME_BYTES,
     frame_ttl_seconds: float = DEFAULT_FRAME_TTL_SECONDS,
+    viewer_interface: str | None = None,
+    discovery: bool = False,
 ) -> None:
+    if hmac.compare_digest(viewer_token.encode("utf-8"), publisher_token.encode("utf-8")):
+        raise ValueError("viewer and publisher tokens must be distinct")
+    if viewer_host and viewer_interface:
+        raise ValueError("choose either viewer_host or viewer_interface")
+    if not viewer_host and not viewer_interface:
+        viewer_host = "127.0.0.1"
     frames = LatestFrame(max_bytes, frame_ttl_seconds)
-    viewer = ViewerServer((viewer_host, viewer_port), frames, viewer_token)
+    initial_host = _interface_ipv4(viewer_interface) if viewer_interface else viewer_host
+    if not initial_host:
+        raise ValueError(f"interface {viewer_interface!r} has no IPv4 address yet")
+    viewer = ViewerServer((initial_host, viewer_port), frames, viewer_token)
     publisher = PublisherServer(("127.0.0.1", publisher_port), frames, publisher_token)
-    threads = [threading.Thread(target=server.serve_forever, daemon=True) for server in (viewer, publisher)]
-    for thread in threads:
-        thread.start()
-    print(f"viewer listening on http://{viewer_host}:{viewer.server_port}")
+    viewer_thread = threading.Thread(target=viewer.serve_forever, daemon=True)
+    publisher_thread = threading.Thread(target=publisher.serve_forever, daemon=True)
+    viewer_thread.start()
+    publisher_thread.start()
+    discovery_thread = None
+    discovery_stop = threading.Event()
+    if discovery:
+        responder = DiscoveryResponder(viewer_token, viewer.server_port, host="0.0.0.0")
+        discovery_thread = threading.Thread(
+            target=responder.serve_forever, args=(discovery_stop,), daemon=True
+        )
+        discovery_thread.start()
+    print(f"viewer listening on http://{initial_host}:{viewer.server_port}")
     print(f"local publisher listening on http://127.0.0.1:{publisher.server_port}")
+    if discovery:
+        print(f"authenticated UDP discovery listening on port {DISCOVERY_PORT}")
+
+    stop_event = threading.Event()
+
+    def follow_interface() -> None:
+        nonlocal viewer, viewer_thread
+        active_host = initial_host
+        active_port = viewer.server_port
+        while not stop_event.wait(2.0):
+            try:
+                new_host = _interface_ipv4(viewer_interface or "")
+            except OSError:
+                continue
+            if not new_host or new_host == active_host:
+                continue
+            try:
+                replacement = ViewerServer((new_host, active_port), frames, viewer_token)
+            except (OSError, ValueError):
+                continue
+            replacement_thread = threading.Thread(target=replacement.serve_forever, daemon=True)
+            replacement_thread.start()
+            old_viewer, old_thread = viewer, viewer_thread
+            viewer, viewer_thread = replacement, replacement_thread
+            active_host = new_host
+            old_viewer.shutdown()
+            old_viewer.server_close()
+            old_thread.join(timeout=REQUEST_TIMEOUT_SECONDS + 1)
+            print(f"viewer rebound to http://{active_host}:{active_port}")
+
+    watcher = None
+    if viewer_interface:
+        watcher = threading.Thread(target=follow_interface, daemon=True)
+        watcher.start()
     try:
-        for thread in threads:
-            thread.join()
+        while not stop_event.wait(3600):
+            pass
     except KeyboardInterrupt:
         pass
     finally:
-        for server in (viewer, publisher):
+        stop_event.set()
+        if watcher:
+            watcher.join(timeout=3)
+        for server, thread in ((viewer, viewer_thread), (publisher, publisher_thread)):
             server.shutdown()
             server.server_close()
+            thread.join(timeout=REQUEST_TIMEOUT_SECONDS + 1)
+        if discovery_thread:
+            discovery_stop.set()
+            discovery_thread.join(timeout=0.6)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Serve bounded one-shot JPEG fixtures")
-    parser.add_argument("--viewer-host", default="127.0.0.1")
+    viewer_address = parser.add_mutually_exclusive_group()
+    viewer_address.add_argument("--viewer-host")
+    viewer_address.add_argument("--viewer-interface", help="Linux interface to follow across DHCP address changes")
     parser.add_argument("--viewer-port", type=int, default=8765)
     parser.add_argument("--viewer-token", default=os.environ.get("COMMA_VIEWER_TOKEN"))
     parser.add_argument("--publisher-port", type=int, default=8766)
     parser.add_argument("--publisher-token", default=os.environ.get("COMMA_PUBLISHER_TOKEN"))
     parser.add_argument("--max-bytes", type=int, default=MAX_FRAME_BYTES)
     parser.add_argument("--frame-ttl-seconds", type=float, default=DEFAULT_FRAME_TTL_SECONDS)
+    parser.add_argument("--discovery", action="store_true", help="enable authenticated UDP discovery on port 8767")
     args = parser.parse_args(argv)
     if not args.viewer_token or not args.publisher_token:
         parser.error("provide --viewer-token and --publisher-token (or corresponding environment variables)")
@@ -319,7 +390,8 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"{name} must be between 0 and 65535")
     try:
         serve(args.viewer_host, args.viewer_port, args.viewer_token, args.publisher_port,
-              args.publisher_token, args.max_bytes, args.frame_ttl_seconds)
+              args.publisher_token, args.max_bytes, args.frame_ttl_seconds, args.viewer_interface,
+              args.discovery)
     except ValueError as exc:
         parser.error(str(exc))
     return 0

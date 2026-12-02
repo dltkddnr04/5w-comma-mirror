@@ -2,9 +2,17 @@ from __future__ import annotations
 
 import io
 import json
+import time
 import unittest
 
-from comma.frame_sender import FrameError, LatestFrame, make_handler
+from comma.frame_sender import (
+    FrameError,
+    LatestFrame,
+    make_publisher_handler,
+    make_viewer_handler,
+    serve,
+    _is_allowed_viewer_host,
+)
 
 
 JPEG_ONE = b"\xff\xd8fixture-one\xff\xd9"
@@ -32,12 +40,38 @@ class LatestFrameTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             LatestFrame(max_bytes=0)
 
+    def test_viewer_bind_is_limited_to_loopback_or_rfc1918(self) -> None:
+        self.assertTrue(_is_allowed_viewer_host("127.0.0.1"))
+        self.assertTrue(_is_allowed_viewer_host("10.4.5.6"))
+        self.assertTrue(_is_allowed_viewer_host("172.31.1.9"))
+        self.assertTrue(_is_allowed_viewer_host("192.168.1.4"))
+        self.assertFalse(_is_allowed_viewer_host("0.0.0.0"))
+        self.assertFalse(_is_allowed_viewer_host("8.8.8.8"))
+
+    def test_server_requires_distinct_viewer_and_publisher_tokens(self) -> None:
+        with self.assertRaisesRegex(ValueError, "tokens must be distinct"):
+            serve("127.0.0.1", 8765, "shared", 8766, "shared")
+
+    def test_expired_frame_is_discarded(self) -> None:
+        frames = LatestFrame(frame_ttl_seconds=0.01)
+        frames.publish(JPEG_ONE)
+        time.sleep(0.02)
+        self.assertIsNone(frames.take())
+
 
 class FixtureHttpTests(unittest.TestCase):
     def setUp(self) -> None:
         self.frames = LatestFrame()
 
-    def request(self, method: str, path: str, body: bytes = b"", token: str | None = TOKEN):
+    def request(
+        self,
+        method: str,
+        path: str,
+        body: bytes = b"",
+        token: str | None = TOKEN,
+        handler_factory=make_viewer_handler,
+        server_token: str = TOKEN,
+    ):
         headers = {"Host": "localhost", "Content-Length": str(len(body))}
         if token is not None:
             headers["Authorization"] = f"Bearer {token}"
@@ -45,7 +79,7 @@ class FixtureHttpTests(unittest.TestCase):
         raw = f"{method} {path} HTTP/1.1\r\n{header_text}\r\n".encode("ascii") + body
         request = _MemoryRequest(raw)
         server = _MemoryServer()
-        handler = make_handler(self.frames, TOKEN)(request, ("127.0.0.1", 54321), server)
+        handler = handler_factory(self.frames, server_token)(request, ("127.0.0.1", 54321), server)
         del handler
         response = request.output.getvalue()
         head, payload = response.split(b"\r\n\r\n", 1)
@@ -64,33 +98,58 @@ class FixtureHttpTests(unittest.TestCase):
         self.assertEqual(status, 204)
 
     def test_interest_is_authenticated_and_frame_pull_opens_lease(self) -> None:
-        status, _, _ = self.request("GET", "/v1/capture/interest", token=None)
+        status, _, _ = self.request(
+            "GET", "/v1/capture/interest", token=None,
+            handler_factory=make_publisher_handler, server_token="publisher-secret",
+        )
         self.assertEqual(status, 401)
-        status, _, body = self.request("GET", "/v1/capture/interest")
+        status, _, body = self.request(
+            "GET", "/v1/capture/interest", token="publisher-secret",
+            handler_factory=make_publisher_handler, server_token="publisher-secret",
+        )
         self.assertEqual(status, 200)
         self.assertFalse(json.loads(body)["interested"])
 
-        self.request("GET", "/v1/frame")
-        status, _, body = self.request("GET", "/v1/capture/interest")
+        status, _, _ = self.request(
+            "POST", "/v1/capture", JPEG_ONE, token="publisher-secret",
+            handler_factory=make_publisher_handler, server_token="publisher-secret",
+        )
+        self.assertEqual(status, 201)
+        status, headers, frame = self.request(
+            "GET", "/v1/frame", token="viewer-secret",
+            handler_factory=make_viewer_handler, server_token="viewer-secret"
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(headers.get("X-Frame-Epoch"))
+        self.assertEqual(frame, JPEG_ONE)
+        status, _, body = self.request(
+            "GET", "/v1/capture/interest", token="publisher-secret",
+            handler_factory=make_publisher_handler, server_token="publisher-secret",
+        )
         self.assertEqual(status, 200)
         self.assertTrue(json.loads(body)["interested"])
 
     def test_loopback_fixture_post_and_one_shot_frame_get(self) -> None:
-        status, _, sequence = self.request("POST", "/v1/capture", JPEG_ONE)
+        status, _, sequence = self.request(
+            "POST", "/v1/capture", JPEG_ONE,
+            handler_factory=make_publisher_handler,
+        )
         self.assertEqual(status, 201)
         self.assertTrue(int(sequence) > 0)
 
-        status, headers, body = self.request("GET", "/v1/frame")
+        status, headers, body = self.request("GET", "/v1/frame", handler_factory=make_viewer_handler)
         self.assertEqual(status, 200)
         self.assertEqual(headers.get("Content-Type"), "image/jpeg")
         self.assertEqual(headers.get("X-Frame-Sequence"), sequence.decode("ascii"))
         self.assertEqual(body, JPEG_ONE)
 
-        status, _, body = self.request("GET", "/v1/frame")
+        status, _, body = self.request("GET", "/v1/frame", handler_factory=make_viewer_handler)
         self.assertEqual((status, body), (204, b""))
 
     def test_post_rejects_non_jpeg(self) -> None:
-        status, _, _ = self.request("POST", "/v1/fixture", b"not jpeg")
+        status, _, _ = self.request(
+            "POST", "/v1/fixture", b"not jpeg", handler_factory=make_publisher_handler
+        )
         self.assertEqual(status, 400)
         self.assertIsNone(self.frames.take())
 
