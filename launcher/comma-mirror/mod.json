@@ -1,0 +1,21 @@
+{
+  "id": "comma-mirror",
+  "name": "Comma Mirror",
+  "version": "0.1.0",
+  "hmgapi": ">=1.1.0",
+  "description": "Adds the installed 5W Comma Mirror viewer to the app launcher.",
+  "provides": {
+    "launcher": [
+      {
+        "id": "comma-mirror",
+        "package": "io.github.dltkddnr04.commamirror",
+        "class": "com.nemesis.viewer.MainActivity",
+        "icon": "icon.png",
+        "icon_night": "icon_night.png"
+      }
+    ]
+  },
+  "not_while_driving": [
+    "io.github.dltkddnr04.commamirror"
+  ]
+}

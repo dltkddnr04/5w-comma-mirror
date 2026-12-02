@@ -3,7 +3,7 @@
 
     <application
         android:allowBackup="false"
-        android:label="5W Comma Mirror"
+        android:label="Comma Mirror"
         android:usesCleartextTraffic="true"
         android:theme="@style/AppTheme">
         <activity
