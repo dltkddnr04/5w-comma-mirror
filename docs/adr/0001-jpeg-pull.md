@@ -13,4 +13,4 @@ Use the existing CPU screen buffer and send independent JPEGs by HTTP pull. This
 
 Skip missed capture slots and favor the newest frame when the encoder or network falls behind. Keep pending work bounded and avoid catch-up bursts. Measure framebuffer copying, JPEG encoding and receiver load on the stock AP before revisiting H.264. Minimize CPU and GPU use and framebuffer memory traffic.
 
-The preview uses bearer authorization over local HTTP and assumes an isolated trusted test network. HTTP leaves images and credentials visible to peers capable of intercepting traffic. Confirm AP isolation before carrying any real camera imagery and evaluate authenticated encryption before broader use.
+The sender exposes unauthenticated read-only viewing and discovery on the selected private network. The separate loopback publisher retains its internal credential. HTTP transmits images in cleartext. All peers with network access can receive them, so use a trusted private network during parked testing. The sender shares a single non-destructive latest-frame slot, independent of any individual viewer's polling rate.

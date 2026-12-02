@@ -11,7 +11,7 @@ Distribution APKs use the pinned project certificate. CI verifies API 19 and v1 
 Perform these checks while parked on the specific Gen5W firmware and comma four build. Record the AGNOS release, ZoomPilot SHA, NEMESIS version, Android API level, firmware ID and advertised codec profiles.
 
 - Confirm the stock AP permits receiver-to-sender traffic. Test discovery, manual addressing and recovery after an IP change.
-- On supported AGNOS, run the packaged installer and verify sender startup, the reported Wi-Fi address and token reuse after a repeated install. Reboot while parked and verify the service and capture are available without running setup again.
+- On supported AGNOS, run the packaged installer and verify sender startup, the reported Wi-Fi address and publisher credential continuity after a repeated install. Reboot while parked and verify the service and capture are available without running setup again.
 - Install, launch and uninstall through NEMESIS Manager. Confirm backing out returns to stock UI.
 - Compare the original and receiver display side by side through settings, pop-ups and display sleep. Verify bounds, pixel orientation and aspect ratio.
 - Interrupt Wi-Fi, stop capture and stop the sender separately. Check that the latest visible frame clears and recovery does not reuse a cached frame.
@@ -23,3 +23,7 @@ Perform these checks while parked on the specific Gen5W firmware and comma four 
 - Run the packaged uninstaller and confirm the service stays disabled after reboot, managed credentials are removed, the renderer bytes and ownership are restored, and ZoomPilot starts normally.
 
 Hardware Acceptance is pending physical testing.
+
+## Investigating a blank frame
+
+Run `sudo ./comma/status.sh` from the sender bundle and inspect the dedicated service journal. Compare the browser viewer and `/v1/status` on the same Wi-Fi, then open **Info** in the Android viewer. A ready service only proves the transport started. An increasing hook call count confirms the patched renderer loaded. When viewer interest is active, compare capture, encode and publisher counters in that order. A valid LAN JPEG with a blank Android surface points to the receiver path. Exercise the flow after reboot to confirm the running renderer imported the current hook. Fixture images in CI verify transport and rendering. Actual ZoomPilot video remains a separate hardware check.

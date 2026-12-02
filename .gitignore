@@ -5,6 +5,8 @@ build/
 local.properties
 out/
 /secrets/
+/browser-evidence/
+/emulator-evidence/
 *.jks
 *.keystore
 *.p12

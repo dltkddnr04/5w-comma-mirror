@@ -7,13 +7,13 @@ import time
 import urllib.request
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager
+from pathlib import Path
 
 from comma.frame_sender import LatestFrame, PublisherServer, ViewerServer
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 APP = "io.github.dltkddnr04.commamirror"
-TOKEN = "EmulatorOnlyToken12345"
 PUBLISH_TOKEN = "EmulatorPublisherToken12345"
 
 
@@ -33,25 +33,40 @@ def tap_id(name):
     adb("shell", "input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2))
 
 
-def wait_color(expected):
-    deadline = time.monotonic() + 15
+def screenshot():
+    return adb("exec-out", "screencap", "-p")
+
+
+def green_bounds(png):
+    with Image.open(io.BytesIO(png)) as image:
+        r, g, b = image.convert("RGB").split()
+        mask = ImageChops.multiply(r.point(lambda x: 255 if x < 60 else 0),
+                                  g.point(lambda x: 255 if x > 200 else 0))
+        return ImageChops.multiply(mask, b.point(lambda x: 255 if x < 60 else 0)).getbbox()
+
+
+def wait_color(expected, ratio=None):
+    deadline = time.monotonic() + 24
     consecutive = 0
     while time.monotonic() < deadline:
-        png = adb("exec-out", "screencap", "-p")
-        with Image.open(io.BytesIO(png)) as image:
-            pixels = image.convert("RGB").getdata()
-            green = sum(1 for r, g, b in pixels if g > 200 and r < 60 and b < 60)
-        consecutive = consecutive + 1 if (green > 1500) == expected else 0
+        png = screenshot()
+        bounds = green_bounds(png)
+        visible = bool(bounds and (bounds[2] - bounds[0]) * (bounds[3] - bounds[1]) > 1500)
+        consecutive = consecutive + 1 if visible == expected else 0
         if consecutive == 3:
-            return
+            if ratio is not None:
+                measured = (bounds[2] - bounds[0]) / (bounds[3] - bounds[1])
+                if abs(measured / ratio - 1) > 0.03:
+                    raise AssertionError(f"Displayed aspect ratio {measured:.3f}, expected {ratio:.3f}")
+            return png
         time.sleep(0.3)
-    raise AssertionError(f"Expected fixture visible={expected}, saw {green} green pixels")
+    raise AssertionError(f"Expected fixture visible={expected}, last region={bounds}")
 
 
 @contextmanager
 def mock_stream(jpeg, viewer_port):
     frames = LatestFrame()
-    with ViewerServer(("127.0.0.1", viewer_port), frames, TOKEN) as viewer, \
+    with ViewerServer(("127.0.0.1", viewer_port), frames) as viewer, \
             PublisherServer(("127.0.0.1", 0), frames, PUBLISH_TOKEN) as publisher:
         servers = (viewer, publisher)
         threads = [threading.Thread(target=server.serve_forever, daemon=True)
@@ -93,31 +108,59 @@ def mock_stream(jpeg, viewer_port):
                 raise errors[0]
 
 
+def jpeg(width, height):
+    result = io.BytesIO()
+    Image.new("RGB", (width, height), (8, 250, 10)).save(result, format="JPEG")
+    return result.getvalue()
+
+
+def launch():
+    adb("shell", "am", "start", "-n", f"{APP}/com.nemesis.viewer.MainActivity")
+
+
+def set_field(name, value):
+    tap_id(name)
+    adb("shell", "input", "keyevent", "KEYCODE_MOVE_END")
+    adb("shell", "input", "keyevent", *(["KEYCODE_DEL"] * 16))
+    adb("shell", "input", "text", value)
+    adb("shell", "input", "keyevent", "KEYCODE_BACK")
+
+
 def main():
-    jpeg = io.BytesIO()
-    Image.new("RGB", (160, 90), (8, 250, 10)).save(jpeg, format="JPEG")
-    data = jpeg.getvalue()
+    evidence = Path("emulator-evidence")
+    evidence.mkdir(exist_ok=True)
+    adb("shell", "wm", "size", "720x1280")
+    adb("shell", "wm", "density", "160")
+    adb("shell", "settings", "put", "system", "accelerometer_rotation", "0")
+    adb("shell", "settings", "put", "system", "user_rotation", "1")
+
+    previous_apk = Path("previous/CommaMirror.apk")
+    if previous_apk.is_file():
+        subprocess.run(("adb", "install", "-r", str(previous_apk)), check=True, timeout=60)
+        launch()
+        time.sleep(2)
+        (evidence / "preview-2.png").write_bytes(screenshot())
+        adb("shell", "am", "force-stop", APP)
 
     subprocess.run(("adb", "install", "-r", "out/CommaMirror.apk"), check=True, timeout=60)
-    with mock_stream(data, 0) as port:
+    with mock_stream(jpeg(160, 90), 0) as port:
         adb("reverse", f"tcp:{port}", f"tcp:{port}")
-        adb("shell", "am", "start", "-n", f"{APP}/com.nemesis.viewer.MainActivity")
-        time.sleep(1)
-        for name, value in (("server_host", "127.0.0.1"),
-                            ("server_port", str(port)), ("bearer_token", TOKEN)):
-            tap_id(name)
-            adb("shell", "input", "keyevent", "KEYCODE_MOVE_END")
-            if name != "bearer_token":
-                adb("shell", "input", "keyevent", *(["KEYCODE_DEL"] * 16))
-            adb("shell", "input", "text", value)
-            adb("shell", "input", "keyevent", "KEYCODE_BACK")
-        tap_id("parked_confirmation")
-        tap_id("connect_toggle")
-        wait_color(True)
+        launch()
+        time.sleep(2)
+        tap_id("open_settings")
+        set_field("server_host", "127.0.0.1")
+        set_field("server_port", str(port))
+        tap_id("save_settings")
+        png = wait_color(True, 160 / 90)
+        (evidence / "preview-3-video.png").write_bytes(png)
+        adb("shell", "am", "force-stop", APP)
+        launch()
+        wait_color(True, 160 / 90)
     wait_color(False)
-    with mock_stream(data, port):
-        wait_color(True)
-    print("Emulator displayed JPEG, cleared stale output and recovered after sender restart")
+    with mock_stream(jpeg(240, 80), port):
+        png = wait_color(True, 3)
+        (evidence / "preview-3-wide.png").write_bytes(png)
+    print("Emulator persisted and autoconnected, preserved two aspect ratios, cleared stale output and recovered after sender restart")
 
 
 if __name__ == "__main__":

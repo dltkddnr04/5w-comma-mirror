@@ -15,9 +15,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - run: python -m pip install Pillow==11.3.0 numpy==2.2.6
       - run: python -m compileall -q comma zoompilot scripts tests
       - run: python -m unittest discover -s tests -v
       - run: python -m unittest discover -s zoompilot/tests -v
@@ -27,6 +30,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -37,9 +42,14 @@ jobs:
       - uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+      - run: python -m pip install Pillow==11.3.0 numpy==2.2.6
       - run: python -m compileall -q comma zoompilot scripts tests
       - run: python -m unittest discover -s tests -v
       - run: python -m unittest discover -s zoompilot/tests -v
+      - name: Exercise sender import with a non-owner Linux account
+        run: |
+          sudo env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$GITHUB_WORKSPACE" \
+            "$(command -v python3)" -m unittest discover -s tests -p test_provision.py -k staged_sender_imports_as_unprivileged_user -v
       - name: Check that release signing requires credentials
         run: |
           if bash scripts/build_preview_apk.sh; then
@@ -106,6 +116,10 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install Pillow==11.3.0
+      - name: Download previous signed viewer for comparison
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download v0.1.0-preview.2 --pattern CommaMirror.apk --dir previous
       - uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools emulator system-images;android-29;default;x86_64'
@@ -123,9 +137,25 @@ jobs:
           disable-animations: true
           emulator-options: -no-window -no-snapshot -noaudio -no-boot-anim -gpu swiftshader_indirect
           script: python -m scripts.emulator_smoke
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: comma-mirror-emulator-screenshots
+          path: emulator-evidence/*.png
+          if-no-files-found: ignore
+  browser:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install Pillow==11.3.0 numpy==2.2.6 playwright==1.52.0
+      - run: python -m scripts.browser_smoke
   publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [build, emulator]
+    needs: [build, emulator, browser]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -168,7 +198,9 @@ jobs:
 
             This prerelease contains the Comma Mirror Android viewer and Manager/USB installation packages for parked evaluation. The viewer is intended to display the final ZoomPilot render while parked.
 
-          The sender bundle includes installer, status and uninstaller scripts. The APK uses the project signing key. Upgrading from v0.1.0-preview.1 may require removing the previous app before reinstalling.
+            The sender installer migrates managed preview.2 installations and prints the private LAN address. Browser and Android viewers share the latest image without viewer credentials. The project-signed APK upgrades preview.2. Upgrading directly from preview.1 may require removing the previous app first.
+
+            The optional signed launcher mod targets the installed viewer and requires compatible HMG-API 1.1.0 or later. Follow the installation guide for the launcher and parked diagnostic checks.
 
             ## Hardware Acceptance: Pending
 
