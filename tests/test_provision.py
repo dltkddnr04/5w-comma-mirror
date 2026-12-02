@@ -70,17 +70,9 @@ class ProvisionTests(unittest.TestCase):
         self.ui_uid = os.getuid()
         self.runner = FakeRunner()
         self.preview2_sources = {
-            "__init__.py": b'"""Preview.2 comma sender."""\n',
-            "frame_sender.py": b"PREVIEW2_SENDER = True\n",
-            "discovery.py": b"PREVIEW2_DISCOVERY = True\n",
+            name: subprocess.check_output(["git", "show", f"v0.1.0-preview.2:comma/{name}"])
+            for name in provision_system.PREVIEW2_MODULE_BLOBS
         }
-        self.preview2_blobs = mock.patch.dict(
-            provision_system.PREVIEW2_MODULE_BLOBS,
-            {name: provision._git_blob_sha(data) for name, data in self.preview2_sources.items()},
-            clear=True,
-        )
-        self.preview2_blobs.start()
-        self.addCleanup(self.preview2_blobs.stop)
         self.preview2_capture_helper = subprocess.run(
             ["git", "show", "v0.1.0-preview.2:zoompilot/capture_hook.py"],
             check=True, capture_output=True,

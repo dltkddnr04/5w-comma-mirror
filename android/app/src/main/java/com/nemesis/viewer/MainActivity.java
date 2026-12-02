@@ -438,17 +438,6 @@ public final class MainActivity extends Activity {
         requestFrame(generation, config);
     }
 
-    private void restartConnection() {
-        stopPolling();
-        Config config = readConfigFromInputs();
-        if (config == null) {
-            discoverAndConnect();
-        } else {
-            saveSettings();
-            beginPolling(config);
-        }
-    }
-
     private Config readConfigFromInputs() {
         String host = hostInput.getText().toString().trim();
         String portText = portInput.getText().toString().trim();
