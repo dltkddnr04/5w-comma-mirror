@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Install/uninstall the experimental ZoomPilot capture hook safely.
+
+The target renderer must be the exact upstream blob pinned below. Uninstall
+also requires the installed renderer and helper to match this installer's
+expected bytes, preventing removal over subsequent user edits.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+UPSTREAM_COMMIT = "62258a0d7ca1cbcf2267013bf2f77319fddb3ba0"
+UPSTREAM_BLOB = "0b3c774c82152b03f26c207a959e5562953b5363"
+RENDERER_RELATIVE = Path("openpilot/system/ui/lib/application.py")
+HOOK_RELATIVE = Path("openpilot/system/ui/lib/zoompilot_capture.py")
+MARKER = "# ZOOMPILOT_CAPTURE_HOOK"
+CALL = (
+  "        try:\n"
+  "          _zoompilot_capture(rl.cpu.screen())  # ZOOMPILOT_CAPTURE_HOOK\n"
+  "        except Exception:\n"
+  "          pass  # Optional capture cannot interrupt rendering.\n"
+)
+IMPORT = "from .zoompilot_capture import capture as _zoompilot_capture  # ZOOMPILOT_CAPTURE_HOOK\n"
+
+
+def blob_sha(data: bytes) -> str:
+  return hashlib.sha1(b"blob " + str(len(data)).encode("ascii") + b"\0" + data).hexdigest()
+
+
+def hook_path() -> Path:
+  return Path(__file__).with_name("capture_hook.py")
+
+
+def replace_if_unchanged(path: Path, expected: bytes, updated: bytes) -> None:
+  """Atomically replace one regular file only if it still has expected bytes."""
+  if path.is_symlink() or not path.is_file():
+    raise ValueError(f"refusing to replace non-regular file: {path}")
+  fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.zoompilot-", dir=path.parent)
+  temporary = Path(temporary_name)
+  try:
+    with os.fdopen(fd, "wb") as output:
+      output.write(updated)
+      output.flush()
+      os.fsync(output.fileno())
+    os.chmod(temporary, stat.S_IMODE(path.stat().st_mode))
+    if path.read_bytes() != expected:
+      raise ValueError(f"refusing to replace file changed during operation: {path}")
+    os.replace(temporary, path)
+  finally:
+    try:
+      temporary.unlink()
+    except FileNotFoundError:
+      pass
+
+
+def modified_source(pristine: bytes) -> bytes:
+  source = pristine.decode("utf-8")
+  if MARKER in source:
+    raise ValueError("renderer already contains a ZoomPilot marker")
+  # Insert import alongside imports and capture after overlays immediately
+  # before end_drawing, as verified in the pinned upstream source.
+  anchor_import = "import raylib_nb as rl\n"
+  anchor_draw = "        rl.end_drawing()\n"
+  if source.count(anchor_import) != 1 or source.count(anchor_draw) != 1:
+    raise ValueError("renderer structure does not match the pinned hook anchors")
+  source = source.replace(anchor_import, anchor_import + IMPORT, 1)
+  source = source.replace(anchor_draw, CALL + anchor_draw, 1)
+  return source.encode("utf-8")
+
+
+def install(root: Path) -> None:
+  renderer = root / RENDERER_RELATIVE
+  helper = root / HOOK_RELATIVE
+  if renderer.is_symlink():
+    raise ValueError(f"refusing install through renderer symlink: {renderer}")
+  source = renderer.read_bytes()
+  if blob_sha(source) != UPSTREAM_BLOB:
+    raise ValueError(f"refusing install: {renderer} is not pinned upstream blob {UPSTREAM_BLOB}")
+  if helper.exists():
+    raise ValueError(f"refusing install: helper already exists: {helper}")
+  updated = modified_source(source)
+  helper_bytes = hook_path().read_bytes()
+  # Establish ownership of the helper path before replacing renderer source.
+  with helper.open("xb") as output:
+    output.write(helper_bytes)
+  try:
+    replace_if_unchanged(renderer, source, updated)
+  except Exception:
+    # Remove only the exact helper file this install created.
+    if helper.is_file() and not helper.is_symlink() and helper.read_bytes() == helper_bytes:
+      helper.unlink()
+    raise
+  print(f"Installed optional capture hook for upstream {UPSTREAM_COMMIT} in {root}")
+
+
+def uninstall(root: Path) -> None:
+  renderer = root / RENDERER_RELATIVE
+  helper = root / HOOK_RELATIVE
+  if renderer.is_symlink() or helper.is_symlink():
+    raise ValueError("refusing uninstall through symlinks")
+  source = renderer.read_bytes()
+  pristine = source.decode("utf-8")
+  if pristine.count(CALL) != 1 or pristine.count(IMPORT) != 1:
+    raise ValueError("refusing uninstall: renderer hook is missing or was edited")
+  restored = pristine.replace(CALL, "", 1).replace(IMPORT, "", 1).encode("utf-8")
+  if blob_sha(restored) != UPSTREAM_BLOB:
+    raise ValueError("refusing uninstall: removing hook would not restore pinned upstream bytes")
+  if not helper.is_file() or helper.read_bytes() != hook_path().read_bytes():
+    raise ValueError("refusing uninstall: helper is missing or was edited")
+  replace_if_unchanged(renderer, source, restored)
+  helper.unlink()
+  print(f"Removed optional capture hook from {root}")
+
+
+def main(argv: list[str] | None = None) -> int:
+  parser = argparse.ArgumentParser(description=__doc__)
+  parser.add_argument("action", choices=("install", "uninstall"))
+  parser.add_argument("openpilot_root", type=Path, help="OpenPilot checkout root")
+  args = parser.parse_args(argv)
+  try:
+    (install if args.action == "install" else uninstall)(args.openpilot_root.resolve())
+  except (OSError, ValueError) as exc:
+    print(f"error: {exc}", file=sys.stderr)
+    return 2
+  return 0
+
+
+if __name__ == "__main__":
+  raise SystemExit(main())
