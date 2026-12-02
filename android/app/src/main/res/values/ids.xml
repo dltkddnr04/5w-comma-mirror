@@ -1,16 +1,20 @@
 <resources>
+    <item name="video_surface" type="id" />
+    <item name="left_controls" type="id" />
+    <item name="video_back" type="id" />
     <item name="server_host" type="id" />
     <item name="server_port" type="id" />
-    <item name="bearer_token" type="id" />
     <item name="save_settings" type="id" />
     <item name="discover_server" type="id" />
-    <item name="connect_toggle" type="id" />
+    <item name="reconnect" type="id" />
+    <item name="open_settings" type="id" />
+    <item name="open_diagnostics" type="id" />
+    <item name="settings_panel" type="id" />
+    <item name="diagnostics_panel" type="id" />
+    <item name="settings_back" type="id" />
+    <item name="diagnostics_back" type="id" />
     <item name="frame_image" type="id" />
     <item name="frame_placeholder" type="id" />
-    <item name="diagnostics" type="id" />
-    <item name="parked_confirmation" type="id" />
-    <item name="fullscreen_toggle" type="id" />
-    <item name="fullscreen_back" type="id" />
-    <item name="fullscreen_settings" type="id" />
-    <item name="fullscreen_diagnostics" type="id" />
+    <item name="connection_status" type="id" />
+    <item name="frame_diagnostics" type="id" />
 </resources>
