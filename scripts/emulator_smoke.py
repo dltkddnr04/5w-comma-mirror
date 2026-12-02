@@ -34,10 +34,20 @@ def tap_id(name):
                      if item.get("resource-id", "").endswith(":id/" + name)), None)
         if node is not None:
             break
+        if any(item.get("resource-id") == "android:id/immersive_cling_title"
+               for item in root.iter("node")):
+            acknowledge = next((item for item in root.iter("node")
+                                if item.get("resource-id") == "android:id/ok"), None)
+            if acknowledge is not None:
+                tap_node(acknowledge)
         time.sleep(0.2)
     else:
         print(ET.tostring(root, encoding="unicode"))
         raise AssertionError(f"Android control unavailable: {name}")
+    tap_node(node)
+
+
+def tap_node(node):
     x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.attrib["bounds"]))
     adb("shell", "input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2))
 
@@ -159,7 +169,6 @@ def main():
         adb("reverse", f"tcp:{port}", f"tcp:{port}")
         launch()
         time.sleep(2)
-        (evidence / "preview-3-startup.png").write_bytes(screenshot())
         tap_id("open_settings")
         set_field("server_host", "127.0.0.1")
         set_field("server_port", str(port))
