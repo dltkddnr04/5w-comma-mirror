@@ -40,6 +40,13 @@ jobs:
       - run: python -m compileall -q comma zoompilot scripts tests
       - run: python -m unittest discover -s tests -v
       - run: python -m unittest discover -s zoompilot/tests -v
+      - name: Check that release signing requires credentials
+        run: |
+          if bash scripts/build_preview_apk.sh; then
+            echo 'Release build unexpectedly succeeded without signing credentials' >&2
+            exit 1
+          fi
+          test ! -e android/app/build/sdk-preview/CommaMirror.apk
       - name: Sign, verify, and package APK
         env:
           ANDROID_SIGNING_KEYSTORE_BASE64: ${{ secrets.ANDROID_SIGNING_KEYSTORE_BASE64 }}

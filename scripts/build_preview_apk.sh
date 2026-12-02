@@ -11,19 +11,28 @@ mkdir -p "$build"
 # Never leave a prior or partially signed artifact looking like this build passed.
 rm -f "$apk" "$signed_tmp"
 cleanup_on_failure() {
-    status=$?
+    local status=$?
+    trap - EXIT
     if [[ $status -ne 0 ]]; then
         rm -f "$apk" "$signed_tmp"
     fi
+    exit "$status"
 }
 trap cleanup_on_failure EXIT
-sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Set ANDROID_HOME to the Android SDK directory}}"
+sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+if [[ -z "$sdk" ]]; then
+    echo 'Set ANDROID_HOME to the Android SDK directory' >&2
+    exit 1
+fi
 tools="$sdk/build-tools/35.0.0"
 platform="$sdk/platforms/android-35/android.jar"
 keystore="${ANDROID_SIGNING_KEYSTORE:-secrets/comma-mirror-release.jks}"
-: "${ANDROID_SIGNING_STORE_PASSWORD:?Set ANDROID_SIGNING_STORE_PASSWORD}"
-: "${ANDROID_SIGNING_KEY_ALIAS:?Set ANDROID_SIGNING_KEY_ALIAS}"
-: "${ANDROID_SIGNING_KEY_PASSWORD:?Set ANDROID_SIGNING_KEY_PASSWORD}"
+for variable in ANDROID_SIGNING_STORE_PASSWORD ANDROID_SIGNING_KEY_ALIAS ANDROID_SIGNING_KEY_PASSWORD; do
+    if [[ -z "${!variable:-}" ]]; then
+        echo "Set $variable to sign the release APK" >&2
+        exit 1
+    fi
+done
 fingerprint_file=android/release-cert-sha256.txt
 
 if [[ ! -f "$keystore" ]]; then
