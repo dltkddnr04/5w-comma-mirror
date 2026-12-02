@@ -24,7 +24,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
       - run: python -m compileall -q comma zoompilot scripts tests
       - run: python -m unittest discover -s tests -v
       - run: gradle -p android --no-daemon lintDebug testDebugUnitTest assembleDebug
@@ -57,6 +59,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install Pillow==11.3.0
+      - uses: android-actions/setup-android@v3
       - name: Allow emulator to use KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -69,7 +72,7 @@ jobs:
           profile: pixel_2
           disable-animations: true
           emulator-options: -no-window -no-snapshot -noaudio -no-boot-anim -gpu swiftshader_indirect
-          script: python scripts/emulator_smoke.py
+          script: python -m scripts.emulator_smoke
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [build, emulator]

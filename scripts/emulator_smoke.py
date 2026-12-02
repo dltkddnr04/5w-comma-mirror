@@ -4,13 +4,17 @@ import re
 import subprocess
 import threading
 import time
+import urllib.request
 import xml.etree.ElementTree as ET
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from contextlib import contextmanager
+
+from comma.frame_sender import LatestFrame, PublisherServer, ViewerServer
 
 from PIL import Image
 
 APP = "io.github.dltkddnr04.commamirror"
 TOKEN = "EmulatorOnlyToken12345"
+PUBLISH_TOKEN = "EmulatorPublisherToken12345"
 
 
 def adb(*args):
@@ -44,65 +48,76 @@ def wait_color(expected):
     raise AssertionError(f"Expected fixture visible={expected}, saw {green} green pixels")
 
 
+@contextmanager
+def mock_stream(jpeg, viewer_port):
+    frames = LatestFrame()
+    with ViewerServer(("127.0.0.1", viewer_port), frames, TOKEN) as viewer, \
+            PublisherServer(("127.0.0.1", 0), frames, PUBLISH_TOKEN) as publisher:
+        servers = (viewer, publisher)
+        threads = [threading.Thread(target=server.serve_forever, daemon=True)
+                   for server in servers]
+        for thread in threads:
+            thread.start()
+        stop = threading.Event()
+        errors = []
+
+        def publish():
+            url = f"http://127.0.0.1:{publisher.server_port}"
+            headers = {"Authorization": "Bearer " + PUBLISH_TOKEN,
+                       "Content-Type": "image/jpeg"}
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            try:
+                while not stop.is_set():
+                    poll = urllib.request.Request(url + "/v1/capture/interest", headers=headers)
+                    with opener.open(poll, timeout=2) as result:
+                        interested = b"true" in result.read()
+                    if interested:
+                        upload = urllib.request.Request(url + "/v1/capture", jpeg, headers)
+                        with opener.open(upload, timeout=2) as result:
+                            if result.status != 201:
+                                raise RuntimeError(f"Unexpected publish result {result.status}")
+                    stop.wait(0.09)
+            except Exception as error:
+                errors.append(error)
+
+        worker = threading.Thread(target=publish, daemon=True)
+        worker.start()
+        try:
+            yield viewer.server_port
+        finally:
+            stop.set()
+            worker.join(timeout=3)
+            for server in servers:
+                server.shutdown()
+            if errors:
+                raise errors[0]
+
+
 def main():
-    stream = threading.Event()
-    stream.set()
     jpeg = io.BytesIO()
     Image.new("RGB", (160, 90), (8, 250, 10)).save(jpeg, format="JPEG")
     data = jpeg.getvalue()
 
-    class Handler(BaseHTTPRequestHandler):
-        sequence = 0
-        epoch = "before-restart"
-
-        def do_GET(self):
-            if self.path != "/v1/frame" or self.headers.get("Authorization") != "Bearer " + TOKEN:
-                self.send_error(403)
-                return
-            if not stream.is_set():
-                self.send_response(204)
-                self.end_headers()
-                return
-            Handler.sequence += 1
-            self.send_response(200)
-            self.send_header("Content-Type", "image/jpeg")
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("X-Frame-Sequence", str(Handler.sequence))
-            self.send_header("X-Frame-Epoch", Handler.epoch)
-            self.end_headers()
-            self.wfile.write(data)
-
-        def log_message(self, *_args):
-            pass
-
     subprocess.run(("adb", "install", "-r", "out/CommaMirror.apk"), check=True, timeout=60)
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        port = server.server_port
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        try:
-            adb("reverse", f"tcp:{port}", f"tcp:{port}")
-            adb("shell", "am", "start", "-n", f"{APP}/com.nemesis.viewer.MainActivity")
-            time.sleep(1)
-            for name, value in (("server_host", "127.0.0.1"),
-                                ("server_port", str(port)), ("bearer_token", TOKEN)):
-                tap_id(name)
-                adb("shell", "input", "keyevent", "KEYCODE_MOVE_END")
-                if name != "bearer_token":
-                    adb("shell", "input", "keyevent", *(["KEYCODE_DEL"] * 16))
-                adb("shell", "input", "text", value)
-                adb("shell", "input", "keyevent", "KEYCODE_BACK")
-            tap_id("parked_confirmation")
-            tap_id("connect_toggle")
-            wait_color(True)
-            stream.clear()
-            wait_color(False)
-            Handler.sequence = 0
-            Handler.epoch = "after-restart"
-            stream.set()
-            wait_color(True)
-            print("Emulator displayed JPEG, cleared stale output and recovered")
-        finally:
-            server.shutdown()
+    with mock_stream(data, 0) as port:
+        adb("reverse", f"tcp:{port}", f"tcp:{port}")
+        adb("shell", "am", "start", "-n", f"{APP}/com.nemesis.viewer.MainActivity")
+        time.sleep(1)
+        for name, value in (("server_host", "127.0.0.1"),
+                            ("server_port", str(port)), ("bearer_token", TOKEN)):
+            tap_id(name)
+            adb("shell", "input", "keyevent", "KEYCODE_MOVE_END")
+            if name != "bearer_token":
+                adb("shell", "input", "keyevent", *(["KEYCODE_DEL"] * 16))
+            adb("shell", "input", "text", value)
+            adb("shell", "input", "keyevent", "KEYCODE_BACK")
+        tap_id("parked_confirmation")
+        tap_id("connect_toggle")
+        wait_color(True)
+    wait_color(False)
+    with mock_stream(data, port):
+        wait_color(True)
+    print("Emulator displayed JPEG, cleared stale output and recovered after sender restart")
 
 
 if __name__ == "__main__":
