@@ -49,8 +49,8 @@ public final class MainActivity extends Activity {
             "Comma UI", "Wide Road", "Narrow Road", "Driver Monitoring"
     };
     private static final int MAX_JPEG_BYTES = 8 * 1024 * 1024;
-    private static final long TILE_POLL_MS = 120L;
-    private static final long FULLSCREEN_POLL_MS = 33L;
+    private static final long PRIMARY_POLL_MS = 50L;
+    private static final long SECONDARY_POLL_MS = 200L;
     private static final long EMPTY_BACKOFF_MS = 200L;
     private static final long ERROR_BACKOFF_MS = 500L;
     private static final long DISCOVERY_RETRY_MS = 5000L;
@@ -97,7 +97,6 @@ public final class MainActivity extends Activity {
     private boolean fullscreen;
     private long generation;
     private long nextDiscoveryAt;
-    private int feedCursor;
     private int secondaryCursor;
     private long nextPrimaryAt;
     private long nextSecondaryAt;
@@ -107,6 +106,8 @@ public final class MainActivity extends Activity {
     private long gaps;
     private long duplicates;
     private long networkErrors;
+    private long nextDiagnosticsAt;
+    private String h264Decoders;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -150,8 +151,8 @@ public final class MainActivity extends Activity {
         addRailButton(leftRail, R.id.reconnect, RailIconView.Icon.CONNECTION,
                 "Reconnect", v -> restartConnection());
         addRailButton(leftRail, R.id.open_diagnostics, RailIconView.Icon.INFO, "Diagnostics", v -> {
-            refreshDiagnostics();
             showPanel(diagnosticsPanel);
+            refreshDiagnostics();
         });
         addRailButton(leftRail, R.id.open_settings, RailIconView.Icon.SETTINGS,
                 "Settings", v -> showPanel(settingsPanel));
@@ -191,8 +192,8 @@ public final class MainActivity extends Activity {
         addRailButton(fullscreenRail, R.id.fullscreen_back, RailIconView.Icon.MULTIVIEW,
                 "Multiview", v -> setFullscreen(false));
         addRailButton(fullscreenRail, R.id.open_diagnostics, RailIconView.Icon.INFO, "Diagnostics", v -> {
-            refreshDiagnostics();
             showPanel(diagnosticsPanel);
+            refreshDiagnostics();
         });
         addRailButton(fullscreenRail, R.id.open_settings, RailIconView.Icon.SETTINGS,
                 "Settings", v -> showPanel(settingsPanel));
@@ -507,6 +508,7 @@ public final class MainActivity extends Activity {
         fullscreenPanel.setVisibility(View.GONE);
         settingsPanel.setVisibility(panel == settingsPanel ? View.VISIBLE : View.GONE);
         diagnosticsPanel.setVisibility(panel == diagnosticsPanel ? View.VISIBLE : View.GONE);
+        nextDiagnosticsAt = 0;
         fullscreen = false;
     }
 
@@ -767,22 +769,27 @@ public final class MainActivity extends Activity {
         long now = android.os.SystemClock.uptimeMillis();
         FeedState target;
         boolean primaryRequest;
-        if (fullscreen || now >= nextPrimaryAt) {
-            target = feed(selectedFeedId);
+        FeedState primary = feed(selectedFeedId);
+        if (canRequest(primary) && now >= nextPrimaryAt) {
+            target = primary;
             primaryRequest = true;
-            nextPrimaryAt = now + 50L;
-        } else if (now >= nextSecondaryAt) {
+            nextPrimaryAt = now + PRIMARY_POLL_MS;
+        } else if (!fullscreen && now >= nextSecondaryAt) {
             target = nextSecondaryFeed();
             primaryRequest = false;
-            nextSecondaryAt = now + 200L;
+            int activeSecondaries = 0;
+            for (FeedState candidate : feeds) {
+                if (candidate != primary && canRequest(candidate)) activeSecondaries++;
+            }
+            nextSecondaryAt = now + SECONDARY_POLL_MS / Math.max(1, activeSecondaries);
         } else {
-            long due = Math.min(nextPrimaryAt, nextSecondaryAt);
+            long due = nextRequestAt(now);
             main.postDelayed(() -> requestNextFrame(current), Math.max(1L, due - now));
             return;
         }
 
-        if (target == null || target.privateFeed || (!v2Supported && !"ui".equals(target.id))) {
-            main.postDelayed(() -> requestNextFrame(current), EMPTY_BACKOFF_MS);
+        if (target == null) {
+            main.postDelayed(() -> requestNextFrame(current), Math.max(1L, nextRequestAt(now) - now));
             return;
         }
         Config snapshot = config;
@@ -818,25 +825,33 @@ public final class MainActivity extends Activity {
                     saveSettings();
                     updateConnectionStatus("Reconnected · " + found.host);
                 }
-                long nextAt = fullscreen ? nextPrimaryAt : Math.min(nextPrimaryAt, nextSecondaryAt);
-                if (result.kind == FrameResult.EMPTY || result.kind == FrameResult.PRIVATE)
-                    nextAt = Math.min(nextAt, android.os.SystemClock.uptimeMillis() + EMPTY_BACKOFF_MS);
-                if (result.kind == FrameResult.ERROR || result.kind == FrameResult.TRANSPORT)
-                    nextAt = Math.min(nextAt, android.os.SystemClock.uptimeMillis() + ERROR_BACKOFF_MS);
+                long finished = android.os.SystemClock.uptimeMillis();
+                long nextAt = nextRequestAt(finished);
+                if (result.kind == FrameResult.TRANSPORT)
+                    nextAt = Math.max(nextAt, finished + ERROR_BACKOFF_MS);
                 main.postDelayed(() -> requestNextFrame(current),
-                        Math.max(1L, nextAt - android.os.SystemClock.uptimeMillis()));
+                        Math.max(1L, nextAt - finished));
             });
         });
     }
 
     private FeedState nextSecondaryFeed() {
         for (int i = 0; i < FEED_IDS.length; i++) {
-            FeedState candidate = feeds[secondaryCursor++ % FEED_IDS.length];
-            if (candidate.id.equals(selectedFeedId) || candidate.privateFeed) continue;
-            if (!v2Supported && !"ui".equals(candidate.id)) continue;
-            return candidate;
+            FeedState candidate = feeds[secondaryCursor];
+            secondaryCursor = (secondaryCursor + 1) % FEED_IDS.length;
+            if (!candidate.id.equals(selectedFeedId) && canRequest(candidate)) return candidate;
         }
         return null;
+    }
+
+    private boolean canRequest(FeedState feed) {
+        return !feed.privateFeed && (v2Supported || "ui".equals(feed.id));
+    }
+
+    private long nextRequestAt(long now) {
+        boolean primaryAvailable = canRequest(feed(selectedFeedId));
+        if (fullscreen) return primaryAvailable ? nextPrimaryAt : now + EMPTY_BACKOFF_MS;
+        return primaryAvailable ? Math.min(nextPrimaryAt, nextSecondaryAt) : nextSecondaryAt;
     }
 
     private boolean shouldDiscover() {
@@ -1084,7 +1099,11 @@ public final class MainActivity extends Activity {
     }
 
     private void refreshDiagnostics() {
-        if (diagnosticsText == null) return;
+        if (diagnosticsPanel == null || diagnosticsPanel.getVisibility() != View.VISIBLE) return;
+        long now = android.os.SystemClock.uptimeMillis();
+        if (now < nextDiagnosticsAt) return;
+        nextDiagnosticsAt = now + 500L;
+        if (h264Decoders == null) h264Decoders = h264DecoderInventory();
         StringBuilder out = new StringBuilder();
         out.append("Connection: ").append(connectionStatus).append('\n');
         out.append("Primary selection: ").append(feed(selectedFeedId).label).append('\n');
@@ -1107,7 +1126,7 @@ public final class MainActivity extends Activity {
                 .append(" · unchanged: ").append(duplicates)
                 .append(" · empty: ").append(gaps)
                 .append(" · network errors: ").append(networkErrors).append('\n');
-        out.append("\nH.264 decoders (hardware status not assumed):\n").append(h264DecoderInventory());
+        out.append("\nH.264 decoders (hardware status not assumed):\n").append(h264Decoders);
         diagnosticsText.setText(out.toString());
     }
 
