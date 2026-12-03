@@ -104,3 +104,53 @@ signaling, and is not an installable update. A product release must promote
 the same verified artifact through the product integration and hardware
 gates, verify signing continuity, and receive explicit release approval.
 Do not publish or install the candidate as the production NEMESIS package.
+
+## LAN eligibility and parked runtime evidence
+
+The ARMv7/API 19 unsigned candidate and its AAR were built in
+[run 47056481485](https://github.com/dltkddnr04/5w-comma-mirror/actions/runs/47056481485)
+and are in [artifact 15695214386](https://github.com/dltkddnr04/5w-comma-mirror/actions/runs/47056481485/artifacts/15695214386).
+This is compile evidence for the loopback app. The January 2020 SDK is
+restricted to that app's isolated evaluation. It is not selected for remote
+LAN use.
+
+API 19 is below the maintained upstream SDK baseline. For example, the
+[upstream minimum increase](https://webrtc.googlesource.com/src.git/+/92434d8574e847c2a9d7d5c4e944d2090afdb9a3%5E%21/)
+sets the Java and NDK minima to API 23. A maintained candidate must document
+its full SDK and JNI minimum, load on the actual target ABI and pass the
+Surface and lifecycle checks. Changing the APK manifest alone does not
+satisfy that gate.
+
+Read-only hardware evidence can be gathered independently of any test
+signer or app installation:
+
+1. Record `ro.build.version.sdk`, `ro.product.cpu.abilist` and
+   `ro.product.cpu.abi` if the ABI list is absent. These are the already
+   requested device facts. No other device identifiers are required.
+2. In a controlled parked bench, inspect the OEM codec inventory and
+   existing relevant MediaCodec logs for AVC decoder names/profiles and
+   Surface support. The inventory is capability evidence, not a decode run.
+3. For a future separately authorized runtime test, use the distinct
+   candidate application ID and an ephemeral test signing key created on
+   the test host if the platform requires signing. A production key or
+   existing app update is unnecessary. Feed only a local loopback synthetic
+   H.264 source, record the selected codec name and first actual Surface
+   presentation, and exercise stop, resume and reconnect. Confirm OEM warning
+   and priority UI remain available in a separate parked vehicle check.
+
+## Authenticated LAN signaling boundary (not wired to a product client)
+
+The shared Go package now has an opt-in HTTPS signaling boundary that accepts
+only a declared, interface-assigned RFC1918 IPv4 address/subnet, with TLS 1.2+
+and an address-valid certificate. A single exact origin and a separately
+provisioned 32-byte bearer token are required before bounded JSON negotiation.
+ICE binding is restricted to the selected address/interface, and remote
+candidates to the authenticated client's address. Driver requests are rejected
+on this listener, and revoking LAN access closes its own peers, not the local
+capture broker. Only the offer endpoint is exposed; local acquisition/publisher
+and diagnostics do not belong on this HTTPS route.
+
+This is not enabled by the default sender, does not change the loopback
+candidate, and is not an Android trust-enrollment or real-device LAN result.
+The production path must still prove certificate enrollment, actual device
+playback, and parked/OEM integration.

@@ -1,0 +1,198 @@
+name: Maintained WebRTC JNI validation
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - 'android/**'
+      - 'webrtc/**'
+      - 'scripts/**'
+      - 'tests/**'
+      - '.github/workflows/webrtc-jni-validation.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: webrtc-jni-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  diagnostic:
+    name: API 19 ${{ matrix.abi }} unsigned diagnostic
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [x86, armeabi-v7a]
+    env:
+      ABI: ${{ matrix.abi }}
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.27.1'
+          cache-dependency-path: webrtc/go.sum
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '17.0.17+10'
+      - name: Check test tooling and release evidence contract
+        run: |
+          set -euo pipefail
+          for script in scripts/ci_build_webrtc_jni_validation.sh android/native-receiver/*.sh android/receiver-surface/*.sh; do
+            bash -n "$script"
+          done
+          python3 -m unittest discover -s tests -p test_webrtc_jni_evidence.py -v
+          bash android/receiver-surface/run-host.sh
+      - name: Install pinned Android tools and host build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cmake ninja-build build-essential perl ffmpeg zip
+          sdkmanager --install 'platforms;android-35' 'build-tools;35.0.0' 'ndk;25.2.9519653'
+      - name: Build, audit and stage unsigned diagnostic
+        run: |
+          bash scripts/ci_build_webrtc_jni_validation.sh "$ABI" \
+            "$RUNNER_TEMP/comma-jni-work" "$RUNNER_TEMP/comma-jni-artifact"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: webrtc-jni-surface-diagnostic-api19-${{ matrix.abi }}
+          path: ${{ runner.temp }}/comma-jni-artifact/
+          if-no-files-found: error
+          retention-days: 7
+
+  host-acceptance:
+    name: Linux source lifecycle and decoded three-feed fixture
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '17.0.17+10'
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Offline synthetic NEMESIS packaging rehearsal
+        run: python3 -m unittest tests.test_nemesis_packaging_rehearsal -v
+      - name: Install FFmpeg with H.264 software encoder
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg unzip
+          ffmpeg -hide_banner -encoders | grep -E '^[[:space:]]*[A-Z.]{6}[[:space:]]+libx264([[:space:]]|$)'
+      - name: Fetch pinned official Android 19 compile API
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/platform-19_r04.zip"
+          curl --fail --location --retry 3 --connect-timeout 10 --max-time 90 \
+            https://dl.google.com/android/repository/platform-19_r04.zip -o "$archive"
+          echo '2ff20d89e68f2f5390981342e009db5a2d456aaa  '"$archive" | sha1sum --check --status
+          mkdir -p "$RUNNER_TEMP/platform19"
+          unzip -q "$archive" -d "$RUNNER_TEMP/platform19"
+          test -s "$RUNNER_TEMP/platform19/android-19/android.jar"
+      - name: Require lifecycle and decoded H.264 pixel evidence
+        run: |
+          set -euo pipefail
+          python3 scripts/webrtc_host_acceptance.py run \
+            --android-jar "$RUNNER_TEMP/platform19/android-19/android.jar" \
+            --output "$RUNNER_TEMP/comma-host-acceptance"
+          grep -Fx HOST_LIFECYCLE_PASS "$RUNNER_TEMP/comma-host-acceptance/host-lifecycle.log"
+          grep -F THREE_FEED_H264_PIXELS_PASS "$RUNNER_TEMP/comma-host-acceptance/decoded-pixels.log"
+          grep -Fx HOST_ACCEPTANCE_EVIDENCE_PASS <(python3 scripts/webrtc_host_acceptance.py \
+            verify --evidence "$RUNNER_TEMP/comma-host-acceptance/host-acceptance.json")
+          python3 -m unittest tests.test_webrtc_host_acceptance_workflow -v
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: comma-host-acceptance-evidence
+          path: ${{ runner.temp }}/comma-host-acceptance/
+          if-no-files-found: error
+          retention-days: 7
+
+  product-candidate:
+    name: API 19 ${{ matrix.abi }} unsigned product candidate
+    needs: [diagnostic, host-acceptance]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [x86, armeabi-v7a]
+    env:
+      ABI: ${{ matrix.abi }}
+      PRODUCT_VERSION: '0.2.0-preview.1'
+      PRODUCT_VERSION_CODE: '6'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: comma-host-acceptance-evidence
+          path: ${{ runner.temp }}/comma-host-acceptance
+      - name: Verify required host acceptance evidence before candidate staging
+        run: |
+          set -euo pipefail
+          python3 scripts/webrtc_host_acceptance.py verify \
+            --evidence "$RUNNER_TEMP/comma-host-acceptance/host-acceptance.json"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: webrtc-jni-surface-diagnostic-api19-${{ matrix.abi }}
+          path: ${{ runner.temp }}/comma-jni-artifact
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '17.0.17+10'
+      - name: Install pinned Android build tools
+        run: |
+          set -euo pipefail
+          sdkmanager --install 'platforms;android-35' 'build-tools;35.0.0'
+      - name: Verify source evidence and build isolated unsigned product APK
+        run: |
+          set -euo pipefail
+          (cd "$RUNNER_TEMP/comma-jni-artifact" && sha256sum --strict -c SHA256SUMS)
+          bash scripts/build_webrtc_product_candidate.sh "$ABI" \
+            "$RUNNER_TEMP/comma-jni-artifact/libcomma_receiver.so" \
+            "$RUNNER_TEMP/comma-jni-artifact/android-elf.json" \
+            "$PRODUCT_VERSION" "$PRODUCT_VERSION_CODE" \
+            "$RUNNER_TEMP/comma-product-unsigned.apk"
+          python3 -m scripts.stage_webrtc_product_candidate \
+            --apk "$RUNNER_TEMP/comma-product-unsigned.apk" \
+            --manifest android/webrtc-product/AndroidManifest.xml \
+            --jni-artifact "$RUNNER_TEMP/comma-jni-artifact" \
+            --android-tools "$ANDROID_SDK_ROOT/build-tools/35.0.0" \
+            --output "$RUNNER_TEMP/comma-product-candidate" \
+            --abi "$ABI" --commit "$GITHUB_SHA" \
+            --version "$PRODUCT_VERSION" --version-code "$PRODUCT_VERSION_CODE"
+          (cd "$RUNNER_TEMP/comma-product-candidate" && sha256sum --strict -c SHA256SUMS)
+          python3 -m unittest tests.test_webrtc_product_candidate_pipeline -v
+      - name: Intake unsigned bundle against external build identity
+        run: |
+          set -euo pipefail
+          python3 -m scripts.intake_webrtc_product_candidate \
+            --bundle "$RUNNER_TEMP/comma-product-candidate" \
+            --source-sha "$GITHUB_SHA" \
+            --version "$PRODUCT_VERSION" \
+            --version-code "$PRODUCT_VERSION_CODE" \
+            --abi "$ABI" \
+            --aapt2 "$ANDROID_SDK_ROOT/build-tools/35.0.0/aapt2" \
+            --apkanalyzer "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/apkanalyzer"
+          python3 -m unittest tests.test_webrtc_product_candidate_intake -v
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: webrtc-product-unsigned-api19-${{ matrix.abi }}
+          path: ${{ runner.temp }}/comma-product-candidate/
+          if-no-files-found: error
+          retention-days: 7

@@ -1,0 +1,51 @@
+from pathlib import Path
+import tempfile
+import unittest
+import zipfile
+
+from scripts import verify_webrtc_product_candidate as product
+
+
+ROOT = Path(__file__).resolve().parents[1]
+MANIFEST = ROOT / "android/webrtc-product/AndroidManifest.xml"
+
+
+class ProductCandidateTest(unittest.TestCase):
+    def test_product_manifest_rejects_diagnostics_and_cleartext(self):
+        product.check_manifest(MANIFEST)
+        with self.assertRaises(ValueError):
+            product.check_manifest(ROOT / "android/receiver-surface/AndroidManifest.xml")
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = Path(directory) / "AndroidManifest.xml"
+            manifest.write_text(MANIFEST.read_text().replace('usesCleartextTraffic="false"', 'usesCleartextTraffic="true"'))
+            with self.assertRaisesRegex(ValueError, "cleartext"):
+                product.check_manifest(manifest)
+
+    def test_product_archive_rejects_fixture_code_wrong_identity_and_library_mismatch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            apk = root / "product.apk"
+            library = root / "libcomma_receiver.so"
+            library.write_bytes(b"fixture-native")
+            badging = (
+                "package: name='io.github.dltkddnr04.commamirror' versionCode='6' versionName='0.2.0-preview.1'\n"
+                "sdkVersion:'19'\nnative-code: 'x86'\n"
+                "launchable-activity: name='com.nemesis.viewer.MainActivity'\n"
+                "uses-permission: name='android.permission.INTERNET'\n"
+            )
+            product_class = b"Lcom/nemesis/viewer/MainActivity;"
+            with zipfile.ZipFile(apk, "w") as archive:
+                archive.writestr("classes.dex", product_class)
+                archive.writestr("lib/x86/libcomma_receiver.so", library.read_bytes())
+            product.check_apk(apk, library, "x86", "0.2.0-preview.1", 6, badging)
+            with self.assertRaisesRegex(ValueError, "app ID"):
+                product.check_apk(apk, library, "x86", "0.2.0-preview.1", 6,
+                                  badging.replace("commamirror'", "commamirror.receiversurfacesmoke'"))
+            library.write_bytes(b"wrong-library")
+            with self.assertRaisesRegex(ValueError, "differs"):
+                product.check_apk(apk, library, "x86", "0.2.0-preview.1", 6, badging)
+            with zipfile.ZipFile(apk, "w") as archive:
+                archive.writestr("classes.dex", product_class + b"LanSurfaceInstrumentation")
+                archive.writestr("lib/x86/libcomma_receiver.so", library.read_bytes())
+            with self.assertRaisesRegex(ValueError, "diagnostic"):
+                product.check_apk(apk, library, "x86", "0.2.0-preview.1", 6, badging)

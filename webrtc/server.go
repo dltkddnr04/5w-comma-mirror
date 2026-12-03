@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -402,6 +403,7 @@ func (g *driverGate) revoke(token DriverGrant) bool {
 
 type Server struct {
 	broker  *Broker
+	lan     *lanICEPolicy
 	gate    driverGate
 	mu      sync.Mutex
 	peers   map[uint64]*peerSession
@@ -532,7 +534,8 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 			s.mu.Unlock()
 		}
 	}()
-	pc, err := s.newPeerConnection()
+	peer, _ := netip.ParseAddrPort(r.RemoteAddr)
+	pc, err := s.newPeerConnectionFor(peer.Addr())
 	if err != nil {
 		http.Error(w, "peer initialization failed", http.StatusInternalServerError)
 		return
@@ -660,10 +663,23 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) newPeerConnection() (*webrtc.PeerConnection, error) {
+	return s.newPeerConnectionFor(netip.Addr{})
+}
+
+func (s *Server) newPeerConnectionFor(peer netip.Addr) (*webrtc.PeerConnection, error) {
 	engine := webrtc.SettingEngine{}
 	engine.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
-	engine.SetIncludeLoopbackCandidate(true)
-	engine.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })
+	if s.lan == nil {
+		engine.SetIncludeLoopbackCandidate(true)
+		engine.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })
+	} else {
+		if !peer.Is4() || !s.lan.scope.Contains(peer) {
+			return nil, errors.New("LAN ICE requires the authenticated client's private address")
+		}
+		engine.SetInterfaceFilter(func(name string) bool { return name == s.lan.interfaceName })
+		engine.SetIPFilter(func(ip net.IP) bool { return ip.Equal(s.lan.bind.AsSlice()) })
+		engine.SetRemoteIPFilter(func(ip net.IP) bool { return ip.Equal(peer.AsSlice()) })
+	}
 	mediaEngine := &webrtc.MediaEngine{}
 	if err := mediaEngine.RegisterCodec(webrtc.RTPCodecParameters{
 		RTPCodecCapability: webrtc.RTPCodecCapability{
@@ -997,7 +1013,11 @@ func (s *Server) Close() {
 	for _, p := range peers {
 		p.Close()
 	}
-	s.broker.Close()
+	// A LAN viewer borrows the producer's broker; disabling LAN must not
+	// stop the local capture source or an independent loopback viewer.
+	if s.lan == nil {
+		s.broker.Close()
+	}
 }
 
 func validFeed(feed string) bool {

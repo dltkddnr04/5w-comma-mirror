@@ -50,3 +50,25 @@ After recovery, re-register the same four repository secrets if needed and build
 ## Migration from v0.1.0-preview.1
 
 The published `v0.1.0-preview.1` used a build-generated preview key. Moving to the persistent project certificate may require removing the old app through NEMESIS Manager and reinstalling the new package. Record any connection settings you need before removal.
+
+## WebRTC install/update preparation
+
+The intentionally unsigned loopback Actions candidate uses a separate app ID.
+It is not a product update and must not be converted into one by signing it.
+After building and separately accepting the production WebRTC APK, use the
+trusted signing job to invoke:
+
+```sh
+# Example version only; use the actual approved release version and Gen5W ABI.
+bash scripts/sign_webrtc_release.sh /path/to/product-unsigned.apk /path/to/new-output \
+  0.2.0-preview.1 6 armeabi-v7a
+```
+
+This checks the installed application ID and launcher activity, a version
+code above the prior development build, API 19, and the selected native
+library's ELF ABI and minimum Android API before touching signing inputs.
+It then verifies the existing pinned signer and v1 signature before
+creating Manager and USB archives with the same signed bytes. The wrapper
+does not publish a release, install anything, or use secrets outside its
+configured build step. Receipt of a signed APK is not hardware acceptance.
+The previous APK-only packaging command remains available for legacy use.

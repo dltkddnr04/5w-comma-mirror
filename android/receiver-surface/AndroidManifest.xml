@@ -1,0 +1,12 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.dltkddnr04.commamirror.receiversurfacesmoke">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application android:label="Comma Mirror Surface Smoke" android:hardwareAccelerated="true">
+        <activity android:name="com.nemesis.viewer.diagnostic.ReceiverSurfaceActivity"
+            android:exported="false" />
+    </application>
+    <instrumentation android:name="com.nemesis.viewer.diagnostic.SurfaceInstrumentation"
+        android:targetPackage="io.github.dltkddnr04.commamirror.receiversurfacesmoke" />
+    <instrumentation android:name="com.nemesis.viewer.diagnostic.LanSurfaceInstrumentation"
+        android:targetPackage="io.github.dltkddnr04.commamirror.receiversurfacesmoke" />
+</manifest>

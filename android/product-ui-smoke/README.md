@@ -1,0 +1,46 @@
+# Product UI smoke on Android 4.4
+
+The smoke APK compiles the maintained product Activity and its actual receiver,
+decoder, and connection settings. It uses package
+`io.github.dltkddnr04.commamirror.productuismoke` and a disposable v1 signer.
+Its instrumentation fills the shipping dialog controls on the main thread.
+The API 19 window inspection used to find the dialog is confined to this test.
+
+Use JDK 17, SDK platforms 19 and 35, Build Tools 35.0.0, FFmpeg with libx264, and the audited
+`x86` API 19 JNI library from the maintained receiver build. From the repository
+root on an SDK host:
+
+```sh
+bash android/product-ui-smoke/build-android.sh /path/to/libcomma_receiver.so /tmp/comma-product-ui.apk
+python3 android/product-ui-smoke/run-android.py --serial emulator-5554 \
+  --sdk "$ANDROID_SDK_ROOT" --apk /tmp/comma-product-ui.apk --legacy-qemu-eth0
+python3 android/product-ui-smoke/run-android.py --serial emulator-5554 \
+  --sdk "$ANDROID_SDK_ROOT" --apk /tmp/comma-product-ui.apk --legacy-qemu-eth0 \
+  --simultaneous-thumbnails
+```
+
+Use a disposable, already booted root-ADB API 19 x86 emulator with the reference
+QEMU NAT interface for `--legacy-qemu-eth0`. On a guest supporting dummy/veth,
+omit that option. The runner reuses the isolated Pion guest and provisions
+temporary TLS certificates and credentials through app-private fixture files.
+It accepts only the smoke package and removes the installation and guest
+fixture files on exit. The default run returns `ANDROID_PRODUCT_UI_PASS`,
+`ANDROID_PRODUCT_UI_THREE_FEEDS_PASS`, and `INSTRUMENTATION_CODE: -1`.
+
+The default checks cover first launch, disabled Driver, local enrollment
+rejection, untrusted peer and invalid credential, authenticated decoded pixels,
+the stale cover, reconnect, and switching UI → Wide → Narrow → UI. Each feed is
+an independently generated synthetic H.264 color (UI red, Wide green, Narrow
+blue); the fixture publishes both primary and secondary quality profiles for
+each feed so thumbnail sessions exercise their actual broker route.
+
+To run the additional, isolated opt-in simultaneous-thumbnail acceptance on a
+disposable API 19 x86 emulator, pass `--simultaneous-thumbnails` to
+`run-android.py`. It checks actual pixels on the primary and both secondary
+TextureViews, switching while the other tiles remain live, a per-feed pause and
+recovery, and Activity background/foreground cleanup. The host only handles
+fixed instrumentation signals and HOME/foreground actions. A dedicated
+`ANDROID_PRODUCT_UI_SIMULTANEOUS_THREE_SURFACES_PASS` marker plus the standard
+instrumentation success code is required. Failure to open three decoders is a
+failed test, not evidence that the feature is supported. Neither mode verifies
+camera capture, Gen5W decoder capacity, or vehicle performance.

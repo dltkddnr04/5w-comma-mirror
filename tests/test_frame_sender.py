@@ -5,6 +5,7 @@ import json
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from comma.frame_sender import (
     DIAGNOSTIC_COUNTER_FIELDS,
@@ -194,17 +195,19 @@ class HttpHandlerTests(unittest.TestCase):
         self.assertEqual(status, 404)
 
     def test_capture_monotonic_timestamp_controls_expiration(self) -> None:
-        timestamp = time.monotonic_ns() - 3_000_000_000
-        status, _, _ = self.request(
-            "POST", "/v2/capture/narrow", JPEG_TWO,
-            handler_factory=make_publisher_handler, token=PUBLISH_TOKEN,
-            extra_headers={"X-Capture-Monotonic-Ns": str(timestamp)},
-        )
-        self.assertEqual(status, 201)
-        status, _, body = self.request("GET", "/v2/frame/narrow")
-        self.assertEqual((status, body), (204, b""))
-        narrow = next(feed for feed in self.frames.feeds_status() if feed["id"] == "narrow")
-        self.assertGreaterEqual(narrow["capture_age_ms"], 3000)
+        # Some runtimes start process monotonic time near zero; use a fixed clock.
+        with patch("comma.feeds.time.monotonic_ns", return_value=10_000_000_000):
+            timestamp = 7_000_000_000
+            status, _, _ = self.request(
+                "POST", "/v2/capture/narrow", JPEG_TWO,
+                handler_factory=make_publisher_handler, token=PUBLISH_TOKEN,
+                extra_headers={"X-Capture-Monotonic-Ns": str(timestamp)},
+            )
+            self.assertEqual(status, 201)
+            status, _, body = self.request("GET", "/v2/frame/narrow")
+            self.assertEqual((status, body), (204, b""))
+            narrow = next(feed for feed in self.frames.feeds_status() if feed["id"] == "narrow")
+            self.assertGreaterEqual(narrow["capture_age_ms"], 3000)
 
     def test_concurrent_http_viewers_all_receive_same_latest_jpeg(self) -> None:
         self.frames.publish(JPEG_TWO)

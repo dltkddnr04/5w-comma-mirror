@@ -66,6 +66,17 @@ jobs:
           go test -mod=readonly -count=1 ./...
           go test -race -mod=readonly -count=1 ./...
           go vet -mod=readonly ./...
+      - name: Authenticated LAN WebRTC smoke
+        working-directory: webrtc
+        run: sh lan-smoke.sh
+      - name: Android LAN fixture dry run
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 python3 android/receiver-surface/lan_fixture.py --dry-run \
+            --namespace comma-smoke --interface commatap \
+            --host 192.168.240.1 --guest 192.168.240.2
+          PYTHONDONTWRITEBYTECODE=1 python3 android/receiver-surface/lan_guest_fixture.py --dry-run
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
+            -s android/receiver-surface/tests -p test_lan_guest_fixture.py
       - name: Java state contract
         run: |
           classes="$(mktemp -d)"
@@ -77,6 +88,11 @@ jobs:
         run: |
           export CHROME_BIN="$(command -v google-chrome)"
           bash scripts/webrtc_sender_smoke.sh
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0'
+      - name: Compile isolated API 19 TLS smoke APK
+        run: bash scripts/build_android_tls_smoke.sh "$RUNNER_TEMP/comma-tls-smoke.apk"
 
   candidate:
     needs: checks

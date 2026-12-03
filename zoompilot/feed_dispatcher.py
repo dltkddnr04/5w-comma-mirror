@@ -138,7 +138,7 @@ class CMIPPublisher:
 
 
 class MirrorIntegrationProcess:
-    """Own the loopback-only Go WebRTC integration process."""
+    """Own the Go WebRTC process and its loopback publisher."""
 
     def __init__(
         self,
@@ -148,6 +148,7 @@ class MirrorIntegrationProcess:
         http_listen: str = DEFAULT_HTTP_LISTEN,
         publisher_listen: str = DEFAULT_PUBLISHER_LISTEN,
         ready_timeout_seconds: float = 30.0,
+        lan_config: Path | None = None,
         popen=subprocess.Popen,
     ) -> None:
         self.http_address = _split_loopback_address(http_listen)
@@ -155,6 +156,7 @@ class MirrorIntegrationProcess:
         self.go_binary = go_binary
         self.workdir = Path(workdir)
         self.ready_timeout_seconds = ready_timeout_seconds
+        self.lan_config = lan_config
         self._popen = popen
         self.process: subprocess.Popen | None = None
         self.publisher_address: tuple[str, int] | None = None
@@ -169,6 +171,7 @@ class MirrorIntegrationProcess:
             _format_address(self.http_address),
             "--publisher-listen",
             _format_address(self.requested_publisher_address),
+            *(["--lan-config", str(self.lan_config)] if self.lan_config is not None else []),
         ]
 
     def start(self) -> tuple[str, int]:
@@ -456,6 +459,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--ui-socket", default=os.environ.get("ZOOMPILOT_RAW_UI_IPC_SOCKET", DEFAULT_UI_SOCKET))
     parser.add_argument("--encoder", default=PRODUCT_ENCODER)
     parser.add_argument("--ffmpeg", default="ffmpeg")
+    parser.add_argument("--lan-config", type=Path, help="explicit private-LAN HTTPS configuration")
     parser.add_argument("--synthetic", action="store_true", help="explicit UI fixture mode; never reads source devices")
     parser.add_argument("--synthetic-width", type=int, default=320)
     parser.add_argument("--synthetic-height", type=int, default=240)
@@ -468,6 +472,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.synthetic and args.encoder != SYNTHETIC_ENCODER:
         parser.error("--synthetic requires explicit --encoder libx264")
+    if args.lan_config is not None and args.synthetic:
+        parser.error("synthetic dispatcher cannot open LAN signaling")
     if not args.synthetic and args.encoder != PRODUCT_ENCODER:
         parser.error("real-source mode requires --encoder h264_v4l2m2m")
     if args.ready_timeout <= 0 or args.poll_interval <= 0 or args.demand_poll_interval <= 0:
@@ -503,6 +509,7 @@ def main(argv: list[str] | None = None) -> int:
         http_listen=args.http_listen,
         publisher_listen=args.publisher_listen,
         ready_timeout_seconds=args.ready_timeout,
+        lan_config=args.lan_config.resolve() if args.lan_config is not None else None,
     )
     try:
         publisher_address = integration.start()

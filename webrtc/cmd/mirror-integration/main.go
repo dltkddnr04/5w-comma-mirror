@@ -4,6 +4,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -12,6 +14,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"strings"
@@ -221,6 +224,7 @@ func integrationHandler(server *webrtcmirror.Server, broker *webrtcmirror.Broker
 func main() {
 	httpAddress := flag.String("http-listen", "127.0.0.1:8767", "numeric loopback HTTP viewer/signaling address")
 	publisherAddress := flag.String("publisher-listen", "127.0.0.1:8768", "numeric loopback TCP address for CMIP v3 publisher records")
+	lanConfigPath := flag.String("lan-config", "", "explicit JSON config enabling authenticated private-LAN HTTPS offers")
 	flag.Parse()
 	if !numericLoopbackAddress(*httpAddress) || !numericLoopbackAddress(*publisherAddress) {
 		log.Fatal("both listener addresses must be numeric loopback addresses")
@@ -236,6 +240,44 @@ func main() {
 	}
 	broker := webrtcmirror.NewBroker()
 	server := webrtcmirror.NewServer(broker)
+	var lan *webrtcmirror.LANSignaling
+	var lanDiscovery *webrtcmirror.LANDiscovery
+	if *lanConfigPath != "" {
+		configBytes, readErr := os.ReadFile(*lanConfigPath)
+		if readErr != nil || len(configBytes) > 16*1024 {
+			log.Fatal("LAN config is unreadable or exceeds 16 KiB")
+		}
+		var config struct {
+			Bind        string `json:"bind"`
+			Scope       string `json:"scope"`
+			Interface   string `json:"interface"`
+			Certificate string `json:"certificate"`
+			PrivateKey  string `json:"private_key"`
+			Token       string `json:"token"`
+		}
+		if json.Unmarshal(configBytes, &config) != nil || config.Token == "" {
+			log.Fatal("invalid LAN config")
+		}
+		bind, bindErr := netip.ParseAddrPort(config.Bind)
+		scope, scopeErr := netip.ParsePrefix(config.Scope)
+		cert, certErr := tls.LoadX509KeyPair(config.Certificate, config.PrivateKey)
+		if bindErr != nil || scopeErr != nil || certErr != nil || len(config.Token) != 32 {
+			log.Fatal("LAN config requires valid bind, private scope, certificate, and exactly 32-byte token")
+		}
+		lan, err = webrtcmirror.NewLANSignaling(broker, webrtcmirror.LANSignalingConfig{
+			Bind: bind, Scope: scope, Interface: config.Interface, Certificate: cert, TokenDigest: sha256.Sum256([]byte(config.Token)),
+		})
+		if err != nil {
+			log.Fatal(err)
+		}
+		lanDiscovery, err = webrtcmirror.NewLANDiscovery(webrtcmirror.LANSignalingConfig{
+			Bind: bind, Scope: scope, Interface: config.Interface,
+		})
+		if err != nil {
+			log.Printf("LAN discovery unavailable; manual private address entry remains available: %v", err)
+			lanDiscovery = nil
+		}
+	}
 	state := &readinessState{ready: true, httpAddress: httpListener.Addr().String(), publisherAddress: publisherListener.Addr().String()}
 	publisher := &cmipPublisher{broker: broker, state: state}
 	httpServer := &http.Server{
@@ -256,6 +298,20 @@ func main() {
 		}
 		publisherDone <- publisherErr
 	}()
+	if lan != nil {
+		go func() {
+			if serveErr := lan.ListenAndServe(ctx); serveErr != nil {
+				log.Printf("LAN signaling stopped: %v", serveErr)
+			}
+		}()
+	}
+	if lanDiscovery != nil {
+		go func() {
+			if serveErr := lanDiscovery.ListenAndServe(ctx); serveErr != nil {
+				log.Printf("LAN discovery stopped; manual private address entry remains available: %v", serveErr)
+			}
+		}()
+	}
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

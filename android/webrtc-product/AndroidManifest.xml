@@ -1,0 +1,15 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.dltkddnr04.commamirror">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application android:label="Comma Mirror" android:allowBackup="false"
+        android:debuggable="false" android:hardwareAccelerated="true"
+        android:usesCleartextTraffic="false" android:theme="@android:style/Theme.Holo.NoActionBar">
+        <activity android:name="com.nemesis.viewer.MainActivity" android:exported="true"
+            android:configChanges="orientation|screenSize|keyboardHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

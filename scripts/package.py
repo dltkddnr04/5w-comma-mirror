@@ -4,6 +4,7 @@ import configparser
 import hashlib
 import io
 from pathlib import Path
+import re
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,14 +53,26 @@ def build_zip(files):
     return result.getvalue()
 
 
+def versioned_descriptor(descriptor, package_version):
+    if package_version is None:
+        return descriptor
+    if not re.fullmatch(r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){3}", package_version):
+        raise ValueError("Invalid NEMESIS package version (expected four numeric components)")
+    text = descriptor.decode("utf-8")
+    replaced, found = re.subn(r"(?m)^package-version=[^\r\n]+$", "package-version=" + package_version, text)
+    require(found == 1, "Expected one NEMESIS package-version field")
+    return replaced.encode("utf-8")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("apk", type=Path)
     parser.add_argument("--out", type=Path, default=ROOT / "out")
+    parser.add_argument("--package-version", help="Version to set on the Manager descriptor")
     args = parser.parse_args()
     apk = args.apk.read_bytes()
-    package = build_zip({"NEMESIS.data": (ROOT / "nemesis/NEMESIS.data").read_bytes(),
-                         APK_PATH: apk})
+    descriptor = versioned_descriptor((ROOT / "nemesis/NEMESIS.data").read_bytes(), args.package_version)
+    package = build_zip({"NEMESIS.data": descriptor, APK_PATH: apk})
     usb = build_zip({"NEMESIS.data": (ROOT / "nemesis/USB.data").read_bytes(),
                      PACKAGE_PATH: package})
     verify(apk, package, usb)
