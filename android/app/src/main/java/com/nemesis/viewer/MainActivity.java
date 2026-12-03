@@ -1008,7 +1008,7 @@ public final class MainActivity extends Activity {
         FeedState feed = feed(metadata.id);
         feed.metadataKnown = true;
         feed.available = metadata.available;
-        feed.privateFeed = metadata.privateFeed;
+        feed.privateFeed = "driver".equals(feed.id) || metadata.privateFeed;
         feed.metadataEpoch = metadata.epoch;
         feed.metadataSequence = metadata.sequence;
         feed.metadataCaptureAgeMs = metadata.captureAgeMs;
@@ -1272,12 +1272,16 @@ public final class MainActivity extends Activity {
         Long metadataAgeMs;
         String statusOverride;
 
-        FeedState(String id, String label) { this.id = id; this.label = label; }
+        FeedState(String id, String label) {
+            this.id = id;
+            this.label = label;
+            privateFeed = "driver".equals(id);
+        }
 
         String statusText() {
             if (privateFeed) return "Private · unavailable";
             if (statusOverride != null) return statusOverride;
-            if (bitmap != null) return "Seq " + sequence + " · " + width + "×" + height;
+            if (bitmap != null) return "Live";
             return metadataKnown && !available ? "Unavailable" : "Waiting";
         }
 
@@ -1286,7 +1290,8 @@ public final class MainActivity extends Activity {
             bitmap = null;
             sequence = 0; epoch = null; etag = null; lastFreshAt = 0;
             captureAgeMs = null; receivedTimeMs = null; receivedAgeMs = null; serverAgeMs = null;
-            width = height = 0; metadataKnown = false; available = false; privateFeed = false;
+            width = height = 0; metadataKnown = false; available = false;
+            privateFeed = "driver".equals(id);
             metadataEpoch = null; metadataSequence = null; metadataCaptureAgeMs = null;
             metadataReceivedAtMs = null; metadataAgeMs = null; statusOverride = null;
             if (tileImage != null) {
