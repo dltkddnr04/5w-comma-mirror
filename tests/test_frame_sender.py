@@ -88,7 +88,9 @@ class LatestFrameTests(unittest.TestCase):
     def test_interest_rate_tracks_primary_secondary_and_legacy_leases(self) -> None:
         frames = LatestFrame(interest_lease_seconds=0.02)
         self.assertEqual(frames.demand_fps(), 0)
-        frames.request_feed_with_age("wide", role="secondary")
+        frames.request_feed_with_age("wide", role="primary")
+        self.assertEqual(frames.demand_fps(), 0)
+        frames.request_feed_with_age("ui", role="secondary")
         self.assertEqual(frames.demand_fps(), 5)
         frames.request_feed_with_age("ui", role="primary")
         self.assertEqual(frames.demand_fps(), 20)

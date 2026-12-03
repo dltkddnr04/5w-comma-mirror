@@ -159,13 +159,13 @@ class FeedStore:
             return result
 
     def demand_fps(self) -> int:
+        """Return demand for the ZoomPilot UI capture hook."""
         now_ns = time.monotonic_ns()
         with self._lock:
-            if any(now_ns < expiry and fps == 20 for expiry, fps in self._interest_until.values()):
-                return 20
+            expiry, fps = self._interest_until["ui"]
+            if now_ns < expiry:
+                return fps
             if now_ns < self._legacy_interest_until:
-                return 5
-            if any(now_ns < expiry and fps > 0 for expiry, fps in self._interest_until.values()):
                 return 5
             return 0
 

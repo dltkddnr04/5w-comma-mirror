@@ -1,5 +1,6 @@
 """Exercise the real capture, encoding, sender, and browser paths with test pixels."""
 from contextlib import contextmanager
+import io
 import os
 from pathlib import Path
 import shutil
@@ -7,6 +8,7 @@ import threading
 import time
 
 import numpy
+from PIL import Image
 from playwright.sync_api import sync_playwright
 
 from comma.frame_sender import LatestFrame, PublisherServer, ViewerServer
@@ -93,6 +95,12 @@ def main():
                     "([feed, width]) => document.querySelector('[data-feed=' + feed + '] img')?.naturalWidth === width",
                     arg=[feed, expected_width], timeout=10000,
                 )
+            visible = first.screenshot(path=str(evidence / "multiview-ui.png"))
+            pixels = numpy.asarray(Image.open(io.BytesIO(visible)).convert("RGB"))
+            rows, columns = numpy.nonzero((pixels[:, :, 0] > 200) &
+                                         (pixels[:, :, 1] < 50) & (pixels[:, :, 2] < 60))
+            wide_aspect = (columns.max() - columns.min() + 1) / (rows.max() - rows.min() + 1)
+            assert abs(wide_aspect / (168 / 95) - 1) < 0.03, wide_aspect
             ids = ["ui", "wide", "narrow", "driver"]
             for feed in ["wide", "driver", "narrow", "ui"]:
                 first.locator(f"[data-feed='{feed}']").click()
@@ -101,6 +109,8 @@ def main():
                     "cards => cards.map(card => card.dataset.feed)"
                 )
                 assert actual == [candidate for candidate in ids if candidate != feed], actual
+                if feed != "ui":
+                    first.screenshot(path=str(evidence / f"multiview-{feed}.png"))
             assert copies, "Viewer demand never reached capture stage"
             for _ in range(40):
                 diag = first.request.get(f"{url}/v1/status").json().get("diagnostics") or {}
