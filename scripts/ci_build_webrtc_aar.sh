@@ -4,7 +4,7 @@
 set -euo pipefail
 [[ $# == 2 ]] || { echo "usage: $0 SCRATCH_DIR ARTIFACT_DIR" >&2; exit 2; }
 [[ $(uname -s):$(uname -m) == Linux:x86_64 ]] || { echo 'Linux x86_64 required' >&2; exit 2; }
-for tool in git curl python3 gcc make ninja sha1sum sha256sum zip readelf; do
+for tool in git curl python3 gcc g++ make ninja sha1sum sha256sum zip readelf; do
   command -v "$tool" >/dev/null || { echo "Missing tool: $tool" >&2; exit 2; }
 done
 source_rev=29fec66c776740a1b3c796fb9e427396b299f85a
@@ -83,9 +83,22 @@ python build/util/lastchange.py -o build/util/LASTCHANGE
 out=out/webrtc-ci-armv7-api19
 gn_args='target_os="android" target_cpu="arm" arm_version=7 android32_ndk_api_level=19 is_debug=false is_component_build=false rtc_include_tests=false use_goma=false symbol_level=0'
 buildtools/linux64/gn gen "$out" --fail-on-unused-args --args="$gn_args"
+# Clang 10 bundles an old libstdc++. On Ubuntu 24.04 its host linker also
+# loads distro ICU, which requires newer GLIBCXX symbols. Preload only the
+# distro C++ runtime for the host build processes; NDK target linkage is
+# still determined by the pinned toolchain and verified below.
+host_cxx="$(g++ -print-file-name=libstdc++.so.6)"
+host_cxx="$(readlink -f "$host_cxx")"
+case "$host_cxx" in
+  /usr/lib/*|/lib/*) ;;
+  *) echo "Unexpected host libstdc++ location: $host_cxx" >&2; exit 3 ;;
+esac
+test -f "$host_cxx"
+readelf --version-info "$host_cxx" | grep -F 'Name: GLIBCXX_3.4.30' >/dev/null
+LD_PRELOAD="$host_cxx" third_party/llvm-build/Release+Asserts/bin/ld.lld --version
 # Resolve the system Ninja rather than depot_tools' wrapper.
 PATH="$root/Python-2.7.18:$JAVA_HOME/bin:/usr/local/bin:/usr/bin:/bin:$PATH" \
-  ninja -C "$out" -j 4 sdk/android:libwebrtc sdk/android:libjingle_peerconnection_so
+  LD_PRELOAD="$host_cxx" ninja -C "$out" -j 4 sdk/android:libwebrtc sdk/android:libjingle_peerconnection_so
 readelf -h "$out/libjingle_peerconnection_so.so" > "$artifacts/webrtc-armv7-elf.txt"
 readelf -n "$out/libjingle_peerconnection_so.so" >> "$artifacts/webrtc-armv7-elf.txt"
 
