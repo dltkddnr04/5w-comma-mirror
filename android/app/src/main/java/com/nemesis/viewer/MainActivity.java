@@ -57,8 +57,8 @@ public final class MainActivity extends Activity {
     private static final long METADATA_POLL_MS = 1000L;
     private static final long STALE_AFTER_MS = 1500L;
     private static final long MAX_DECODE_PIXELS = 4_000_000L;
-    private static final int BG = Color.rgb(8, 10, 14);
-    private static final int TILE_BG = Color.rgb(20, 24, 31);
+    private static final int BG = 0xff090b0e;
+    private static final int TILE_BG = 0xff242d37;
     private static final int ACCENT = Color.rgb(65, 153, 255);
 
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -80,7 +80,7 @@ public final class MainActivity extends Activity {
     private TextView fullscreenStatus;
     private FrameLayout settingsPanel;
     private FrameLayout diagnosticsPanel;
-    private TextView connectionStatus;
+    private String connectionStatus = "Starting…";
     private TextView diagnosticsText;
     private EditText hostInput;
     private EditText portInput;
@@ -92,6 +92,7 @@ public final class MainActivity extends Activity {
     private boolean running;
     private boolean discovering;
     private boolean metadataBusy;
+    private boolean frameBusy;
     private boolean v2Supported = true;
     private boolean fullscreen;
     private long generation;
@@ -122,8 +123,7 @@ public final class MainActivity extends Activity {
 
     static int secondaryStripWidth(int availableWidthPx, float density) {
         int min = Math.round(112f * density);
-        int max = Math.round(280f * density);
-        int width = Math.min(max, Math.round(availableWidthPx * 0.28f));
+        int width = Math.round(availableWidthPx * 424f / 1832f);
         width = Math.max(min, width);
         return Math.min(width, Math.max(min, availableWidthPx - Math.round(160f * density)));
     }
@@ -143,42 +143,27 @@ public final class MainActivity extends Activity {
         contentRow.setBackgroundColor(BG);
         root.addView(contentRow, new FrameLayout.LayoutParams(-1, -1));
 
-        leftRail = new LinearLayout(this);
+        leftRail = createRail(contentRow);
         leftRail.setId(R.id.left_controls);
-        leftRail.setOrientation(LinearLayout.VERTICAL);
-        leftRail.setGravity(Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        leftRail.setPadding(dp(4), dp(8), dp(4), dp(8));
-        leftRail.setBackgroundColor(Color.rgb(15, 18, 24));
-        contentRow.addView(leftRail, new LinearLayout.LayoutParams(dp(64), -1));
-        TextView brand = new TextView(this);
-        brand.setText("5W\nCOMMA");
-        brand.setTextColor(Color.WHITE);
-        brand.setTextSize(12);
-        brand.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        brand.setGravity(Gravity.CENTER);
-        leftRail.addView(brand, new LinearLayout.LayoutParams(-1, dp(54)));
-
-        connectionStatus = new TextView(this);
-        connectionStatus.setId(R.id.connection_status);
-        connectionStatus.setText("Starting…");
-        connectionStatus.setTextColor(Color.rgb(176, 188, 203));
-        connectionStatus.setTextSize(10);
-        connectionStatus.setGravity(Gravity.CENTER);
-        leftRail.addView(connectionStatus, new LinearLayout.LayoutParams(-1, dp(52)));
-
-        addRailButton(leftRail, R.id.video_back, "Back", v -> onBackPressed());
-        addRailButton(leftRail, R.id.open_settings, "Settings", v -> showPanel(settingsPanel));
-        addRailButton(leftRail, R.id.open_diagnostics, "Info", v -> {
+        addRailButton(leftRail, R.id.fullscreen_toggle, RailIconView.Icon.FULLSCREEN,
+                "Fullscreen", v -> setFullscreen(true));
+        addRailButton(leftRail, R.id.reconnect, RailIconView.Icon.CONNECTION,
+                "Reconnect", v -> restartConnection());
+        addRailButton(leftRail, R.id.open_diagnostics, RailIconView.Icon.INFO, "Diagnostics", v -> {
             refreshDiagnostics();
             showPanel(diagnosticsPanel);
         });
-        addRailButton(leftRail, R.id.reconnect, "Retry", v -> restartConnection());
-        addRailButton(leftRail, R.id.fullscreen_toggle, "Full", v -> setFullscreen(true));
+        addRailButton(leftRail, R.id.open_settings, RailIconView.Icon.SETTINGS,
+                "Settings", v -> showPanel(settingsPanel));
+        addRailButton(leftRail, R.id.video_back, RailIconView.Icon.BACK,
+                "Return to home", v -> finish());
 
         primaryPane = new FrameLayout(this);
         primaryPane.setId(R.id.primary_surface);
         primaryPane.setBackgroundColor(BG);
-        contentRow.addView(primaryPane, new LinearLayout.LayoutParams(0, -1, 1f));
+        LinearLayout.LayoutParams primaryLp = new LinearLayout.LayoutParams(0, -1, 1f);
+        primaryLp.setMargins(dp(4), 0, dp(4), 0);
+        contentRow.addView(primaryPane, primaryLp);
         primaryImage = makeImageView(R.id.primary_image);
         primaryPane.addView(primaryImage, new FrameLayout.LayoutParams(-1, -1));
         primaryPlaceholder = makeOverlayText(R.id.primary_placeholder, "Waiting for Comma UI…");
@@ -200,19 +185,27 @@ public final class MainActivity extends Activity {
         fullscreenPanel.setId(R.id.fullscreen_panel);
         fullscreenPanel.setBackgroundColor(Color.BLACK);
         fullscreenPanel.setVisibility(View.GONE);
+        LinearLayout fullscreenRow = new LinearLayout(this);
+        fullscreenPanel.addView(fullscreenRow, new FrameLayout.LayoutParams(-1, -1));
+        LinearLayout fullscreenRail = createRail(fullscreenRow);
+        addRailButton(fullscreenRail, R.id.fullscreen_back, RailIconView.Icon.MULTIVIEW,
+                "Multiview", v -> setFullscreen(false));
+        addRailButton(fullscreenRail, R.id.open_diagnostics, RailIconView.Icon.INFO, "Diagnostics", v -> {
+            refreshDiagnostics();
+            showPanel(diagnosticsPanel);
+        });
+        addRailButton(fullscreenRail, R.id.open_settings, RailIconView.Icon.SETTINGS,
+                "Settings", v -> showPanel(settingsPanel));
+        addRailButton(fullscreenRail, R.id.video_back, RailIconView.Icon.BACK,
+                "Return to home", v -> finish());
+        FrameLayout fullscreenContent = new FrameLayout(this);
+        fullscreenRow.addView(fullscreenContent, new LinearLayout.LayoutParams(0, -1, 1f));
         fullscreenImage = makeImageView(R.id.fullscreen_image);
-        fullscreenPanel.addView(fullscreenImage, new FrameLayout.LayoutParams(-1, -1));
+        fullscreenContent.addView(fullscreenImage, new FrameLayout.LayoutParams(-1, -1));
         fullscreenFeedName = makeTag(R.id.fullscreen_feed_name, "Comma UI", Gravity.TOP | Gravity.LEFT);
-        fullscreenPanel.addView(fullscreenFeedName, overlayParams(Gravity.TOP | Gravity.LEFT));
+        fullscreenContent.addView(fullscreenFeedName, overlayParams(Gravity.TOP | Gravity.LEFT));
         fullscreenStatus = makeTag(R.id.fullscreen_feed_status, "Waiting for frame", Gravity.BOTTOM | Gravity.LEFT);
-        fullscreenPanel.addView(fullscreenStatus, overlayParams(Gravity.BOTTOM | Gravity.LEFT));
-        Button exitFullscreen = new Button(this);
-        exitFullscreen.setId(R.id.fullscreen_back);
-        exitFullscreen.setText("Back to tiles");
-        exitFullscreen.setOnClickListener(v -> setFullscreen(false));
-        FrameLayout.LayoutParams exitLp = new FrameLayout.LayoutParams(dp(148), dp(48), Gravity.TOP | Gravity.RIGHT);
-        exitLp.setMargins(0, dp(8), dp(8), 0);
-        fullscreenPanel.addView(exitFullscreen, exitLp);
+        fullscreenContent.addView(fullscreenStatus, overlayParams(Gravity.BOTTOM | Gravity.LEFT));
         root.addView(fullscreenPanel, new FrameLayout.LayoutParams(-1, -1));
 
         settingsPanel = buildSettingsPanel();
@@ -254,7 +247,7 @@ public final class MainActivity extends Activity {
             if (feed.id.equals(selectedFeedId)) continue;
             if (feed.tile.getParent() != null) ((android.view.ViewGroup) feed.tile.getParent()).removeView(feed.tile);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, 0, 1f);
-            lp.bottomMargin = i == FEED_IDS.length - 1 ? 0 : dp(2);
+            lp.bottomMargin = secondaryStrip.getChildCount() == count - 1 ? 0 : dp(4);
             secondaryStrip.addView(feed.tile, lp);
         }
         if (secondaryStrip.getChildCount() != count) throw new IllegalStateException("Canonical secondary count changed");
@@ -263,7 +256,7 @@ public final class MainActivity extends Activity {
     private void updateSecondaryStripWidth() {
         if (root == null || secondaryStrip == null || root.getWidth() <= 0) return;
         float density = getResources().getDisplayMetrics().density;
-        int available = root.getWidth() - dp(64);
+        int available = root.getWidth() - dp(80) - dp(8);
         int width = secondaryStripWidth(available, density);
         LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) secondaryStrip.getLayoutParams();
         if (lp.width != width) {
@@ -344,15 +337,24 @@ public final class MainActivity extends Activity {
         return lp;
     }
 
-    private void addRailButton(LinearLayout rail, int id, String label, View.OnClickListener listener) {
-        Button button = new Button(this);
+    private LinearLayout createRail(LinearLayout row) {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.setBackgroundColor(0xff181d24);
+        row.addView(scroll, new LinearLayout.LayoutParams(dp(80), -1));
+        LinearLayout rail = new LinearLayout(this);
+        rail.setOrientation(LinearLayout.VERTICAL);
+        rail.setPadding(dp(8), dp(8), dp(8), dp(8));
+        scroll.addView(rail);
+        return rail;
+    }
+
+    private void addRailButton(LinearLayout rail, int id, RailIconView.Icon icon,
+                               String label, View.OnClickListener listener) {
+        RailIconView button = new RailIconView(this, icon, label);
         button.setId(id);
-        button.setText(label);
-        button.setTextSize(10);
-        button.setMinWidth(0);
-        button.setPadding(dp(1), 0, dp(1), 0);
         button.setOnClickListener(listener);
-        rail.addView(button, new LinearLayout.LayoutParams(-1, dp(48)));
+        rail.addView(button, new LinearLayout.LayoutParams(-1, dp(52)));
     }
 
     private FrameLayout buildSettingsPanel() {
@@ -378,11 +380,13 @@ public final class MainActivity extends Activity {
         Button save = new Button(this);
         save.setId(R.id.save_settings);
         save.setText("Save and reconnect");
+        styleButton(save);
         save.setOnClickListener(v -> saveAndReconnect());
         content.addView(save, buttonParams());
         Button discover = new Button(this);
         discover.setId(R.id.discover_server);
         discover.setText("Discover and connect");
+        styleButton(discover);
         discover.setOnClickListener(v -> {
             saveSettings();
             stopConnection();
@@ -393,6 +397,7 @@ public final class MainActivity extends Activity {
         Button back = new Button(this);
         back.setId(R.id.settings_back);
         back.setText("Back");
+        styleButton(back);
         back.setOnClickListener(v -> showVideo());
         content.addView(back, buttonParams());
         return panel;
@@ -417,6 +422,7 @@ public final class MainActivity extends Activity {
         Button back = new Button(this);
         back.setId(R.id.diagnostics_back);
         back.setText("Back");
+        styleButton(back);
         back.setOnClickListener(v -> showVideo());
         content.addView(back, buttonParams());
         return panel;
@@ -606,6 +612,7 @@ public final class MainActivity extends Activity {
         running = true;
         discovering = false;
         metadataBusy = false;
+        frameBusy = false;
         v2Supported = true;
         secondaryCursor = 0;
         nextPrimaryAt = 0;
@@ -633,7 +640,7 @@ public final class MainActivity extends Activity {
         String host = hostInput.getText().toString().trim();
         String portText = portInput.getText().toString().trim();
         if (host.isEmpty()) return null;
-        if (!isPrivateIpv4(host)) {
+        if (!isAllowedPrivateIpv4(host)) {
             showConnectionError("Enter a private IPv4 address or leave blank to discover");
             return null;
         }
@@ -651,7 +658,7 @@ public final class MainActivity extends Activity {
     }
 
     private boolean isAllowedPrivateIpv4(String host) {
-        String[] parts = host.split("\\\\.", -1);
+        String[] parts = host.split("\\.", -1);
         if (parts.length != 4) return false;
         int[] octets = new int[4];
         try {
@@ -667,10 +674,6 @@ public final class MainActivity extends Activity {
                 || (octets[0] == 127 && octets[1] == 0 && octets[2] == 0 && octets[3] == 1)
                 || (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31)
                 || (octets[0] == 192 && octets[1] == 168);
-    }
-
-    private boolean isPrivateIpv4(String host) {
-        return isAllowedPrivateIpv4(host) && !host.startsWith("127.");
     }
 
     private void discoverAndConnect() {
@@ -754,7 +757,7 @@ public final class MainActivity extends Activity {
     }
 
     private void requestNextFrame(long current) {
-        if (!running || !resumed || current != generation) return;
+        if (!running || !resumed || current != generation || frameBusy) return;
         long now = android.os.SystemClock.uptimeMillis();
         FeedState target;
         boolean primaryRequest;
@@ -773,10 +776,11 @@ public final class MainActivity extends Activity {
         }
 
         if (target == null || target.privateFeed || (!v2Supported && !"ui".equals(target.id))) {
-            main.postDelayed(() -> requestNextFrame(current), 10L);
+            main.postDelayed(() -> requestNextFrame(current), EMPTY_BACKOFF_MS);
             return;
         }
         Config snapshot = config;
+        frameBusy = true;
         boolean legacy = !v2Supported;
         String path = legacy ? "/v1/frame" : "/v2/frame/" + target.id;
         String role = legacy ? "secondary" : (primaryRequest ? "primary" : "secondary");
@@ -793,6 +797,7 @@ public final class MainActivity extends Activity {
             }
             final Discovery.Result found = replacement;
             main.post(() -> {
+                if (current == generation) frameBusy = false;
                 if (!running || !resumed || current != generation) {
                     if (result.bitmap != null) result.bitmap.recycle();
                     return;
@@ -867,13 +872,14 @@ public final class MainActivity extends Activity {
             if (!newEpoch && sequence == sequenceBefore && sequenceBefore > 0)
                 return FrameResult.unchanged(responseEtag);
 
-            long age = parseLong(connection.getHeaderField("X-Frame-Age-Ms"), 0);
+            Long reportedFrameAge = parseLongNullable(connection.getHeaderField("X-Frame-Age-Ms"));
+            long age = reportedFrameAge == null ? 0L : reportedFrameAge;
             if (age < 0) age = 0;
             if (age >= STALE_AFTER_MS) return FrameResult.empty("Frame expired before display");
             long ageReadAt = android.os.SystemClock.uptimeMillis();
             int length = connection.getContentLength();
             if (length > MAX_JPEG_BYTES) return FrameResult.error("Frame exceeds 8 MiB");
-            byte[] bytes = readBounded(connection.getInputStream());
+            byte[] bytes = readBounded(connection.getInputStream(), MAX_JPEG_BYTES);
             BitmapFactory.Options bounds = new BitmapFactory.Options();
             bounds.inJustDecodeBounds = true;
             BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
@@ -890,7 +896,7 @@ public final class MainActivity extends Activity {
                 return FrameResult.empty("Frame expired before display");
             }
             return FrameResult.frame(bitmap, feed.id, sequence, bytes.length, epoch, responseEtag,
-                    age, bounds.outWidth, bounds.outHeight,
+                    age, reportedFrameAge, bounds.outWidth, bounds.outHeight,
                     parseLongNullable(connection.getHeaderField("X-Capture-Age-Ms")),
                     parseLongNullable(connection.getHeaderField("X-Received-Time-Unix-Ms")),
                     parseLongNullable(connection.getHeaderField("X-Received-Age-Ms")));
@@ -924,7 +930,7 @@ public final class MainActivity extends Activity {
             feed.captureAgeMs = result.captureAgeMs;
             feed.receivedTimeMs = result.receivedTimeMs;
             feed.receivedAgeMs = result.receivedAgeMs;
-            feed.serverAgeMs = result.ageMs;
+            feed.serverAgeMs = result.reportedFrameAgeMs;
             feed.width = result.width;
             feed.height = result.height;
             feed.available = true;
@@ -1067,14 +1073,14 @@ public final class MainActivity extends Activity {
     }
 
     private void updateConnectionStatus(String status) {
-        connectionStatus.setText(status);
+        connectionStatus = status;
         refreshDiagnostics();
     }
 
     private void refreshDiagnostics() {
         if (diagnosticsText == null) return;
         StringBuilder out = new StringBuilder();
-        out.append("Connection: ").append(connectionStatus.getText()).append('\n');
+        out.append("Connection: ").append(connectionStatus).append('\n');
         out.append("Primary selection: ").append(feed(selectedFeedId).label).append('\n');
         out.append("Canonical order: ui, wide, narrow, driver\n");
         out.append("Remote control: disabled (selection only)\n\n");
@@ -1086,7 +1092,8 @@ public final class MainActivity extends Activity {
                     .append("  sequence: ").append(feed.metadataSequence != null ? feed.metadataSequence : optional(feed.sequence)).append('\n')
                     .append("  capture age ms: ").append(value(feed.captureAgeMs != null ? feed.captureAgeMs : feed.metadataCaptureAgeMs)).append('\n')
                     .append("  received unix ms: ").append(value(feed.receivedTimeMs != null ? feed.receivedTimeMs : feed.metadataReceivedAtMs)).append('\n')
-                    .append("  received age ms: ").append(value(feed.receivedAgeMs != null ? feed.receivedAgeMs : feed.metadataAgeMs)).append('\n')
+                    .append("  metadata freshness age ms: ").append(value(feed.metadataAgeMs)).append('\n')
+                    .append("  received age ms: ").append(value(feed.receivedAgeMs)).append('\n')
                     .append("  frame age ms: ").append(value(feed.serverAgeMs)).append('\n');
         }
         out.append("\nFrames shown: ").append(framesShown)
@@ -1128,6 +1135,7 @@ public final class MainActivity extends Activity {
         running = false;
         discovering = false;
         metadataBusy = false;
+        frameBusy = false;
         generation++;
         main.removeCallbacksAndMessages(null);
         for (FeedState feed : feeds) clearFeed(feed, "Paused");
@@ -1190,14 +1198,14 @@ public final class MainActivity extends Activity {
         return new String(bytes, "UTF-8");
     }
 
-    private static byte[] readBounded(InputStream input) throws IOException {
+    private static byte[] readBounded(InputStream input, int limit) throws IOException {
         try (InputStream in = input; ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             byte[] buffer = new byte[8192];
             int total = 0;
             int count;
             while ((count = in.read(buffer)) != -1) {
                 total += count;
-                if (total > MAX_JPEG_BYTES) throw new IOException("Body exceeds configured limit");
+                if (total > limit) throw new IOException("Body exceeds configured limit");
                 out.write(buffer, 0, count);
             }
             return out.toByteArray();
@@ -1300,26 +1308,28 @@ public final class MainActivity extends Activity {
         static final int FRAME = 1, UNCHANGED = 2, EMPTY = 3, PRIVATE = 4, ERROR = 5, TRANSPORT = 6;
         final int kind; final Bitmap bitmap; final long sequence; final int bytes;
         final String feedId; final String epoch; final String etag; final long ageMs;
+        final Long reportedFrameAgeMs;
         final int width; final int height; final Long captureAgeMs;
         final Long receivedTimeMs; final Long receivedAgeMs; final String message;
         private FrameResult(int kind, Bitmap bitmap, long sequence, int bytes, String feedId,
-                            String epoch, String etag, long ageMs, int width, int height,
+                            String epoch, String etag, long ageMs, Long reportedFrameAgeMs, int width, int height,
                             Long captureAgeMs, Long receivedTimeMs, Long receivedAgeMs, String message) {
             this.kind = kind; this.bitmap = bitmap; this.sequence = sequence; this.bytes = bytes;
             this.feedId = feedId; this.epoch = epoch; this.etag = etag; this.ageMs = ageMs;
+            this.reportedFrameAgeMs = reportedFrameAgeMs;
             this.width = width; this.height = height; this.captureAgeMs = captureAgeMs;
             this.receivedTimeMs = receivedTimeMs; this.receivedAgeMs = receivedAgeMs; this.message = message;
         }
         static FrameResult frame(Bitmap bitmap, String feedId, long sequence, int bytes, String epoch,
-                                 String etag, long ageMs, int width, int height, Long captureAgeMs,
+                                 String etag, long ageMs, Long reportedFrameAgeMs, int width, int height, Long captureAgeMs,
                                  Long receivedTimeMs, Long receivedAgeMs) {
-            return new FrameResult(FRAME, bitmap, sequence, bytes, feedId, epoch, etag, ageMs,
+            return new FrameResult(FRAME, bitmap, sequence, bytes, feedId, epoch, etag, ageMs, reportedFrameAgeMs,
                     width, height, captureAgeMs, receivedTimeMs, receivedAgeMs, null);
         }
-        static FrameResult unchanged(String etag) { return new FrameResult(UNCHANGED, null, 0, 0, null, null, etag, 0, 0, 0, null, null, null, null); }
-        static FrameResult empty(String message) { return new FrameResult(EMPTY, null, 0, 0, null, null, null, 0, 0, 0, null, null, null, message); }
-        static FrameResult privateFeed() { return new FrameResult(PRIVATE, null, 0, 0, null, null, null, 0, 0, 0, null, null, null, "Private feed"); }
-        static FrameResult error(String message) { return new FrameResult(ERROR, null, 0, 0, null, null, null, 0, 0, 0, null, null, null, message); }
-        static FrameResult transport(String message) { return new FrameResult(TRANSPORT, null, 0, 0, null, null, null, 0, 0, 0, null, null, null, message); }
+        static FrameResult unchanged(String etag) { return new FrameResult(UNCHANGED, null, 0, 0, null, null, etag, 0, null, 0, 0, null, null, null, null); }
+        static FrameResult empty(String message) { return new FrameResult(EMPTY, null, 0, 0, null, null, null, 0, null, 0, 0, null, null, null, message); }
+        static FrameResult privateFeed() { return new FrameResult(PRIVATE, null, 0, 0, null, null, null, 0, null, 0, 0, null, null, null, "Private feed"); }
+        static FrameResult error(String message) { return new FrameResult(ERROR, null, 0, 0, null, null, null, 0, null, 0, 0, null, null, null, message); }
+        static FrameResult transport(String message) { return new FrameResult(TRANSPORT, null, 0, 0, null, null, null, 0, null, 0, 0, null, null, null, message); }
     }
 }
