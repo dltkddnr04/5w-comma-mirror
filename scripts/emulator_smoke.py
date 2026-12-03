@@ -83,8 +83,12 @@ def wait_color(expected, ratio=None):
 
 
 @contextmanager
-def mock_stream(jpeg, viewer_port):
+def mock_stream(ui_jpeg, viewer_port):
     frames = LatestFrame()
+    road_fixtures = {
+        "wide": jpeg(320, 180, (245, 15, 15)),
+        "narrow": jpeg(240, 160, (15, 15, 245)),
+    }
     with ViewerServer(("127.0.0.1", viewer_port), frames) as viewer, \
             PublisherServer(("127.0.0.1", 0), frames, PUBLISH_TOKEN) as publisher:
         servers = (viewer, publisher)
@@ -106,10 +110,12 @@ def mock_stream(jpeg, viewer_port):
                     with opener.open(poll, timeout=2) as result:
                         interested = b"true" in result.read()
                     if interested:
-                        upload = urllib.request.Request(url + "/v1/capture", jpeg, headers)
+                        upload = urllib.request.Request(url + "/v1/capture", ui_jpeg, headers)
                         with opener.open(upload, timeout=2) as result:
                             if result.status != 201:
                                 raise RuntimeError(f"Unexpected publish result {result.status}")
+                    for feed, image in road_fixtures.items():
+                        frames.publish(image, feed_id=feed)
                     stop.wait(0.09)
             except Exception as error:
                 errors.append(error)
@@ -127,9 +133,9 @@ def mock_stream(jpeg, viewer_port):
                 raise errors[0]
 
 
-def jpeg(width, height):
+def jpeg(width, height, rgb=(8, 250, 10)):
     result = io.BytesIO()
-    Image.new("RGB", (width, height), (8, 250, 10)).save(result, format="JPEG")
+    Image.new("RGB", (width, height), rgb).save(result, format="JPEG")
     return result.getvalue()
 
 

@@ -10,8 +10,8 @@ android {
         applicationId 'io.github.dltkddnr04.commamirror'
         minSdk 19
         targetSdk 28
-        versionCode 4
-        versionName '0.1.0-preview.4'
+        versionCode 5
+        versionName '0.2.0-dev'
     }
 
     compileOptions {
