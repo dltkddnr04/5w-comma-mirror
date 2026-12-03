@@ -1,0 +1,673 @@
+package webrtcmirror
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/pion/webrtc/v4"
+	"github.com/pion/webrtc/v4/pkg/media"
+)
+
+func testIDR() AccessUnit {
+	return AccessUnit{Feed: "ui", Profile: Primary, Sequence: 1, Timestamp: time.Second, Config: annexB([]byte{0x67, 0x42, 0x00, 0x1f, 0xe5, 0x88, 0x68}, []byte{0x68, 0xce, 0x06, 0xe2}), Payload: annexB([]byte{0x65, 0x88, 0x84}), Keyframe: true}
+}
+
+func testDriverIDR(grant DriverGrant) AccessUnit {
+	unit := testIDR()
+	unit.Feed = "driver"
+	unit.DriverGrant = grant
+	return unit
+}
+
+func annexB(nals ...[]byte) []byte {
+	var out []byte
+	for _, nal := range nals {
+		out = append(out, 0, 0, 0, 1)
+		out = append(out, nal...)
+	}
+	return out
+}
+
+func readRTPAccessUnit(track *webrtc.TrackRemote, timeout time.Duration) ([][]byte, error) {
+	if err := track.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+		return nil, err
+	}
+	var payloads [][]byte
+	for {
+		packet, _, err := track.ReadRTP()
+		if err != nil {
+			return nil, err
+		}
+		payloads = append(payloads, append([]byte(nil), packet.Payload...))
+		if packet.Marker {
+			return payloads, nil
+		}
+	}
+}
+
+func hasRTPPayload(payloads [][]byte, expected []byte) bool {
+	for _, payload := range payloads {
+		if bytes.Equal(payload, expected) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestH264FramingAndAccessUnitValidation(t *testing.T) {
+	unit := testIDR()
+	if err := NewBroker().Publish(unit); err != nil {
+		t.Fatal(err)
+	}
+	length := func(nals ...[]byte) []byte {
+		var out []byte
+		for _, n := range nals {
+			var p [4]byte
+			binary.BigEndian.PutUint32(p[:], uint32(len(n)))
+			out = append(out, p[:]...)
+			out = append(out, n...)
+		}
+		return out
+	}
+	if nals, err := parseNALs(length([]byte{0x67, 1}, []byte{0x68, 1})); err != nil || !containsType(nals, 7) || !containsType(nals, 8) {
+		t.Fatalf("length prefixed parse: %v", err)
+	}
+	unit.Payload = annexB([]byte{0x41, 0x01})
+	if err := NewBroker().Publish(unit); err == nil {
+		t.Fatal("accepted keyframe flag without IDR")
+	}
+	unit = testIDR()
+	unit.Config = annexB([]byte{0x67, 1})
+	if err := NewBroker().Publish(unit); err == nil {
+		t.Fatal("accepted SPS without PPS")
+	}
+}
+
+func TestCanonicalFeedIDsAreCopyAndPublishRequiresValidProfile(t *testing.T) {
+	ids := CanonicalFeedIDs()
+	ids[0] = "mutated"
+	if got := CanonicalFeedIDs(); got[0] != "ui" || got[1] != "wide" || got[2] != "narrow" || got[3] != "driver" {
+		t.Fatalf("canonical order was mutable: %v", got)
+	}
+	unit := testIDR()
+	unit.Profile = ""
+	if err := NewBroker().Publish(unit); err == nil {
+		t.Fatal("publisher accepted invalid feed profile")
+	}
+}
+
+func TestBrokerRejectsOversizedPublisherInputsBeforeFanout(t *testing.T) {
+	b := NewBroker()
+	sub, err := b.Subscribe("ui", Primary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	unit := testIDR()
+	unit.Config = make([]byte, maxCodecConfigBytes+1)
+	if err = b.Publish(unit); err == nil {
+		t.Fatal("oversized codec configuration accepted")
+	}
+	unit = testIDR()
+	unit.Payload = make([]byte, maxPayloadBytes+1)
+	if err = b.Publish(unit); err == nil {
+		t.Fatal("oversized access unit accepted")
+	}
+	select {
+	case <-sub.queue:
+		t.Fatal("invalid publisher input reached subscriber")
+	default:
+	}
+}
+
+func TestDriverSubscriptionMismatchCannotRestoreIDRBoundary(t *testing.T) {
+	b := NewBroker()
+	current := DriverGrant{ID: "current", Epoch: 3}
+	stale := DriverGrant{ID: "stale", Epoch: 2}
+	sub, err := b.SubscribeDriver(Primary, current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	wrongIDR := testDriverIDR(stale)
+	if err = b.Publish(wrongIDR); err != nil {
+		t.Fatal(err)
+	}
+	dependent := testDriverIDR(current)
+	dependent.Keyframe = false
+	dependent.Payload = annexB([]byte{0x41, 0x22})
+	if err = b.Publish(dependent); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-sub.queue:
+		t.Fatal("mismatched IDR restored decoder state")
+	default:
+	}
+	if err = b.Publish(testDriverIDR(current)); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-sub.queue; got.DriverGrant != current || !got.Keyframe {
+		t.Fatal("current grant IDR did not restore decoder state")
+	}
+}
+
+func TestSubscriptionClosePurgesAndJoinsWorkersDuringPublish(t *testing.T) {
+	b := NewBroker()
+	sub, err := b.Subscribe("ui", Primary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hookCalled := make(chan struct{})
+	workerExited := make(chan struct{})
+	if err = sub.startWorkers(1, func() { close(hookCalled) }); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		defer sub.workerDone()
+		<-sub.Done()
+		close(workerExited)
+	}()
+	if err = b.Publish(testIDR()); err != nil {
+		t.Fatal(err)
+	}
+	var publishers sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < 8; i++ {
+		publishers.Add(1)
+		go func() {
+			defer publishers.Done()
+			<-start
+			for n := 0; n < 20; n++ {
+				_ = b.Publish(testIDR())
+			}
+		}()
+	}
+	close(start)
+	sub.Close()
+	publishers.Wait()
+	sub.Close()
+	select {
+	case <-hookCalled:
+	default:
+		t.Fatal("subscription close hook did not run")
+	}
+	select {
+	case <-workerExited:
+	default:
+		t.Fatal("subscription close returned before worker exit")
+	}
+	if len(sub.queue) != 0 {
+		t.Fatalf("subscription retained %d queued frame(s)", len(sub.queue))
+	}
+	replacement, err := b.Subscribe("ui", Primary)
+	if err != nil {
+		t.Fatalf("closed subscription remained registered: %v", err)
+	}
+	replacement.Close()
+}
+
+func TestBrokerProfileAndSlowSubscriberIDRRecovery(t *testing.T) {
+	b := NewBroker()
+	slow, _ := b.Subscribe("ui", Primary)
+	secondary, _ := b.Subscribe("ui", Secondary)
+	defer slow.Close()
+	defer secondary.Close()
+	first := testIDR()
+	preIDR := first
+	preIDR.Keyframe = false
+	preIDR.Payload = annexB([]byte{0x41, 0x01})
+	if err := b.Publish(preIDR); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-slow.queue:
+		t.Fatal("dependent frame delivered before initial IDR")
+	default:
+	}
+	if err := b.Publish(first); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4; i++ {
+		u := first
+		u.Sequence++
+		u.Payload = annexB([]byte{0x41, byte(i + 1)})
+		u.Keyframe = false
+		if err := b.Publish(u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dependent := first
+	dependent.Sequence = 8
+	dependent.Keyframe = false
+	dependent.Payload = annexB([]byte{0x41, 0x09})
+	if err := b.Publish(dependent); err != nil {
+		t.Fatal(err)
+	}
+	recovery := first
+	recovery.Sequence += 10
+	if err := b.Publish(recovery); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-slow.queue; !got.Keyframe {
+		t.Fatal("slow subscriber did not recover at IDR")
+	}
+	select {
+	case <-secondary.queue:
+		t.Fatal("cross-profile delivery")
+	default:
+	}
+}
+
+func TestOfferAnswerFourCanonicalTracksAndDriverRevocation(t *testing.T) {
+	broker := NewBroker()
+	server := NewServer(broker)
+	defer server.Close()
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpServer := httptest.NewUnstartedServer(server.Handler())
+	httpServer.Listener = listener
+	httpServer.Start()
+	defer httpServer.Close()
+	client, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	feeds := []requestFeed{{ID: "ui", Profile: Primary}, {ID: "wide", Profile: Primary}, {ID: "narrow", Profile: Primary}, {ID: "driver", Profile: Primary}}
+	for range feeds {
+		if _, err = client.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gotTrack := make(chan *webrtc.TrackRemote, len(feeds))
+	client.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) { gotTrack <- track })
+	offer, err := client.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gather := webrtc.GatheringCompletePromise(client)
+	if err = client.SetLocalDescription(offer); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-gather:
+	case <-time.After(3 * time.Second):
+		t.Fatal("client ICE gather timeout")
+	}
+	driverGrant, err := server.GrantDriver("synthetic-e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(offerRequest{Offer: *client.LocalDescription(), Feeds: feeds, DriverGrant: &driverGrant})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Post(httpServer.URL+"/v1/offer", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("offer returned %s", resp.Status)
+	}
+	var answer answerResponse
+	if err = json.NewDecoder(resp.Body).Decode(&answer); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(answer.Answer.SDP, " typ host ") || strings.Contains(answer.Answer.SDP, " typ srflx ") || strings.Contains(answer.Answer.SDP, " typ relay ") {
+		t.Fatalf("expected host candidates only: %s", answer.Answer.SDP)
+	}
+	for _, line := range strings.Split(answer.Answer.SDP, "\n") {
+		if strings.Contains(line, "a=candidate:") && !strings.Contains(line, "127.0.0.1") && !strings.Contains(line, "::1") {
+			t.Fatalf("development candidate escaped loopback: %s", line)
+		}
+	}
+	if err = client.SetRemoteDescription(answer.Answer); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for client.ConnectionState() != webrtc.PeerConnectionStateConnected && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if client.ConnectionState() != webrtc.PeerConnectionStateConnected {
+		t.Fatalf("peer did not connect: %s", client.ConnectionState())
+	}
+	tracks := make(map[string]*webrtc.TrackRemote, len(feeds))
+	for i, feed := range feeds {
+		unit := testIDR()
+		unit.Feed = feed.ID
+		unit.Payload = annexB([]byte{0x65, 0x88, byte(i + 1)})
+		if feed.ID == "driver" {
+			unit.DriverGrant = driverGrant
+		}
+		if err = broker.Publish(unit); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range feeds {
+		select {
+		case track := <-gotTrack:
+			if _, duplicate := tracks[track.ID()]; duplicate {
+				t.Fatalf("duplicate track id %q", track.ID())
+			}
+			tracks[track.ID()] = track
+		case <-time.After(5 * time.Second):
+			t.Fatal("receiver track timeout")
+		}
+	}
+	for i, feed := range feeds {
+		track := tracks[feed.ID]
+		if track == nil {
+			t.Fatalf("canonical feed %q did not map to a remote track (got %v)", feed.ID, tracks)
+		}
+		if !strings.EqualFold(track.Codec().MimeType, webrtc.MimeTypeH264) {
+			t.Fatalf("feed %s negotiated unexpected codec %q", feed.ID, track.Codec().MimeType)
+		}
+		payloads, readErr := readRTPAccessUnit(track, 3*time.Second)
+		if readErr != nil {
+			t.Fatalf("feed %s received no initial RTP sample: %v", feed.ID, readErr)
+		}
+		if !hasRTPPayload(payloads, []byte{0x65, 0x88, byte(i + 1)}) {
+			t.Fatalf("feed %s did not receive its distinct synthetic payload", feed.ID)
+		}
+	}
+	if !server.RevokeDriver(driverGrant) {
+		t.Fatal("driver revocation failed")
+	}
+	for i, feed := range feeds {
+		if feed.ID == "driver" {
+			continue
+		}
+		unit := testIDR()
+		unit.Feed = feed.ID
+		unit.Keyframe = false
+		unit.Sequence++
+		unit.Payload = annexB([]byte{0x41, byte(i + 11)})
+		if err = broker.Publish(unit); err != nil {
+			t.Fatal(err)
+		}
+		track := tracks[feed.ID]
+		payloads, readErr := readRTPAccessUnit(track, 2*time.Second)
+		if readErr != nil {
+			t.Fatalf("feed %s stopped after driver revoke: %v", feed.ID, readErr)
+		}
+		if !hasRTPPayload(payloads, []byte{0x41, byte(i + 11)}) {
+			t.Fatalf("feed %s received a non-matching payload after driver revoke", feed.ID)
+		}
+	}
+	if err = broker.Publish(testDriverIDR(driverGrant)); err != nil {
+		t.Fatal(err)
+	}
+	driverTrack := tracks["driver"]
+	if _, readErr := readRTPAccessUnit(driverTrack, 150*time.Millisecond); readErr == nil {
+		t.Fatal("driver track sent RTP after revoke")
+	}
+}
+
+func TestDriverGrantIsCheckedAtActualSendAndRevocationInvalidatesEpoch(t *testing.T) {
+	s := NewServer(NewBroker())
+	token, err := s.GrantDriver("pairing-session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	if err = s.gate.withValid(token, func() error { called = true; return nil }); err != nil || !called {
+		t.Fatalf("valid driver grant not accepted: %v", err)
+	}
+	if !s.RevokeDriver(token) {
+		t.Fatal("grant revoke failed")
+	}
+	called = false
+	if err = s.gate.withValid(token, func() error { called = true; return nil }); err == nil || called {
+		t.Fatal("revoked grant reached send callback")
+	}
+	next, err := s.GrantDriver("next-session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.Epoch <= token.Epoch {
+		t.Fatal("driver epoch did not advance")
+	}
+	if err = s.gate.withValid(token, func() error { return nil }); err == nil {
+		t.Fatal("old grant revived after regrant")
+	}
+}
+
+func TestConcurrentDriverSendAndRevokeAreLinearized(t *testing.T) {
+	b := NewBroker()
+	s := NewServer(b)
+	pc, err := s.newPeerConnection()
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := s.GrantDriver("send-race")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := b.SubscribeDriver(Primary, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var writes atomic.Int32
+	feed := &peerFeed{request: requestFeed{ID: "driver", Profile: Primary}, sub: sub, grant: token}
+	feed.write = func(media.Sample) error {
+		if writes.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+		return nil
+	}
+	p := &peerSession{id: 101, server: s, pc: pc, feeds: map[string]*peerFeed{"driver": feed}, driverGrant: &token, closed: make(chan struct{})}
+	s.mu.Lock()
+	s.peers[p.id] = p
+	s.mu.Unlock()
+	sendDone := make(chan error, 1)
+	go func() { sendDone <- p.sendAccessUnit(feed, testDriverIDR(token), 50*time.Millisecond) }()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("driver send did not enter write boundary")
+	}
+	revokeDone := make(chan bool, 1)
+	go func() { revokeDone <- s.RevokeDriver(token) }()
+	select {
+	case <-revokeDone:
+		t.Fatal("revocation completed while a send held the epoch read lock")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	if err = <-sendDone; err != nil {
+		t.Fatalf("in-flight pre-revoke send failed: %v", err)
+	}
+	select {
+	case ok := <-revokeDone:
+		if !ok {
+			t.Fatal("revoke failed")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("revoke did not complete after send release")
+	}
+	if err = p.sendAccessUnit(feed, testDriverIDR(token), 50*time.Millisecond); err == nil {
+		t.Fatal("stale epoch sent after revoke")
+	}
+	if writes.Load() != 1 {
+		t.Fatalf("stale frame reached sender %d times", writes.Load()-1)
+	}
+	s.Close()
+}
+
+func TestPeerCloseWinsAgainstUnpublishedFeedSetup(t *testing.T) {
+	b := NewBroker()
+	s := NewServer(b)
+	pc, err := s.newPeerConnection()
+	if err != nil {
+		t.Fatal(err)
+	}
+	track, err := webrtc.NewTrackLocalStaticSample(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000}, "ui", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender, err := pc.AddTrack(track)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := b.Subscribe("ui", Primary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &peerSession{id: 102, server: s, pc: pc, feeds: make(map[string]*peerFeed), closed: make(chan struct{})}
+	feed := &peerFeed{request: requestFeed{ID: "ui", Profile: Primary}, sub: sub, sender: sender, track: track}
+	p.mu.Lock()
+	closeDone := make(chan struct{})
+	go func() { p.Close(); close(closeDone) }()
+	<-p.closed // Close has begun but is held before session cleanup by p.mu.
+	installDone := make(chan error, 1)
+	go func() { installDone <- p.installFeeds([]*peerFeed{feed}) }()
+	p.mu.Unlock()
+	if err = <-installDone; err == nil {
+		t.Fatal("feed setup published after peer close began")
+	}
+	p.mu.Lock()
+	feedsEmpty := len(p.feeds) == 0
+	p.mu.Unlock()
+	if !feedsEmpty {
+		t.Fatal("closed peer retained a partially published feed")
+	}
+	sub.Close()
+	_ = sender.Stop()
+	select {
+	case <-sub.Done():
+	default:
+		t.Fatal("unpublished feed subscription was not cleaned up")
+	}
+	select {
+	case <-closeDone:
+	case <-time.After(time.Second):
+		t.Fatal("peer close did not complete")
+	}
+	s.Close()
+}
+
+func TestPeerCloseBetweenFeedPublicationAndWorkerStart(t *testing.T) {
+	b := NewBroker()
+	s := NewServer(b)
+	pc, err := s.newPeerConnection()
+	if err != nil {
+		t.Fatal(err)
+	}
+	track, err := webrtc.NewTrackLocalStaticSample(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000}, "ui", "setup-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender, err := pc.AddTrack(track)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := b.Subscribe("ui", Primary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &peerSession{id: 103, server: s, pc: pc, feeds: make(map[string]*peerFeed), closed: make(chan struct{})}
+	feed := &peerFeed{request: requestFeed{ID: "ui", Profile: Primary}, sub: sub, sender: sender, track: track}
+	if err = p.publishFeeds([]*peerFeed{feed}); err != nil {
+		t.Fatal(err)
+	}
+	p.Close()
+	if err = p.startFeedWorkers([]*peerFeed{feed}); err == nil {
+		t.Fatal("worker started after peer cleanup")
+	}
+	select {
+	case <-sub.Done():
+	default:
+		t.Fatal("published feed subscription was not removed by close")
+	}
+	p.mu.Lock()
+	remaining := len(p.feeds)
+	p.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("peer retained %d feeds after close", remaining)
+	}
+	s.Close()
+}
+
+func TestPeerEstablishmentTimeoutCleansSessionAndCanBeCanceled(t *testing.T) {
+	newSession := func(t *testing.T) (*Server, *peerSession) {
+		t.Helper()
+		s := NewServer(NewBroker())
+		pc, err := s.newPeerConnection()
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := &peerSession{id: 99, server: s, pc: pc, feeds: make(map[string]*peerFeed), closed: make(chan struct{})}
+		pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) { p.connectionStateChanged(state) })
+		s.mu.Lock()
+		s.peers[p.id] = p
+		s.mu.Unlock()
+		return s, p
+	}
+	t.Run("expires unconnected peer", func(t *testing.T) {
+		s, p := newSession(t)
+		defer s.Close()
+		p.startEstablishTimeout(20 * time.Millisecond)
+		select {
+		case <-p.closed:
+		case <-time.After(time.Second):
+			t.Fatal("unconnected peer did not expire")
+		}
+		cleanupDeadline := time.Now().Add(time.Second)
+		for {
+			s.mu.Lock()
+			_, retained := s.peers[p.id]
+			s.mu.Unlock()
+			if !retained {
+				break
+			}
+			if time.Now().After(cleanupDeadline) {
+				t.Fatal("expired peer remained registered")
+			}
+			time.Sleep(time.Millisecond)
+		}
+	})
+	t.Run("connected peer cancels deadline", func(t *testing.T) {
+		s, p := newSession(t)
+		defer s.Close()
+		p.startEstablishTimeout(20 * time.Millisecond)
+		p.connectionStateChanged(webrtc.PeerConnectionStateConnected)
+		time.Sleep(40 * time.Millisecond)
+		select {
+		case <-p.closed:
+			t.Fatal("connected peer was closed by stale deadline")
+		default:
+		}
+	})
+}
+
+func TestLoopbackHandlerAndListenerRejectExternalBind(t *testing.T) {
+	s := NewServer(NewBroker())
+	defer s.Close()
+	r := httptest.NewRequest(http.MethodGet, "http://example/healthz", nil)
+	r.RemoteAddr = "192.0.2.4:1234"
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("non-loopback request status %d", w.Code)
+	}
+	if err := s.ListenAndServe(context.Background(), "0.0.0.0:0"); err == nil {
+		t.Fatal("external bind accepted")
+	}
+}

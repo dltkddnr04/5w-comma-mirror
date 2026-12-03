@@ -1,5 +1,15 @@
 # Experimental ZoomPilot renderer capture
 
+> **Lifecycle note:** this page describes the legacy preview hook and its
+> loopback JPEG publisher. M2's raw RGBA `AF_UNIX` producer/receiver and the
+> renderer opt-in are wired through `install_capture.py`, but remain off
+> unless `ZOOMPILOT_RAW_UI_IPC=1` is set. They are not connected to a deployed
+> sender, WebRTC peer, or viewer. The road/driver adapters are coordinated in
+> software only and are not connected to a media server.
+> Do not treat this experimental hook or the adapter unit tests as a verified
+> 4-feed/WebRTC product path. See [architecture status](../docs/architecture.md)
+> and [source evidence](ROAD_FEED.md).
+
 This optional patch captures the final raylib CPU framebuffer after widgets and
 debug overlays have drawn, immediately before `rl.end_drawing()`. It does not
 modify control, driving, or vehicle code. Nothing is installed or activated by

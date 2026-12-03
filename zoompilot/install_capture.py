@@ -20,6 +20,8 @@ UPSTREAM_COMMIT = "62258a0d7ca1cbcf2267013bf2f77319fddb3ba0"
 UPSTREAM_BLOB = "0b3c774c82152b03f26c207a959e5562953b5363"
 RENDERER_RELATIVE = Path("openpilot/system/ui/lib/application.py")
 HOOK_RELATIVE = Path("openpilot/system/ui/lib/zoompilot_capture.py")
+RAW_IPC_RELATIVE = Path("openpilot/system/ui/lib/zoompilot_raw_ipc.py")
+CONTRACT_RELATIVE = Path("openpilot/system/ui/lib/zoompilot_media_contract.py")
 MARKER = "# ZOOMPILOT_CAPTURE_HOOK"
 CALL = (
   "        try:\n"
@@ -42,6 +44,15 @@ def blob_sha(data: bytes) -> str:
 
 def hook_path() -> Path:
   return Path(__file__).with_name("capture_hook.py")
+
+
+def managed_helpers() -> tuple[tuple[Path, Path], ...]:
+  root = Path(__file__).resolve().parent.parent
+  return (
+    (HOOK_RELATIVE, hook_path()),
+    (RAW_IPC_RELATIVE, root / "zoompilot/ui_source.py"),
+    (CONTRACT_RELATIVE, root / "comma/media_contract.py"),
+  )
 
 
 def replace_if_unchanged(path: Path, expected: bytes, updated: bytes) -> None:
@@ -91,52 +102,59 @@ def modified_source(pristine: bytes) -> bytes:
 
 def install(root: Path) -> None:
   renderer = root / RENDERER_RELATIVE
-  helper = root / HOOK_RELATIVE
+  helpers = tuple((root / relative, source.read_bytes())
+                  for relative, source in managed_helpers())
   if renderer.is_symlink():
     raise ValueError(f"refusing install through renderer symlink: {renderer}")
   source = renderer.read_bytes()
-  helper_bytes = hook_path().read_bytes()
   # Repeating the same install must never create another hook or overwrite edits.
   pristine = source.replace(CALL.encode(), b"", 1).replace(IMPORT.encode(), b"", 1)
   if (pristine != source and blob_sha(pristine) == UPSTREAM_BLOB
-      and source == modified_source(pristine) and not helper.is_symlink()
-      and helper.is_file() and helper.read_bytes() == helper_bytes):
+      and source == modified_source(pristine)
+      and all(not path.is_symlink() and path.is_file() and path.read_bytes() == data
+              for path, data in helpers)):
     print("Capture hook already installed")
     return
   if blob_sha(source) != UPSTREAM_BLOB:
     raise ValueError(f"refusing install: {renderer} is not pinned upstream blob {UPSTREAM_BLOB}")
-  if helper.exists():
-    raise ValueError(f"refusing install: helper already exists: {helper}")
+  for path, _ in helpers:
+    if path.exists() or path.is_symlink():
+      raise ValueError(f"refusing install: helper already exists: {path}")
   updated = modified_source(source)
-  # Establish ownership of the helper path before replacing renderer source.
-  with helper.open("xb") as output:
-    created = os.fstat(output.fileno())
-    try:
-      output.write(helper_bytes)
-      output.flush()
-      preserve_metadata(output.fileno(), renderer.stat())
-      os.fsync(output.fileno())
-    except Exception:
-      if not helper.is_symlink() and os.path.samestat(created, helper.stat()):
-        helper.unlink()
-      raise
+  created_helpers = []
   try:
+    # Establish ownership of every helper path before replacing renderer source.
+    for helper, helper_bytes in helpers:
+      with helper.open("xb") as output:
+        created = os.fstat(output.fileno())
+        created_helpers.append((helper, created, helper_bytes))
+        output.write(helper_bytes)
+        output.flush()
+        preserve_metadata(output.fileno(), renderer.stat())
+        os.fsync(output.fileno())
     replace_if_unchanged(renderer, source, updated)
   except Exception:
-    # Remove only the exact helper file this install created.
-    if helper.is_file() and not helper.is_symlink() and helper.read_bytes() == helper_bytes:
-      helper.unlink()
+    # Remove only helper inodes created by this transaction with expected bytes.
+    for helper, created, helper_bytes in reversed(created_helpers):
+      try:
+        if (helper.is_file() and not helper.is_symlink()
+            and os.path.samestat(created, helper.stat())
+            and helper.read_bytes() == helper_bytes):
+          helper.unlink()
+      except OSError:
+        pass
     raise
   print(f"Installed optional capture hook for upstream {UPSTREAM_COMMIT} in {root}")
 
 
 def uninstall(root: Path) -> None:
   renderer = root / RENDERER_RELATIVE
-  helper = root / HOOK_RELATIVE
-  if renderer.is_symlink() or helper.is_symlink():
+  helpers = tuple((root / relative, source.read_bytes())
+                  for relative, source in managed_helpers())
+  if renderer.is_symlink() or any(path.is_symlink() for path, _ in helpers):
     raise ValueError("refusing uninstall through symlinks")
   source = renderer.read_bytes()
-  if blob_sha(source) == UPSTREAM_BLOB and not helper.exists():
+  if blob_sha(source) == UPSTREAM_BLOB and not any(path.exists() for path, _ in helpers):
     print("Capture hook already absent")
     return
   pristine = source.decode("utf-8")
@@ -145,10 +163,12 @@ def uninstall(root: Path) -> None:
   restored = pristine.replace(CALL, "", 1).replace(IMPORT, "", 1).encode("utf-8")
   if blob_sha(restored) != UPSTREAM_BLOB:
     raise ValueError("refusing uninstall: removing hook would not restore pinned upstream bytes")
-  if not helper.is_file() or helper.read_bytes() != hook_path().read_bytes():
-    raise ValueError("refusing uninstall: helper is missing or was edited")
+  for helper, helper_bytes in helpers:
+    if not helper.is_file() or helper.read_bytes() != helper_bytes:
+      raise ValueError(f"refusing uninstall: helper is missing or was edited: {helper}")
   replace_if_unchanged(renderer, source, restored)
-  helper.unlink()
+  for helper, _ in helpers:
+    helper.unlink()
   print(f"Removed optional capture hook from {root}")
 
 

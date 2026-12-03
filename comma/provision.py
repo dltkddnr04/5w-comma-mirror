@@ -149,17 +149,22 @@ def _preflight_capture(root: Path, *, installed: bool = False, legacy_helper: bo
     raise ProvisionError(f"refusing install: unowned capture helper already exists: {helper}")
 
 
-def _wait_for_sender(timeout: float = 15.0) -> bool:
+def _wait_for_sender(address: str, timeout: float = 15.0) -> bool:
   deadline = time.monotonic() + timeout
   while time.monotonic() < deadline:
-    connection = http.client.HTTPConnection("127.0.0.1", 8765, timeout=1.0)
+    # Probe the same private interface address that clients will use. The
+    # service intentionally does not expose its viewer API on loopback.
+    connection = http.client.HTTPConnection(address, 8765, timeout=1.0)
     try:
       connection.request("GET", "/v1/status")
       response = connection.getresponse()
       if response.status == 200:
         import json
-        if json.loads(response.read(1024)).get("status") == "ready":
-          return True
+        body = response.read(65537)
+        if len(body) <= 65536:
+          payload = json.loads(body)
+          if isinstance(payload, dict) and payload.get("status") == "ready":
+            return True
     except (OSError, http.client.HTTPException, ValueError):
       pass
     finally:
@@ -187,7 +192,7 @@ def _wait_for_preview2_sender(publisher_token: str, timeout: float = 10.0) -> bo
 
 
 def _ready_or_raise(readiness_check: Callable[[str], bool] | None, address: str) -> None:
-  ready = readiness_check(address) if readiness_check else _wait_for_sender()
+  ready = readiness_check(address) if readiness_check else _wait_for_sender(address)
   if not ready:
     raise ProvisionError("sender service did not become ready; installation was rolled back")
 
@@ -932,10 +937,12 @@ def status(*, runner: Runner = subprocess.run, home: Path | None = None,
     address = manifest.get("viewer_host") or provision_system.detect_wifi_interface(interface)["ipv4"]
     endpoint = f"{address}:8765"
   except (OSError, ValueError):
+    address = None
     endpoint = "no private Wi-Fi address"
   if active == "yes":
     ready = (_wait_for_preview2_sender(manifest["publisher_token"], 1.0)
-             if manifest.get("version") == LEGACY_MANIFEST_VERSION else _wait_for_sender(1.0))
+             if manifest.get("version") == LEGACY_MANIFEST_VERSION
+             else bool(address and _wait_for_sender(address, 1.0)))
   else:
     ready = False
   result = {"installed": "yes", "active": active, "managed_state": str(state),

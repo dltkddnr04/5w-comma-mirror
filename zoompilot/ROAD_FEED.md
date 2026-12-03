@@ -1,83 +1,111 @@
-# Road-camera adapter evidence
+# ZoomPilot source adapter evidence
 
-## Decision
+All source references in this document are pinned to
+[`62258a0d7ca1cbcf2267013bf2f77319fddb3ba0`](https://github.com/zoompilot/zoompilot/commit/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0).
+The raw UI source now has an opt-in hook through `capture_hook.py` and a
+private local `AF_UNIX` receiver. `ZOOMPILOT_RAW_UI_IPC=1` enables that path;
+the existing JPEG capture remains the default. No hook is installed or
+activated on a device by this work. The sources and coordinator are not wired
+to a sender, WebRTC peer, Android decoder, or the legacy JPEG publisher.
 
-No VisionIPC road-camera adapter is enabled or included in this preview. The
-pinned source shows how the UI renders camera buffers, but it does not provide
-enough evidence to prove that a separate consumer can safely acquire, retain,
-and release those buffers without consuming reader slots or interacting with
-the camera encoder. The UI-only framebuffer capture remains the available
-preview source.
+## Feed mapping and selected road source
 
-## Verified in the pinned renderer revision
+| Canonical feed | ZoomPilot source | Adapter state |
+| --- | --- | --- |
+| `ui` | Final Raylib CPU framebuffer | Opt-in renderer hook, owned RGBA snapshot, bounded local `AF_UNIX` receiver and installer helper packaging are implemented; default remains the legacy JPEG branch. |
+| `wide` | `camerad` / `VISION_STREAM_WIDE_ROAD` (VisionIPC stream 2); conditional `livestreamWideRoadEncodeData` H.264 | Raw NV12 and passive H.264 adapters can be selected explicitly by `feed_coordinator.py`; target binding, reader budget, and H.264 publisher availability are untested. |
+| `narrow` | `camerad` / `VISION_STREAM_NARROW_ROAD` (VisionIPC stream 0); conditional `livestreamNarrowRoadEncodeData` H.264 | Same as `wide`. |
+| `driver` | `camerad` / `VISION_STREAM_CABIN` (stream 1), joined to `driverStateV2` by `frameId` | Consent-gated owned-frame/model adapter and lazy pinned API readers implemented in `driver_source.py`; physical VisionIPC unsubscribe remains gated. No overlay is emitted. |
 
-The source inspected is `zoompilot/zoompilot` commit
-`62258a0d7ca1cbcf2267013bf2f77319fddb3ba0`.
+The upstream [`modeld.py`](https://github.com/zoompilot/zoompilot/blob/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0/openpilot/selfdrive/modeld/modeld.py#L252-L277)
+uses conflated `VisionIpcClient` readers for the wide and narrow streams.
+[`visionipc.py`](https://github.com/zoompilot/zoompilot/blob/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0/openpilot/cereal/visionipc.py#L1-L9)
+maps narrow road to stream 0, cabin to 1, and wide road to 2. The exact pinned
+[`visionipc_py.cc`](https://github.com/zoompilot/zoompilot/blob/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0/msgq_repo/msgq/visionipc/visionipc_py.cc)
+binding exposes `VisionBuf.data` as a memoryview and exposes width, height,
+stride and UV offset; it does **not** expose `VisionBuf.len`. It also exposes
+`VisionIpcClient.frame_id`, `timestamp_sof`, `timestamp_eof`, and `valid`.
+The adapter copies the shared ring-buffer view into owned bytes before
+returning it and validates the exported byte count and NV12 planes.
 
-- [`cameraview.py`](https://github.com/zoompilot/zoompilot/blob/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0/openpilot/selfdrive/ui/onroad/cameraview.py)
-  creates one persistent `VisionIpcClient` per stream and explicitly says to
-  reuse clients because destroying one does not reclaim its message-queue
-  reader slot. Its render method polls `recv(timeout_ms=0)`, retains a
-  `VisionBuf`, and passes the buffer's NV12 data directly to `rl.cpu.nv12`.
-  This establishes the UI's same-thread rendering use, not an independent
-  consumer's buffer lifetime or slot budget.
-- [`encoderd.cc`](https://github.com/zoompilot/zoompilot/blob/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0/openpilot/system/loggerd/encoderd.cc)
-  reads the road stream with a `VisionIpcClient`; on comma hardware it selects
-  `V4LEncoder`. The same file creates a separate `JpegEncoder` only for the
-  configured thumbnail path. Its normal camera array and `--stream` camera
-  array are distinct; the latter is selected only by the explicit `--stream`
-  argument.
-- [`v4l_encoder.cc`](https://github.com/zoompilot/zoompilot/blob/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0/openpilot/system/loggerd/encoder/v4l_encoder.cc)
-  opens the Qualcomm V4L2 encoder device, issues format/control/buffer/stream
-  ioctls, and enqueues the incoming `VisionBuf` pointer. It is not a passive
-  JPEG API and must not be instantiated or reconfigured by the mirror.
-- [`v4l_encoder.h`](https://github.com/zoompilot/zoompilot/blob/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0/openpilot/system/loggerd/encoder/v4l_encoder.h)
-  exposes that encoder's input format and callbacks, but not an independent
-  safe reader or a read-only JPEG request interface.
-- [`camera_common.cc`](https://github.com/zoompilot/zoompilot/blob/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0/openpilot/system/camerad/cameras/camera_common.cc)
-  shows camerad publishing camera buffers through `VisionIpcServer`.
-- [`video.py`](https://github.com/zoompilot/zoompilot/blob/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0/openpilot/system/webrtc/device/video.py)
-  maps road and wide road to encoded Cereal topics
-  `livestreamNarrowRoadEncodeData` and `livestreamWideRoadEncodeData`. It
-  concatenates each encoded frame header and payload. Its WebRTC track also
-  writes `LivestreamRequestKeyframe` through `Params`; it is not a read-only
-  adapter to instantiate for the mirror.
-- [`loggerd.h`](https://github.com/zoompilot/zoompilot/blob/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0/openpilot/system/loggerd/loggerd.h)
-  configures those separate live streams as `QCAMERA_H264`; they are not the
-  JPEG frames accepted by the current mirror publisher. The live stream topics
-  are available only when the separate stream encoder session is already
-  running.
+`camerad` SOF/EOF values use `CLOCK_BOOTTIME` nanoseconds. The pinned
+[`camera pipeline`](https://github.com/zoompilot/zoompilot/blob/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0/openpilot/selfdrive/camerad/cameras/spectra.cc)
+computes processing age with `nanos_since_boot() - timestamp_eof`; the pinned
+VisionIPC binding carries these timestamps from the publisher. The adapter
+compares source age only against the same BOOTTIME clock domain. In contrast,
+the pinned Cereal [`messaging.new_message`](https://github.com/zoompilot/zoompilot/blob/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0/openpilot/cereal/messaging/__init__.py)
+sets `logMonoTime` using Python `time.monotonic()`. Driver model freshness is
+therefore checked in MONOTONIC separately; camera and model timestamps are
+never subtracted across domains. The DriverStateV2 `frameId` is the only join
+key. The adapter retains upstream-native orientation and does not infer rotation. NV12 stride,
+UV offset, image orientation, reader-slot headroom, and frame freshness must
+still be confirmed on comma four.
 
-## Missing source evidence
+## H.264 preference and availability
 
-The pinned repository does not expose the `msgq/visionipc` implementation via
-GitHub file contents. Fetch attempts for the client and buffer files
-(`visionipc_client.{h,cc}`, `visionbuf.h`, and the Python binding) returned
-404. Its `.gitmodules` file was also unavailable at pinned commit
-`62258a0d7ca1cbcf2267013bf2f77319fddb3ba0`. The current ZoomPilot default
-branch's `.gitmodules` maps `msgq_repo` to `https://github.com/sunnypilot/msgq.git`,
-but does not establish which external commit is paired with the pinned renderer.
+The standard road encoder is configured as `FULL_HEVC` on device in
+[`loggerd.h`](https://github.com/zoompilot/zoompilot/blob/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0/openpilot/system/loggerd/loggerd.h#L18-L20).
+ZoomPilot's H.264 topics are a separate live-stream path:
 
-The public [`sunnypilot/msgq` client source](https://github.com/sunnypilot/msgq/blob/master/msgq/visionipc/visionipc_client.cc)
-and [Python binding](https://github.com/sunnypilot/msgq/blob/master/msgq/visionipc/visionipc_py.cc)
-provide additional, unpinned evidence: `recv()` returns an internal
-`VisionBuf`, `connect()` is explicitly not thread safe and frees/remaps those
-buffers, and Python exposes `.data` as a memoryview tied to the buffer object.
-The [public tests](https://github.com/sunnypilot/msgq/blob/master/msgq/visionipc/tests/test_visionipc.py)
-show the memoryview is writable and holds the client alive. These files are
-from the public default branch, not a verified submodule commit for the pinned
-renderer; they do not supply the missing exact-revision ownership/slot contract.
+| Upstream topic | Source |
+| --- | --- |
+| `livestreamWideRoadEncodeData` | `wideRoad` |
+| `livestreamNarrowRoadEncodeData` | `road` |
+| `livestreamCabinEncodeData` | `driver` |
 
-## Scope held back
+The mapping and concatenation of codec header plus encoded data are in
+[`video.py`](https://github.com/zoompilot/zoompilot/blob/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0/openpilot/system/webrtc/device/video.py#L33-L72).
+`loggerd.h` marks those outputs `QCAMERA_H264` and `is_live=true`, while
+[`process_config.py`](https://github.com/zoompilot/zoompilot/blob/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0/openpilot/system/manager/process_config.py#L70-L74)
+gates the live process on `IsLiveStreaming`. The existing WebRTC track also
+writes `LivestreamRequestKeyframe` through Params. M2 does not change that
+Param, start that process, call its keyframe API, or expose its endpoint. Since
+the publisher is conditional, a missing packet is reported unavailable. The
+reader validates frame IDs/timestamps, owns and bounds header/data bytes, and
+waits for codec config plus IDR after startup, discontinuity, stale data,
+malformed input, or receive failure. It does not drop arbitrary P frames. The
+raw VisionIPC source is a distinct input, not a JPEG fallback. This does not
+claim that AGNOS VisionIPC or the live H.264 publisher is present or working on
+a physical device.
 
-Without those contracts, adding another `VisionIpcClient` could consume a
-non-reclaimable reader slot, and retaining or copying a received buffer outside
-the verified UI render path could race camerad's reuse. Starting another V4L2
-encoder could change camera hardware resource use. No cabin/driver stream is
-read or exposed. No touch, UI-state, vehicle-control, Panda, or CAN path is
-added. Passive encoded-topic reading is also unavailable as a working preview
-path: it depends on an already-running explicit live-stream encoder session,
-emits H.264 rather than JPEG, and would require a separate viewer decoder and
-transport. This adapter does not start that session or write its keyframe
-parameters. Revisit only after the exact `msgq/visionipc` submodule revision,
-device buffer behavior, and viewer codec path can be verified and tested.
+## Driver feed and privacy limits
+
+The pinned [`dmonitoringmodeld.py`](https://github.com/zoompilot/zoompilot/blob/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0/openpilot/selfdrive/modeld/dmonitoringmodeld.py#L140-L160)
+passes the cabin VisionIPC client's frame ID and SOF timestamp to the model
+packet. [`log.capnp`](https://github.com/zoompilot/zoompilot/blob/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0/openpilot/cereal/log.capnp#L2134-L2158)
+defines `DriverStateV2.frameId`, face position/orientation, eye probabilities,
+and sunglasses probability. The adapter accepts model data only when the
+frame ID matches and timestamps are fresh. It does not run
+`CabinCameraDialog`: that dialog changes Params, alerts, and timeout state in
+[`cabin_camera_dialog.py`](https://github.com/zoompilot/zoompilot/blob/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0/openpilot/selfdrive/ui/mici/onroad/cabin_camera_dialog.py#L42-L59).
+
+The existing Mici preview's 1.5 camera transform and model-to-display mapping
+do not prove that coordinates align with a separately presented raw stream.
+The adapter therefore reports `overlay_supported=False`; no face box, eye,
+DMoji, or warning overlay is drawn. Driver source acquisition is default-deny
+until an explicit consent grant. Revoke purges pending samples and stops reads.
+The pinned UI notes that destroying a VisionIPC client does not reclaim its
+msgq reader slot; process-level teardown/reacquisition cannot be claimed until
+the AGNOS behavior and reader budget are measured. A process restart remains a
+hardware acceptance item for physical detach.
+
+## Evidence classification
+
+**Verified from the pinned source:** stream IDs, upstream raw NV12 client
+construction, Cereal feed/topic names, raw VisionBuf metadata lifetime,
+CLOCK_BOOTTIME camera timestamps, MONOTONIC Cereal publication timestamps,
+standard-device HEVC versus conditional live H.264 topics, and read-only DM
+model fields/frame IDs.
+
+**Implemented and software-tested:** owned buffer copies, canonical road feed
+mapping, passive H.264 sequence/config/IDR recovery, malformed/stale input
+rejection, consent/default-deny/revoke state, frame-ID-only DM join, UI RGBA
+local IPC send/receive and socket lifecycle, plus bounded latest-frame
+handoff. The opt-in hook-to-receiver integration test uses a synthetic RGBA
+frame and a temporary local socket; it does not run the ZoomPilot UI process.
+
+**Not verified on hardware:** camera streams currently published by AGNOS,
+additional reader-slot headroom, Python binding installation, source orientation,
+camera/DM timing under load, installed hook activation,
+real display content, H.264 availability, hardware encoder/decoder, FPS,
+and latency.

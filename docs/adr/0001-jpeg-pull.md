@@ -1,5 +1,10 @@
 # ADR 0001 — Latest-frame JPEG pull for the parked preview
 
+> **Status:** This remains the transport decision for the released single-feed
+> preview only. It is not a JPEG fallback for the M2 multi-feed source path;
+> M2 does not connect new sources to this publisher. See
+> [ADR 0003](0003-read-only-source-adapters.md).
+
 | Option | Source and receiver cost | Compatibility and latency |
 | --- | --- | --- |
 | Reuse recording output | Existing screen pixels and FFmpeg, with synchronous queue writes and MP4 output | Recording snapshots precede several overlays, buffered file output adds latency |

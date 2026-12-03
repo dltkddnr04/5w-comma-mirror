@@ -1,12 +1,16 @@
 import copy
 import io
 import json
+import os
 import queue
+import stat
 import sys
+import tempfile
 import time
 import types
 import unittest
 from contextlib import redirect_stdout
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from zoompilot import capture_hook
@@ -44,6 +48,53 @@ class SyntheticFrameTests(unittest.TestCase):
         capture_hook._DIAGNOSTICS.clear()
         capture_hook._DIAGNOSTICS.update(self.metrics)
         capture_hook._last_error_print_time, capture_hook._last_printed_error = self.error_print_state
+
+    def test_renderer_hook_opt_in_copies_rgba_through_private_unix_receiver(self):
+        from zoompilot.ui_source import UnixFrameReceiver
+
+        class Screen:
+            shape = (1, 1, 4)
+            dtype = "uint8"
+
+            def tobytes(self, order="C"):
+                return b"RGBA"
+
+        with tempfile.TemporaryDirectory() as directory:
+            os.chmod(directory, 0o700)
+            path = str(Path(directory) / "ui.sock")
+            receiver = UnixFrameReceiver(path, socket_timeout=0.05)
+            receiver.start()
+            try:
+                self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+                with patch.dict(os.environ, {
+                    "ZOOMPILOT_RAW_UI_IPC": "1",
+                    "ZOOMPILOT_RAW_UI_IPC_SOCKET": path,
+                }, clear=False):
+                    capture_hook._raw_adapter = None
+                    capture_hook._raw_adapter_error = False
+                    capture_hook.capture(lambda: Screen())
+                    adapter = None
+                    deadline = time.monotonic() + 2
+                    while time.monotonic() < deadline:
+                        adapter = capture_hook._raw_adapter
+                        if adapter is not None and adapter.active:
+                            break
+                        time.sleep(0.005)
+                    self.assertIsNotNone(adapter)
+                    self.assertTrue(adapter.active)
+                    frame = receiver.get_latest()
+                    while frame is None and time.monotonic() < deadline:
+                        capture_hook.capture(lambda: Screen())
+                        time.sleep(0.005)
+                        frame = receiver.get_latest()
+                    self.assertEqual(frame.feed_id, "ui")
+                    self.assertEqual(frame.payload, b"RGBA")
+                    self.assertEqual((frame.width, frame.height), (1, 1))
+                    adapter.close()
+                    capture_hook._raw_adapter = None
+                    capture_hook._raw_adapter_error = False
+            finally:
+                receiver.close()
 
     def test_rgba_orientation_and_jpeg_worker_path(self):
         test_case = self

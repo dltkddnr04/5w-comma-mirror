@@ -1,0 +1,118 @@
+name: WebRTC candidate
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - 'android/**'
+      - 'comma/**'
+      - 'scripts/**'
+      - 'tests/**'
+      - 'webrtc/**'
+      - 'zoompilot/**'
+      - '.github/workflows/webrtc-candidate.yml'
+  workflow_dispatch:
+    inputs:
+      build_native:
+        description: Build the unsigned, loopback-only Android APK
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: webrtc-candidate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.1'
+          cache-dependency-path: webrtc/go.sum
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Prepare local test dependencies
+        run: |
+          python3 -m pip install Pillow==11.3.0 numpy==2.2.6
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          command -v google-chrome
+      - name: Python media and installer regressions
+        run: |
+          python3 -m unittest discover -s tests -v
+          python3 -m unittest discover -s zoompilot/tests -v
+      - name: Go regressions and race checks
+        working-directory: webrtc
+        run: |
+          go mod verify
+          go test -mod=readonly -count=1 ./...
+          go test -race -mod=readonly -count=1 ./...
+          go vet -mod=readonly ./...
+      - name: Java state contract
+        run: |
+          classes="$(mktemp -d)"
+          javac --release 8 -d "$classes" \
+            android/app/src/main/java/com/nemesis/viewer/FeedPlaybackState.java \
+            android/host-tests/com/nemesis/viewer/FeedPlaybackStateTest.java
+          java -cp "$classes" com.nemesis.viewer.FeedPlaybackStateTest
+      - name: Verify actual synthetic browser playback
+        run: |
+          export CHROME_BIN="$(command -v google-chrome)"
+          bash scripts/webrtc_sender_smoke.sh
+
+  candidate:
+    needs: checks
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.build_native)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17.0.17+10'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0'
+      - name: Build WebRTC armv7 API 19 SDK
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential ninja-build bzip2 unzip zip file
+          bash scripts/ci_build_webrtc_aar.sh "$RUNNER_TEMP/webrtc-source" "$GITHUB_WORKSPACE/webrtc-ci-out"
+      - name: Build and verify unsigned candidate APK
+        run: |
+          set -euo pipefail
+          aar="$GITHUB_WORKSPACE/webrtc-ci-out/libwebrtc-armv7-api19.aar"
+          out="$GITHUB_WORKSPACE/webrtc-ci-out/CommaMirrorWebRtcCandidate-unsigned.apk"
+          bash scripts/build_webrtc_candidate.sh "$aar" "$(sha256sum "$aar" | cut -d' ' -f1)" armeabi-v7a "$out"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          "$tools/aapt2" dump badging "$out" > webrtc-ci-out/apk-metadata.txt
+          cat webrtc-ci-out/apk-metadata.txt
+          grep -F "package: name='io.github.dltkddnr04.commamirror.webrtccandidate'" webrtc-ci-out/apk-metadata.txt
+          grep -Ex "(minSdkVersion|sdkVersion):'19'" webrtc-ci-out/apk-metadata.txt
+          grep -F "'armeabi-v7a'" webrtc-ci-out/apk-metadata.txt
+          (cd webrtc-ci-out; sha256sum ./*.apk ./*.aar > SHA256SUMS; sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: webrtc-loopback-compile-only-armv7-api19
+          path: webrtc-ci-out/
+          if-no-files-found: error
+          retention-days: 7

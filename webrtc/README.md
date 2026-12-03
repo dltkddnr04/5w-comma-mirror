@@ -1,0 +1,58 @@
+# Local H.264/WebRTC development
+
+This Go module contains the loopback development server. Run its regression
+tests from this directory with `go test -mod=readonly ./...` (the Pion tests
+open local TCP and UDP sockets). Use `go test -race -mod=readonly ./...` for
+the concurrency tests and `go vet -mod=readonly ./...` for static checks.
+
+`go run ./cmd/annexb-dev --listen 127.0.0.1:8767` serves the development
+viewer with the read-only WebRTC API. The development POST endpoint accepts
+one complete Annex-B H.264 access unit for one of `ui`, `wide`, or `narrow`.
+The first access unit for each feed and profile must contain SPS and PPS.
+The ICE candidates and HTTP listener stay on loopback.
+
+Use `sh ../scripts/webrtc_browser_smoke.sh` with FFmpeg (libx264), Node and
+Chrome to exercise synthetic encoding, WebRTC and browser presentation.
+The fixture contains no camera or vehicle data. The optional
+`--stdin-cmip` mode accepts bounded CMIP v3 records from a local producer.
+The v3 envelope carries feed/profile, source epoch, sequence, capture
+timestamp and clock domain. Driver records are rejected by this development
+entry point. For a target source, the passive Wide/Narrow adapter accepts
+only an H.264 stream that already exists. It does not start an encoder or
+request a profile by dropping dependent frames.
+
+The development command is not wired into the installer or systemd.
+A qualified AGNOS encoder, authorized LAN serving, and a verified Gen5W
+receiver are required for a product candidate. See
+[Android WebRTC feasibility](../docs/android-webrtc.md) and
+[validation gates](../docs/validation.md).
+
+## Supervised sender integration
+
+The integration publisher is built separately from `annexb-dev`. It accepts
+only CMIP records at its loopback publisher socket. The supervisor coordinates
+local subscriber demand with source leases and forwards encoded access units.
+To build the host integration bundle:
+
+```sh
+bash scripts/package_webrtc_integration.sh --integration-only out/webrtc-integration
+```
+
+The output is intentionally named `comma-mirror-webrtc-integration.tar.gz`
+and includes Go executable build metadata. It is not a NEMESIS or systemd
+install bundle. Do not use it to update a preview installation. Run the
+software-only encoder/publisher/browser check with
+`bash scripts/webrtc_sender_smoke.sh` from the repository root. libx264 in that
+check is a local synthetic test dependency. The target hardware encoder path
+requires an explicit V4L2-backed capability check on AGNOS, including
+coexistence with existing recordings, before any service integration.
+
+After extracting the integration archive, run from its root:
+
+```sh
+python3 -m zoompilot.feed_dispatcher --synthetic --encoder libx264 \
+  --go-binary "$PWD/bin/webrtc-integration" --go-workdir "$PWD"
+```
+
+Open `http://127.0.0.1:8767/` on the same host. The included binary targets
+the build host unless an alternate Go target was explicitly set and checked.

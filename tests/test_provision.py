@@ -286,6 +286,28 @@ class ProvisionTests(unittest.TestCase):
         self.assertEqual(result["publisher"], "ready")
         self.assertNotIn("viewer_token", installed)
 
+    def test_readiness_probes_advertised_private_address_and_reads_full_status(self):
+        address = "198.51.100.42"
+        status = {"status": "ready", "diagnostics": "x" * 2048}
+        body = json.dumps(status).encode()
+
+        class Response:
+            status = 200
+
+            def read(self, limit):
+                self.asserted_limit = limit
+                return body[:limit]
+
+        response = Response()
+        connection = mock.Mock()
+        connection.getresponse.return_value = response
+        with mock.patch.object(provision.http.client, "HTTPConnection", return_value=connection) as connect:
+            self.assertTrue(provision._wait_for_sender(address, timeout=0.1))
+        connect.assert_called_once_with(address, 8765, timeout=1.0)
+        connection.request.assert_called_once_with("GET", "/v1/status")
+        self.assertGreaterEqual(response.asserted_limit, len(body))
+        connection.close.assert_called_once_with()
+
     def test_service_start_failure_rolls_back_all_managed_changes(self):
         self.unit_dir.joinpath("unrelated.service").write_bytes(b"leave this alone\n")
         failed_runner = FakeRunner(fail_start=True)

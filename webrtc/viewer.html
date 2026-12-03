@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Comma Mirror</title>
+  <link rel="stylesheet" href="viewer.css">
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <strong>Comma Mirror</strong>
+      <span id="status" role="status">Connecting…</span>
+      <button id="retry" type="button">Reconnect</button>
+    </header>
+    <section class="layout" aria-label="Comma video feeds">
+      <nav class="rail" aria-label="Feed controls">
+        <button id="multiview" type="button" aria-pressed="true">▦<span>Views</span></button>
+        <button id="fullscreen" type="button">⛶<span>Full</span></button>
+      </nav>
+      <section id="stage" class="stage" aria-live="polite"></section>
+      <aside id="tiles" class="tiles" aria-label="Other feeds"></aside>
+    </section>
+  </main>
+  <script src="viewer.js" defer></script>
+</body>
+</html>

@@ -9,6 +9,7 @@ thread. Capture is inactive unless a bridge URL and bearer token are set.
 from __future__ import annotations
 
 import io
+import atexit
 import http.client
 import ipaddress
 import json
@@ -89,6 +90,10 @@ _last_capture_time = 0.0
 _worker_started = False
 _MAX_COUNTER = 2_147_483_647
 _MAX_JPEG_BYTES = 8 * 1024 * 1024
+_RAW_UI_ENV = "ZOOMPILOT_RAW_UI_IPC"
+_RAW_UI_SOCKET_ENV = "ZOOMPILOT_RAW_UI_IPC_SOCKET"
+_raw_adapter = None
+_raw_adapter_error = False
 _last_diagnostic_time = 0.0
 _last_error_print_time = 0.0
 _last_printed_error = "none"
@@ -255,6 +260,9 @@ def _check_interest(now: float) -> bool:
 def capture(read_screen) -> None:
   """Queue the latest screen only while an authenticated client is waiting."""
   global _worker_started, _last_capture_time, _capture_window_start, _capture_window_count
+  if os.environ.get(_RAW_UI_ENV) == "1":
+    _capture_raw_ipc(read_screen)
+    return
   _diag_count("calls")
   if not _worker_started:
     start_failed = False
@@ -331,6 +339,34 @@ def capture(read_screen) -> None:
   except Exception:
     _mark_error("queue", "capture_errors")
     return
+
+
+def _capture_raw_ipc(read_screen) -> None:
+  """Opt-in development path; default JPEG behavior above remains unchanged."""
+  global _raw_adapter, _raw_adapter_error
+  if _raw_adapter_error:
+    return
+  try:
+    path = os.environ.get(_RAW_UI_SOCKET_ENV, "")
+    if not path or not os.path.isabs(path):
+      _raw_adapter_error = True
+      return
+    if _raw_adapter is None:
+      try:
+        from .zoompilot_raw_ipc import UiFrameSourceAdapter
+      except ImportError:
+        try:
+          from .ui_source import UiFrameSourceAdapter
+        except ImportError:
+          from zoompilot_raw_ipc import UiFrameSourceAdapter
+      adapter = UiFrameSourceAdapter(path, initially_active=False)
+      adapter.start()
+      _raw_adapter = adapter
+      atexit.register(adapter.close)
+    _raw_adapter.capture_if_active(read_screen)
+  except Exception:
+    # This optional feature must not escape into the renderer loop.
+    _raw_adapter_error = True
 
 
 def _worker() -> None:

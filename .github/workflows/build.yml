@@ -1,8 +1,7 @@
-name: Build and verify
+name: Legacy JPEG preview checks
 on:
   push:
-    branches: [main, next-multiview]
-    tags: ['v*']
+    branches: [next-multiview]
   pull_request:
   workflow_dispatch:
 
@@ -26,7 +25,7 @@ jobs:
       - run: python -m unittest discover -s zoompilot/tests -v
 
   build:
-    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/next-multiview' || startsWith(github.ref, 'refs/tags/v'))
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/next-multiview'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -159,62 +158,3 @@ jobs:
           name: comma-mirror-browser-screenshots
           path: browser-evidence/*.png
           if-no-files-found: ignore
-  publish:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [build, emulator, browser]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: comma-mirror-parked-preview
-          path: out
-      - env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          cd out
-
-          expected_files=$(printf '%s\n' \
-            CommaMirror.apk \
-            comma.mirror.zip \
-            comma.mirror-usb.zip \
-            comma-mirror-sender.tar.gz \
-            SHA256SUMS | sort)
-          actual_files=$(find . -maxdepth 1 -type f -printf '%f\n' | sort)
-          test "$actual_files" = "$expected_files"
-
-          expected_checksum_files=$(printf '%s\n' \
-            CommaMirror.apk \
-            comma.mirror.zip \
-            comma.mirror-usb.zip \
-            comma-mirror-sender.tar.gz | sort)
-          actual_checksum_files=$(awk '{print $2}' SHA256SUMS | sort)
-          test "$actual_checksum_files" = "$expected_checksum_files"
-          sha256sum --check SHA256SUMS
-
-          gh release create "$RELEASE_TAG" \
-            --verify-tag \
-            --prerelease \
-            --generate-notes \
-            --notes '## Parked-testing preview
-
-            This prerelease contains the Comma Mirror Android viewer and Manager/USB installation packages for parked evaluation. The viewer is intended to display the final ZoomPilot render while parked.
-
-            The sender installer migrates managed preview.2 installations and prints the private LAN address. Browser and Android viewers share the latest image without viewer credentials. The APK uses the existing project signing key. Upgrading directly from preview.1 may require removing the previous app first.
-
-            The optional signed launcher mod only registers a tile for the installed viewer. It requires compatible HMG-API 1.1.0 or later. Follow the installation guide for the launcher and parked diagnostic checks.
-
-            ## Hardware Acceptance: Pending
-
-            Physical parked testing remains pending on the named devices, including OEM UI priority checks and rollback. This software release does not claim hardware acceptance.
-
-            SHA256SUMS verifies the four downloadable files.' \
-            CommaMirror.apk \
-            comma.mirror.zip \
-            comma.mirror-usb.zip \
-            comma-mirror-sender.tar.gz \
-            SHA256SUMS

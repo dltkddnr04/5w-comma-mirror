@@ -1,0 +1,177 @@
+package main
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	webrtcmirror "github.com/dltkddnr04/5w-comma-mirror/webrtc"
+)
+
+func cmipRecord(feed, kind, profile, clock byte, epoch string) []byte {
+	config := annexB([]byte{0x67, 0x42, 0x00, 0x1f}, []byte{0x68, 0xce})
+	payload := annexB([]byte{0x65, 0x01})
+	if kind == 2 {
+		payload = annexB([]byte{0x41, 0x02})
+	}
+	epochBytes := []byte(epoch)
+	header := make([]byte, 38)
+	copy(header[:4], "CMIP")
+	header[4] = 3
+	header[5] = 1
+	header[6] = feed
+	header[7] = kind
+	header[8] = profile
+	header[9] = clock
+	binary.BigEndian.PutUint64(header[12:20], 5)
+	binary.BigEndian.PutUint64(header[20:28], uint64(time.Second))
+	binary.BigEndian.PutUint32(header[28:32], uint32(len(config)))
+	binary.BigEndian.PutUint32(header[32:36], uint32(len(payload)))
+	binary.BigEndian.PutUint16(header[36:38], uint16(len(epochBytes)))
+	return bytes.Join([][]byte{header, epochBytes, config, payload}, nil)
+}
+
+func annexB(nals ...[]byte) []byte {
+	var data []byte
+	for _, nal := range nals {
+		data = append(data, 0, 0, 0, 1)
+		data = append(data, nal...)
+	}
+	return data
+}
+
+func TestIntegrationReadinessAndDemandAreLoopbackOnlyAndDriverFiltered(t *testing.T) {
+	broker := webrtcmirror.NewBroker()
+	server := webrtcmirror.NewServer(broker)
+	defer server.Close()
+	ui, err := broker.Subscribe("ui", webrtcmirror.Primary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ui.Close()
+	wide, err := broker.Subscribe("wide", webrtcmirror.Secondary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wide.Close()
+	grant, err := server.GrantDriver("test-driver")
+	if err != nil {
+		t.Fatal(err)
+	}
+	driver, err := broker.SubscribeDriver(webrtcmirror.Primary, grant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer driver.Close()
+	state := &readinessState{ready: true, httpAddress: "127.0.0.1:8767", publisherAddress: "127.0.0.1:8768"}
+	h := integrationHandler(server, broker, state)
+
+	request := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/local/v1/readiness", nil)
+	request.RemoteAddr = "127.0.0.1:5000"
+	response := httptest.NewRecorder()
+	h.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("readiness status = %d", response.Code)
+	}
+	var readiness readinessResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &readiness); err != nil {
+		t.Fatal(err)
+	}
+	if !readiness.Ready || readiness.HTTPAddress != "127.0.0.1:8767" || readiness.PublisherAddress != "127.0.0.1:8768" || readiness.PublisherConnected {
+		t.Fatalf("unexpected readiness: %+v", readiness)
+	}
+	noHTTPIngest := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/dev/ingest/ui", bytes.NewReader([]byte{0, 0, 1, 0x65}))
+	noHTTPIngest.RemoteAddr = "127.0.0.1:5000"
+	noHTTPIngest.Header.Set("Content-Type", "video/h264")
+	noHTTPIngest.Header.Set("X-Comma-Profile", "primary")
+	noHTTPIngestResponse := httptest.NewRecorder()
+	h.ServeHTTP(noHTTPIngestResponse, noHTTPIngest)
+	if noHTTPIngestResponse.Code == http.StatusAccepted {
+		t.Fatal("integration process exposed an HTTP media ingest route")
+	}
+
+	request = httptest.NewRequest(http.MethodGet, "http://127.0.0.1/local/v1/demand", nil)
+	request.RemoteAddr = "127.0.0.1:5000"
+	response = httptest.NewRecorder()
+	h.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("demand status = %d", response.Code)
+	}
+	var demandResponse struct {
+		Feeds []webrtcmirror.SubscriberDemand `json:"feeds"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &demandResponse); err != nil {
+		t.Fatal(err)
+	}
+	if len(demandResponse.Feeds) != 6 {
+		t.Fatalf("demand should contain three feeds × two profiles; got %d", len(demandResponse.Feeds))
+	}
+	for _, demand := range demandResponse.Feeds {
+		if demand.Feed == "driver" {
+			t.Fatal("Driver demand was exposed to local producer")
+		}
+		if demand.Feed == "ui" && demand.Profile == webrtcmirror.Primary && demand.Subscribers != 1 {
+			t.Fatalf("unexpected UI primary demand: %+v", demand)
+		}
+		if demand.Feed == "wide" && demand.Profile == webrtcmirror.Secondary && demand.Subscribers != 1 {
+			t.Fatalf("unexpected wide secondary demand: %+v", demand)
+		}
+	}
+
+	request = httptest.NewRequest(http.MethodGet, "http://127.0.0.1/local/v1/demand", nil)
+	request.RemoteAddr = "192.0.2.4:5000"
+	response = httptest.NewRecorder()
+	h.ServeHTTP(response, request)
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("remote demand status = %d", response.Code)
+	}
+}
+
+func TestLoopbackAddressValidation(t *testing.T) {
+	for _, address := range []string{"127.0.0.1:8767", "[::1]:8767"} {
+		if !numericLoopbackAddress(address) {
+			t.Fatalf("accepted loopback address rejected: %s", address)
+		}
+	}
+	for _, address := range []string{"0.0.0.0:8767", "192.0.2.1:8767", "localhost:8767", ":8767"} {
+		if numericLoopbackAddress(address) {
+			t.Fatalf("non-numeric or non-loopback address accepted: %s", address)
+		}
+	}
+}
+
+func TestCMIPPublisherPreservesRecordsAndRejectsDriver(t *testing.T) {
+	broker := webrtcmirror.NewBroker()
+	state := &readinessState{}
+	publisher := &cmipPublisher{broker: broker, state: state}
+	serverSide, clientSide := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		publisher.handleConnection(serverSide)
+		close(done)
+	}()
+	if _, err := clientSide.Write(cmipRecord(0, 1, 0, 0, "ui-epoch")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := clientSide.Write(cmipRecord(3, 1, 0, 0, "driver-epoch")); err != nil {
+		t.Fatal(err)
+	}
+	_ = clientSide.Close()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("publisher did not close rejected CMIP connection")
+	}
+	snapshot := state.snapshot()
+	if snapshot.PublisherConnected || snapshot.FramesPublished != 1 {
+		t.Fatalf("unexpected publisher readiness after Driver rejection: %+v", snapshot)
+	}
+	if snapshot.LastError != "CMIP Driver feed is disabled in mirror integration" {
+		t.Fatalf("Driver rejection not visible: %q", snapshot.LastError)
+	}
+}

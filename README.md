@@ -1,9 +1,10 @@
 # 5W Comma Mirror
 
-Read-only mirroring for parked tests on a Hyundai Gen5W and comma four. The Android viewer displays ZoomPilot's rendered pixels with their original aspect ratio and clears stale frames when the stream stalls.
+Read-only mirroring for parked evaluation on a Hyundai Gen5W and comma four. The released single-feed viewer remains the legacy preview path. M2 now contains source-adapter modules for ZoomPilot UI, road-camera VisionIPC, and consent-gated driver data, but they are not connected to a sender, WebRTC transport, Android decoder, or display yet. See [current architecture status](docs/architecture.md).
 
 - [Architecture](docs/architecture.md)
-- [Read-only multiview development build](docs/adr/0002-read-only-multiview.md)
+- [M2 source-adapter decision](docs/adr/0003-read-only-source-adapters.md)
+- [Superseded M1 transport exploration](docs/adr/0002-read-only-multiview.md)
 - [Upstream compatibility](docs/compatibility.md)
 - [Installation](docs/installation.md)
 - [Acceptance gates](docs/validation.md)

@@ -1,0 +1,1019 @@
+package webrtcmirror
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/pion/webrtc/v4"
+	"github.com/pion/webrtc/v4/pkg/media"
+)
+
+const (
+	MaxSignalingBody           = 256 * 1024
+	MaxPeers                   = 8
+	MaxFeedsPerPeer            = 4
+	QueueCapacity              = 2
+	ConnectionEstablishTimeout = 15 * time.Second
+)
+
+var canonicalFeedIDs = [...]string{"ui", "wide", "narrow", "driver"}
+
+// CanonicalFeedIDs returns the immutable canonical feed order.
+func CanonicalFeedIDs() []string { return append([]string(nil), canonicalFeedIDs[:]...) }
+
+type Profile string
+
+const (
+	Primary   Profile = "primary"
+	Secondary Profile = "secondary"
+)
+
+type DriverGrant struct {
+	ID    string `json:"id"`
+	Epoch uint64 `json:"epoch"`
+}
+
+type AccessUnit struct {
+	Feed        string
+	Profile     Profile
+	SourceEpoch string
+	ClockDomain string
+	Sequence    uint64
+	Timestamp   time.Duration
+	Config      []byte // SPS/PPS NALs
+	Payload     []byte // one H.264 access unit
+	Keyframe    bool   // metadata hint; IDR is independently parsed
+	DriverGrant DriverGrant
+}
+
+type requestFeed struct {
+	ID      string  `json:"id"`
+	Profile Profile `json:"profile"`
+}
+
+type offerRequest struct {
+	Offer       webrtc.SessionDescription `json:"offer"`
+	Feeds       []requestFeed             `json:"feeds"`
+	DriverGrant *DriverGrant              `json:"driverGrant,omitempty"`
+}
+
+type answerResponse struct {
+	Answer webrtc.SessionDescription `json:"answer"`
+}
+
+type Subscription struct {
+	feed           string
+	profile        Profile
+	queue          chan AccessUnit
+	done           chan struct{}
+	decodable      bool
+	sourceEpoch    string
+	sourceClock    string
+	lastCapturedNS uint64
+	seenEpochs     map[string]struct{}
+	closed         bool // protected by broker.mu
+	grant          DriverGrant
+	onClose        func()
+	workers        sync.WaitGroup
+	finish         sync.Once
+	broker         *Broker
+	id             uint64
+}
+
+func (s *Subscription) Close() {
+	s.broker.mu.Lock()
+	s.broker.closeSubscriptionLocked(s)
+	s.broker.mu.Unlock()
+	s.finishClose()
+}
+
+func (s *Subscription) finishClose() {
+	s.finish.Do(func() {
+		if s.onClose != nil {
+			s.onClose()
+		}
+		s.workers.Wait()
+	})
+}
+
+func (s *Subscription) Done() <-chan struct{} { return s.done }
+
+func (s *Subscription) startWorkers(count int, onClose func()) error {
+	s.broker.mu.Lock()
+	defer s.broker.mu.Unlock()
+	if s.closed {
+		return errors.New("subscription is closed")
+	}
+	s.onClose = onClose
+	s.workers.Add(count)
+	return nil
+}
+
+func (s *Subscription) workerDone() { s.workers.Done() }
+
+type Broker struct {
+	mu     sync.Mutex
+	next   uint64
+	subs   map[string]map[uint64]*Subscription
+	closed bool
+}
+
+func NewBroker() *Broker { return &Broker{subs: make(map[string]map[uint64]*Subscription)} }
+
+func (b *Broker) Subscribe(feed string, profile Profile) (*Subscription, error) {
+	return b.subscribe(feed, profile, nil)
+}
+
+func (b *Broker) SubscribeDriver(profile Profile, grant DriverGrant) (*Subscription, error) {
+	if grant.ID == "" || grant.Epoch == 0 {
+		return nil, errors.New("valid driver grant required")
+	}
+	return b.subscribe("driver", profile, &grant)
+}
+
+func (b *Broker) subscribe(feed string, profile Profile, grant *DriverGrant) (*Subscription, error) {
+	if !validFeed(feed) {
+		return nil, fmt.Errorf("unknown feed %q", feed)
+	}
+	if profile == "" {
+		profile = Primary
+	}
+	if !validProfile(profile) {
+		return nil, errors.New("invalid feed profile")
+	}
+	if feed == "driver" && grant == nil {
+		return nil, errors.New("driver feed requires an explicit grant")
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return nil, errors.New("broker closed")
+	}
+	b.next++
+	s := &Subscription{feed: feed, profile: profile, queue: make(chan AccessUnit, QueueCapacity), done: make(chan struct{}), broker: b, id: b.next, seenEpochs: make(map[string]struct{})}
+	if grant != nil {
+		s.grant = *grant
+	}
+	if b.subs[feed] == nil {
+		b.subs[feed] = make(map[uint64]*Subscription)
+	}
+	b.subs[feed][s.id] = s
+	return s, nil
+}
+
+func (b *Broker) closeSubscriptionLocked(s *Subscription) {
+	if s.closed {
+		return
+	}
+	s.closed = true
+	for {
+		select {
+		case <-s.queue:
+		default:
+			goto drained
+		}
+	}
+drained:
+	close(s.done)
+	if feedSubs := b.subs[s.feed]; feedSubs != nil {
+		delete(feedSubs, s.id)
+		if len(feedSubs) == 0 {
+			delete(b.subs, s.feed)
+		}
+	}
+}
+
+// Publish validates framing before fan-out. A slow subscriber is reset to an
+// IDR boundary; arbitrary dependent P frames are never substituted for it.
+func (b *Broker) Publish(unit AccessUnit) error {
+	if !validFeed(unit.Feed) {
+		return errors.New("unknown canonical feed")
+	}
+	if !validProfile(unit.Profile) {
+		return errors.New("invalid feed profile")
+	}
+	if unit.SourceEpoch != "" && unit.ClockDomain != string(ClockMonotonic) && unit.ClockDomain != string(ClockBoottime) {
+		return errors.New("invalid source clock domain")
+	}
+	if len(unit.Config) == 0 || len(unit.Config) > maxCodecConfigBytes {
+		return errors.New("codec config is empty or exceeds 64 KiB")
+	}
+	if len(unit.Payload) == 0 || len(unit.Payload) > maxPayloadBytes {
+		return errors.New("H.264 access unit is empty or exceeds 1 MiB")
+	}
+	config, err := parseNALs(unit.Config)
+	if err != nil || !containsType(config, 7) || !containsType(config, 8) {
+		return errors.New("codec config must contain SPS and PPS")
+	}
+	frames, err := parseNALs(unit.Payload)
+	if err != nil {
+		return err
+	}
+	idr := containsType(frames, 5)
+	if unit.Keyframe != idr {
+		return errors.New("H.264 keyframe metadata does not match IDR NAL")
+	}
+	unit.Config = append([]byte(nil), unit.Config...)
+	unit.Payload = append([]byte(nil), unit.Payload...)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return errors.New("broker closed")
+	}
+	for _, sub := range b.subs[unit.Feed] {
+		if sub.profile != unit.Profile {
+			continue
+		}
+		if sub.feed == "driver" && unit.DriverGrant != sub.grant {
+			sub.decodable = false
+			for {
+				select {
+				case <-sub.queue:
+				default:
+					goto purged
+				}
+			}
+		purged:
+			continue
+		}
+		if unit.SourceEpoch != "" && sub.sourceEpoch == unit.SourceEpoch && sub.sourceClock != unit.ClockDomain {
+			continue
+		}
+		if unit.SourceEpoch != "" && sub.sourceEpoch != unit.SourceEpoch {
+			if _, replay := sub.seenEpochs[unit.SourceEpoch]; replay {
+				continue
+			}
+			if len(sub.seenEpochs) >= 8 {
+				continue
+			}
+			sub.sourceEpoch = unit.SourceEpoch
+			sub.sourceClock = unit.ClockDomain
+			sub.lastCapturedNS = 0
+			sub.decodable = false
+			for {
+				select {
+				case <-sub.queue:
+				default:
+					goto epochDrained
+				}
+			}
+		epochDrained:
+			sub.seenEpochs[unit.SourceEpoch] = struct{}{}
+		}
+		if unit.SourceEpoch != "" {
+			captured := uint64(unit.Timestamp)
+			if captured < sub.lastCapturedNS {
+				continue
+			}
+			sub.lastCapturedNS = captured
+		}
+		if !sub.decodable {
+			if !idr {
+				continue
+			}
+			sub.decodable = true
+		}
+		copyUnit := unit
+		select {
+		case sub.queue <- copyUnit:
+		default:
+			sub.decodable = false
+			for {
+				select {
+				case <-sub.queue:
+				default:
+					goto drained
+				}
+			}
+		drained:
+			// Require the next independently decodable access unit.
+			if !idr {
+				continue
+			}
+			sub.decodable = true
+			select {
+			case sub.queue <- copyUnit:
+			default:
+			}
+		}
+	}
+	return nil
+}
+
+func (b *Broker) Close() {
+	b.mu.Lock()
+	b.closed = true
+	var closing []*Subscription
+	for _, feedSubs := range b.subs {
+		for _, sub := range feedSubs {
+			closing = append(closing, sub)
+		}
+	}
+	b.subs = make(map[string]map[uint64]*Subscription)
+	for _, sub := range closing {
+		b.closeSubscriptionLocked(sub)
+	}
+	b.mu.Unlock()
+	for _, sub := range closing {
+		sub.finishClose()
+	}
+}
+
+func (b *Broker) Discontinue(feed string, profile Profile, epoch string) error {
+	if !validFeed(feed) || !validProfile(profile) || epoch == "" {
+		return errors.New("invalid discontinuity metadata")
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return errors.New("broker closed")
+	}
+	for _, sub := range b.subs[feed] {
+		if sub.profile != profile {
+			continue
+		}
+		sub.decodable = false
+		sub.sourceEpoch = epoch
+		for {
+			select {
+			case <-sub.queue:
+			default:
+				goto drainedDiscontinuity
+			}
+		}
+	drainedDiscontinuity:
+	}
+	return nil
+}
+
+type driverGate struct {
+	mu      sync.RWMutex
+	current DriverGrant
+	active  bool
+}
+
+func (g *driverGate) grant(id string) (DriverGrant, error) {
+	if id == "" {
+		return DriverGrant{}, errors.New("driver grant id required")
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.active {
+		return DriverGrant{}, errors.New("driver grant already active")
+	}
+	g.current = DriverGrant{ID: id, Epoch: g.current.Epoch + 1}
+	g.active = true
+	return g.current, nil
+}
+func (g *driverGate) validLocked(token DriverGrant) bool {
+	return g.active && token.ID == g.current.ID && token.Epoch == g.current.Epoch
+}
+func (g *driverGate) valid(token DriverGrant) bool {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.validLocked(token)
+}
+func (g *driverGate) withValid(token DriverGrant, fn func() error) error {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	if !g.validLocked(token) {
+		return errors.New("driver grant is stale or revoked")
+	}
+	return fn()
+}
+func (g *driverGate) revoke(token DriverGrant) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.validLocked(token) {
+		return false
+	}
+	g.active = false
+	g.current.Epoch++
+	return true
+}
+
+type Server struct {
+	broker  *Broker
+	gate    driverGate
+	mu      sync.Mutex
+	peers   map[uint64]*peerSession
+	pending int
+	next    atomic.Uint64
+	closed  bool
+}
+
+func NewServer(broker *Broker) *Server {
+	if broker == nil {
+		broker = NewBroker()
+	}
+	return &Server{broker: broker, peers: make(map[uint64]*peerSession)}
+}
+
+func (s *Server) GrantDriver(id string) (DriverGrant, error) { return s.gate.grant(id) }
+
+func (s *Server) RevokeDriver(token DriverGrant) bool {
+	if !s.gate.revoke(token) {
+		return false
+	}
+	s.mu.Lock()
+	sessions := make([]*peerSession, 0, len(s.peers))
+	for _, p := range s.peers {
+		sessions = append(sessions, p)
+	}
+	s.mu.Unlock()
+	for _, p := range sessions {
+		p.revokeDriver(token)
+	}
+	return true
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/offer", s.handleOffer)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	return loopbackOnly(mux)
+}
+
+// ListenAndServe deliberately binds only loopback. No public/LAN listener is
+// exposed by default; callers must not replace this with an external bind.
+func (s *Server) ListenAndServe(ctx context.Context, addr string) error {
+	if addr == "" {
+		addr = "127.0.0.1:8767"
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return err
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return errors.New("signaling listener must bind to a loopback address")
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	server := &http.Server{Handler: s.DevelopmentHandler(), ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 20 * time.Second}
+	go func() { <-ctx.Done(); _ = server.Shutdown(context.Background()) }()
+	err = server.Serve(ln)
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+func loopbackOnly(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			http.Error(w, "invalid peer", http.StatusForbidden)
+			return
+		}
+		ip := net.ParseIP(host)
+		if ip == nil || !ip.IsLoopback() {
+			http.Error(w, "loopback signaling only", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if r.ContentLength > MaxSignalingBody {
+		http.Error(w, "offer too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, MaxSignalingBody)
+	defer r.Body.Close()
+	var req offerRequest
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		http.Error(w, "invalid offer", http.StatusBadRequest)
+		return
+	}
+	if req.Offer.Type != webrtc.SDPTypeOffer || len(req.Offer.SDP) > MaxSignalingBody {
+		http.Error(w, "offer required", http.StatusBadRequest)
+		return
+	}
+	feeds, err := validateFeeds(req.Feeds)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if containsFeed(feeds, "driver") && (req.DriverGrant == nil || !s.gate.valid(*req.DriverGrant)) {
+		http.Error(w, "driver feed requires current grant", http.StatusForbidden)
+		return
+	}
+	s.mu.Lock()
+	if s.closed || len(s.peers)+s.pending >= MaxPeers {
+		s.mu.Unlock()
+		http.Error(w, "peer limit reached", http.StatusServiceUnavailable)
+		return
+	}
+	s.pending++
+	s.mu.Unlock()
+	reserved := true
+	defer func() {
+		if reserved {
+			s.mu.Lock()
+			s.pending--
+			s.mu.Unlock()
+		}
+	}()
+	pc, err := s.newPeerConnection()
+	if err != nil {
+		http.Error(w, "peer initialization failed", http.StatusInternalServerError)
+		return
+	}
+	id := s.next.Add(1)
+	var grant *DriverGrant
+	if req.DriverGrant != nil {
+		copyGrant := *req.DriverGrant
+		grant = &copyGrant
+	}
+	session := &peerSession{id: id, server: s, pc: pc, feeds: make(map[string]*peerFeed), driverGrant: grant, closed: make(chan struct{})}
+	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) { session.connectionStateChanged(state) })
+	prepared := make([]*peerFeed, 0, len(feeds))
+	cleanupPrepared := func() {
+		for _, feed := range prepared {
+			feed.sub.Close()
+			_ = feed.sender.Stop()
+		}
+	}
+	for _, f := range feeds {
+		var sub *Subscription
+		var e error
+		if f.ID == "driver" {
+			sub, e = s.broker.SubscribeDriver(f.Profile, *grant)
+		} else {
+			sub, e = s.broker.Subscribe(f.ID, f.Profile)
+		}
+		if e != nil {
+			cleanupPrepared()
+			session.Close()
+			http.Error(w, "source unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		track, e := webrtc.NewTrackLocalStaticSample(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"}, f.ID, "comma-mirror")
+		if e != nil {
+			sub.Close()
+			cleanupPrepared()
+			session.Close()
+			http.Error(w, "track setup failed", http.StatusInternalServerError)
+			return
+		}
+		sender, e := pc.AddTrack(track)
+		if e != nil {
+			sub.Close()
+			cleanupPrepared()
+			session.Close()
+			http.Error(w, "track setup failed", http.StatusInternalServerError)
+			return
+		}
+		pf := &peerFeed{request: f, sub: sub, sender: sender, track: track}
+		if f.ID == "driver" {
+			pf.grant = *grant
+		}
+		prepared = append(prepared, pf)
+	}
+	if err = session.installFeeds(prepared); err != nil {
+		cleanupPrepared()
+		session.Close()
+		http.Error(w, "peer closed during feed setup", http.StatusServiceUnavailable)
+		return
+	}
+	session.startEstablishTimeout(ConnectionEstablishTimeout)
+	if err = pc.SetRemoteDescription(req.Offer); err != nil {
+		session.Close()
+		http.Error(w, "invalid remote offer", http.StatusBadRequest)
+		return
+	}
+	answer, err := pc.CreateAnswer(nil)
+	if err != nil {
+		session.Close()
+		http.Error(w, "answer creation failed", http.StatusInternalServerError)
+		return
+	}
+	gather := webrtc.GatheringCompletePromise(pc)
+	if err = pc.SetLocalDescription(answer); err != nil {
+		session.Close()
+		http.Error(w, "answer setup failed", http.StatusInternalServerError)
+		return
+	}
+	select {
+	case <-gather:
+	case <-r.Context().Done():
+		session.Close()
+		return
+	case <-time.After(5 * time.Second):
+		session.Close()
+		http.Error(w, "ICE gathering timeout", http.StatusGatewayTimeout)
+		return
+	}
+	local := pc.LocalDescription()
+	if local == nil || strings.Contains(local.SDP, " typ srflx ") || strings.Contains(local.SDP, " typ relay ") {
+		session.Close()
+		http.Error(w, "non-host ICE candidate rejected", http.StatusInternalServerError)
+		return
+	}
+	register := func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		select {
+		case <-session.closed:
+			return errors.New("peer closed during negotiation")
+		default:
+		}
+		if s.closed || len(s.peers) >= MaxPeers {
+			return errors.New("peer limit reached")
+		}
+		s.pending--
+		reserved = false
+		s.peers[id] = session
+		return nil
+	}
+	if containsFeed(feeds, "driver") {
+		err = s.gate.withValid(*req.DriverGrant, register)
+	} else {
+		err = register()
+	}
+	if err != nil {
+		session.Close()
+		http.Error(w, "grant expired or peer limit reached", http.StatusForbidden)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(answerResponse{Answer: *local})
+}
+
+func (s *Server) newPeerConnection() (*webrtc.PeerConnection, error) {
+	engine := webrtc.SettingEngine{}
+	engine.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
+	engine.SetIncludeLoopbackCandidate(true)
+	engine.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })
+	mediaEngine := &webrtc.MediaEngine{}
+	if err := mediaEngine.RegisterCodec(webrtc.RTPCodecParameters{
+		RTPCodecCapability: webrtc.RTPCodecCapability{
+			MimeType:     webrtc.MimeTypeH264,
+			ClockRate:    90000,
+			SDPFmtpLine:  "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+			RTCPFeedback: []webrtc.RTCPFeedback{{Type: "nack"}, {Type: "nack", Parameter: "pli"}},
+		},
+		PayloadType: 102,
+	}, webrtc.RTPCodecTypeVideo); err != nil {
+		return nil, err
+	}
+	api := webrtc.NewAPI(webrtc.WithMediaEngine(mediaEngine), webrtc.WithSettingEngine(engine))
+	return api.NewPeerConnection(webrtc.Configuration{})
+}
+
+func validateFeeds(feeds []requestFeed) ([]requestFeed, error) {
+	if len(feeds) == 0 || len(feeds) > MaxFeedsPerPeer {
+		return nil, errors.New("one to four feeds required")
+	}
+	seen := map[string]bool{}
+	out := make([]requestFeed, 0, len(feeds))
+	for _, id := range canonicalFeedIDs {
+		for _, f := range feeds {
+			if f.ID == id {
+				if seen[id] {
+					return nil, errors.New("duplicate feed")
+				}
+				seen[id] = true
+				if f.Profile == "" {
+					f.Profile = Primary
+				}
+				if !validProfile(f.Profile) {
+					return nil, errors.New("invalid feed profile")
+				}
+				out = append(out, f)
+			}
+		}
+	}
+	if len(out) != len(feeds) {
+		return nil, errors.New("unknown feed id")
+	}
+	return out, nil
+}
+
+type peerSession struct {
+	mu              sync.Mutex
+	id              uint64
+	server          *Server
+	pc              *webrtc.PeerConnection
+	feeds           map[string]*peerFeed
+	driverGrant     *DriverGrant
+	closed          chan struct{}
+	once            sync.Once
+	disconnectTimer *time.Timer
+	establishTimer  *time.Timer
+}
+type peerFeed struct {
+	request requestFeed
+	sub     *Subscription
+	sender  *webrtc.RTPSender
+	track   *webrtc.TrackLocalStaticSample
+	grant   DriverGrant
+	sendMu  sync.RWMutex
+	write   func(media.Sample) error
+}
+
+func (p *peerSession) installFeeds(feeds []*peerFeed) error {
+	if err := p.publishFeeds(feeds); err != nil {
+		return err
+	}
+	return p.startFeedWorkers(feeds)
+}
+
+func (p *peerSession) publishFeeds(feeds []*peerFeed) error {
+	p.mu.Lock()
+	select {
+	case <-p.closed:
+		p.mu.Unlock()
+		return errors.New("peer closed during feed setup")
+	default:
+	}
+	for _, feed := range feeds {
+		if _, exists := p.feeds[feed.request.ID]; exists {
+			p.mu.Unlock()
+			return errors.New("duplicate peer feed")
+		}
+	}
+	for _, feed := range feeds {
+		p.feeds[feed.request.ID] = feed
+	}
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *peerSession) startFeedWorkers(feeds []*peerFeed) error {
+	for _, feed := range feeds {
+		select {
+		case <-p.closed:
+			return errors.New("peer closed during feed setup")
+		default:
+		}
+		if feed.write == nil {
+			feed.write = feed.track.WriteSample
+		}
+		if err := feed.sub.startWorkers(2, func() {
+			feed.sendMu.Lock()
+			defer feed.sendMu.Unlock()
+			_ = feed.sender.Stop()
+		}); err != nil {
+			return err
+		}
+		go func() {
+			defer feed.sub.workerDone()
+			p.pump(feed)
+		}()
+		go func() {
+			defer feed.sub.workerDone()
+			p.readRTCP(feed)
+		}()
+	}
+	return nil
+}
+
+func (p *peerSession) pump(feed *peerFeed) {
+	for {
+		select {
+		case <-p.closed:
+			return
+		case <-feed.sub.Done():
+			return
+		case unit, ok := <-feed.sub.queue:
+			if !ok {
+				return
+			}
+			if unit.Feed != feed.request.ID || unit.Profile != feed.request.Profile {
+				continue
+			}
+			duration := time.Second / 20
+			if feed.request.Profile == Secondary {
+				duration = time.Second / 5
+			}
+			if err := p.sendAccessUnit(feed, unit, duration); err != nil {
+				if feed.request.ID == "driver" && unit.DriverGrant == feed.grant {
+					go p.revokeDriver(feed.grant)
+					return
+				}
+			}
+		}
+	}
+}
+
+func (p *peerSession) sendAccessUnit(feed *peerFeed, unit AccessUnit, duration time.Duration) error {
+	if unit.Feed != feed.request.ID || unit.Profile != feed.request.Profile {
+		return errors.New("access unit does not match peer feed")
+	}
+	if feed.request.ID == "driver" && unit.DriverGrant != feed.grant {
+		return errors.New("driver access unit grant mismatch")
+	}
+	sample := media.Sample{Data: toAnnexB(unit), Duration: duration}
+	writeActive := func() error {
+		feed.sendMu.RLock()
+		defer feed.sendMu.RUnlock()
+		select {
+		case <-p.closed:
+			return errors.New("peer closed")
+		case <-feed.sub.Done():
+			return errors.New("feed closed")
+		default:
+			return feed.writeSample(sample)
+		}
+	}
+	if feed.request.ID != "driver" {
+		return writeActive()
+	}
+	return p.server.gate.withValid(feed.grant, func() error {
+		return writeActiveWithSessionState(p, feed, sample)
+	})
+}
+
+func writeActiveWithSessionState(p *peerSession, feed *peerFeed, sample media.Sample) error {
+	feed.sendMu.RLock()
+	defer feed.sendMu.RUnlock()
+	select {
+	case <-p.closed:
+		return errors.New("peer closed")
+	case <-feed.sub.Done():
+		return errors.New("feed closed")
+	default:
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.driverGrant == nil || *p.driverGrant != feed.grant || p.feeds["driver"] != feed {
+		return errors.New("driver feed grant no longer active")
+	}
+	return feed.writeSample(sample)
+}
+
+func (f *peerFeed) writeSample(sample media.Sample) error {
+	if f.write != nil {
+		return f.write(sample)
+	}
+	return f.track.WriteSample(sample)
+}
+
+func toAnnexB(unit AccessUnit) []byte {
+	config, _ := parseNALs(unit.Config)
+	frame, _ := parseNALs(unit.Payload)
+	var out []byte
+	for _, nal := range append(config, frame...) {
+		out = append(out, 0, 0, 0, 1)
+		out = append(out, nal...)
+	}
+	return out
+}
+
+func (p *peerSession) revokeDriver(token DriverGrant) {
+	p.mu.Lock()
+	if p.driverGrant == nil || *p.driverGrant != token {
+		p.mu.Unlock()
+		return
+	}
+	feed := p.feeds["driver"]
+	delete(p.feeds, "driver")
+	p.driverGrant = nil
+	p.mu.Unlock()
+	if feed != nil {
+		feed.sub.Close()
+	}
+}
+func (p *peerSession) connectionStateChanged(state webrtc.PeerConnectionState) {
+	p.mu.Lock()
+	if state == webrtc.PeerConnectionStateConnected {
+		if p.establishTimer != nil {
+			p.establishTimer.Stop()
+			p.establishTimer = nil
+		}
+		if p.disconnectTimer != nil {
+			p.disconnectTimer.Stop()
+			p.disconnectTimer = nil
+		}
+		p.mu.Unlock()
+		return
+	}
+	if state == webrtc.PeerConnectionStateDisconnected {
+		if p.disconnectTimer == nil {
+			p.disconnectTimer = time.AfterFunc(10*time.Second, func() {
+				if p.pc.ConnectionState() == webrtc.PeerConnectionStateDisconnected || p.pc.ConnectionState() == webrtc.PeerConnectionStateFailed {
+					p.Close()
+				}
+			})
+		}
+		p.mu.Unlock()
+		return
+	}
+	if p.disconnectTimer != nil {
+		p.disconnectTimer.Stop()
+		p.disconnectTimer = nil
+	}
+	p.mu.Unlock()
+	if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed {
+		p.Close()
+	}
+}
+func (p *peerSession) startEstablishTimeout(timeout time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	select {
+	case <-p.closed:
+		return
+	default:
+	}
+	if p.pc.ConnectionState() == webrtc.PeerConnectionStateConnected {
+		return
+	}
+	p.establishTimer = time.AfterFunc(timeout, func() {
+		if p.pc.ConnectionState() != webrtc.PeerConnectionStateConnected {
+			p.Close()
+		}
+	})
+}
+func (p *peerSession) readRTCP(feed *peerFeed) {
+	buf := make([]byte, 1500)
+	for {
+		if _, _, err := feed.sender.Read(buf); err != nil {
+			return
+		}
+	}
+}
+func (p *peerSession) Close() {
+	p.once.Do(func() {
+		close(p.closed)
+		p.mu.Lock()
+		if p.disconnectTimer != nil {
+			p.disconnectTimer.Stop()
+			p.disconnectTimer = nil
+		}
+		if p.establishTimer != nil {
+			p.establishTimer.Stop()
+			p.establishTimer = nil
+		}
+		feeds := make([]*peerFeed, 0, len(p.feeds))
+		for _, f := range p.feeds {
+			feeds = append(feeds, f)
+		}
+		p.feeds = make(map[string]*peerFeed)
+		p.driverGrant = nil
+		p.mu.Unlock()
+		for _, f := range feeds {
+			f.sub.Close()
+		}
+		_ = p.pc.Close()
+		p.server.mu.Lock()
+		delete(p.server.peers, p.id)
+		p.server.mu.Unlock()
+	})
+}
+
+func (s *Server) Close() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	peers := make([]*peerSession, 0, len(s.peers))
+	for _, p := range s.peers {
+		peers = append(peers, p)
+	}
+	s.mu.Unlock()
+	for _, p := range peers {
+		p.Close()
+	}
+	s.broker.Close()
+}
+
+func validFeed(feed string) bool {
+	for _, v := range canonicalFeedIDs {
+		if feed == v {
+			return true
+		}
+	}
+	return false
+}
+func validProfile(profile Profile) bool { return profile == Primary || profile == Secondary }
+func containsFeed(feeds []requestFeed, feed string) bool {
+	for _, f := range feeds {
+		if f.ID == feed {
+			return true
+		}
+	}
+	return false
+}
