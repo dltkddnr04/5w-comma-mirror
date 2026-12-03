@@ -18,7 +18,7 @@ Perform these checks while parked on the specific Gen5W firmware and comma four 
 - Measure capture, receive and display FPS independently on the stock AP. Compare the sustained display rate with the 20 FPS target. Record median and tail capture intervals against the 50 ms cadence target. Under encoder or network load, verify that the newest frame replaces older pending work and that recovery produces no catch-up burst.
 - Use a high-speed camera encompassing both screens or an equivalent calibrated procedure to compare end-to-end latency with the 100 ms target. Record median and tail latency along with the test conditions.
 - Compare CPU and GPU utilization, framebuffer memory traffic where measurable, network throughput, temperature, inference cadence and UI frame time with mirroring disabled and enabled. Verify that ZoomPilot's existing inference and rendering cadence is preserved.
-- The current preview caps capture at 5 FPS. Record 20 FPS as an achieved result only after reaching it in a sustained test on the target hardware.
+- In the multiview development build, verify that a primary UI subscription requests 20 FPS, a secondary UI subscription requests 5 FPS and the capture counter stops advancing after the final UI subscription expires. Record 20 FPS as an achieved result only after a sustained test on the target hardware.
 - Demonstrate stock rear camera and OEM alerts preempt the app, and that the firmware's motion restrictions remain in force.
 - Run the packaged uninstaller and confirm the service stays disabled after reboot, managed credentials are removed, the renderer bytes and ownership are restored, and ZoomPilot starts normally.
 
@@ -30,6 +30,6 @@ Run `sudo ./comma/status.sh` from the sender bundle and inspect the dedicated se
 
 ## Next-generation software and hardware gates
 
-Use four distinct synthetic sources to check canonical ordering and placement, private-driver presentation, per-feed drops and recovery, and fullscreen restoration. Verify capture-age reporting using the co-located sender clock. Client-side measurements on unsynchronized clocks cannot establish one-way end-to-end latency.
+The development tests use three distinct synthetic sources and a private driver placeholder. Check all four primary selections, canonical ordering, and frame bounds in the actual rendered output. Run a separate, access-controlled four-source test once a driver producer and privacy policy are implemented. Verify capture-age reporting using the co-located sender clock. Client-side measurements on unsynchronized clocks cannot establish one-way end-to-end latency.
 
 On the parked target, record active VisionIPC streams, requested versus observed per-feed FPS, frame age and drops. If evaluating a hardware codec, confirm the codec name and successful concurrent Surface decoding on each supported Gen5W firmware. Record camera, logger and inference rates with and without mirroring. Use a high-speed camera or synchronized clock setup for end-to-end latency; the 20/5/5/5 FPS and 100 ms figures are acceptance targets.

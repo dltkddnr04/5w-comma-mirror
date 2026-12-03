@@ -26,7 +26,7 @@ def dump_ui():
     return ET.fromstring(adb("shell", "cat", "/sdcard/mirror-ui.xml"))
 
 
-def tap_id(name):
+def node_id(name):
     deadline = time.monotonic() + 18
     while time.monotonic() < deadline:
         root = dump_ui()
@@ -44,7 +44,11 @@ def tap_id(name):
     else:
         print(ET.tostring(root, encoding="unicode"))
         raise AssertionError(f"Android control unavailable: {name}")
-    tap_node(node)
+    return node
+
+
+def tap_id(name):
+    tap_node(node_id(name))
 
 
 def tap_node(node):
@@ -154,40 +158,68 @@ def set_field(name, value):
     adb("shell", "input", "keyevent", "KEYCODE_BACK")
 
 
+def assert_multiview(primary, expected_secondaries):
+    root = dump_ui()
+    nodes = {item.get("resource-id", "").split(":id/")[-1]: item for item in root.iter("node")}
+    assert nodes["primary_feed_name"].get("text") == primary
+    positions = [int(re.findall(r"\d+", nodes["tile_" + feed].attrib["bounds"])[1])
+                 for feed in expected_secondaries]
+    assert positions == sorted(set(positions)), positions
+
+
+def configure_connection(port):
+    tap_id("open_settings")
+    set_field("server_host", "127.0.0.1")
+    set_field("server_port", str(port))
+    tap_id("save_settings")
+
+
 def main():
     evidence = Path("emulator-evidence")
     evidence.mkdir(exist_ok=True)
-    adb("shell", "wm", "size", "1280x720")
+    adb("shell", "wm", "size", "1920x720")
     adb("shell", "wm", "density", "160")
     adb("shell", "settings", "put", "system", "accelerometer_rotation", "0")
     adb("shell", "settings", "put", "system", "user_rotation", "0")
 
-    previous_apk = Path("previous/CommaMirror.apk")
-    if previous_apk.is_file():
-        subprocess.run(("adb", "install", "-r", str(previous_apk)), check=True, timeout=60)
-        launch()
-        time.sleep(2)
-        (evidence / "preview-3.png").write_bytes(screenshot())
-        adb("shell", "am", "force-stop", APP)
-
-    subprocess.run(("adb", "install", "-r", "out/CommaMirror.apk"), check=True, timeout=60)
     with mock_stream(jpeg(160, 90), 0) as port:
         adb("reverse", f"tcp:{port}", f"tcp:{port}")
+        previous_apk = Path("previous/CommaMirror.apk")
+        if previous_apk.is_file():
+            subprocess.run(("adb", "install", "-r", str(previous_apk)), check=True, timeout=60)
+            launch()
+            configure_connection(port)
+            (evidence / "preview-4.png").write_bytes(wait_color(True, 160 / 90))
+            adb("shell", "am", "force-stop", APP)
+
+        subprocess.run(("adb", "install", "-r", "out/CommaMirror.apk"), check=True, timeout=60)
         launch()
-        time.sleep(2)
-        tap_id("open_settings")
-        set_field("server_host", "127.0.0.1")
-        set_field("server_port", str(port))
-        tap_id("save_settings")
+        if not previous_apk.is_file():
+            configure_connection(port)
         png = wait_color(True, 160 / 90)
-        (evidence / "preview-4-video.png").write_bytes(png)
+        (evidence / "multiview-ui.png").write_bytes(png)
+        assert_multiview("Comma UI", ("wide", "narrow", "driver"))
+        for feed, label, others in (
+            ("wide", "Wide Road", ("ui", "narrow", "driver")),
+            ("narrow", "Narrow Road", ("ui", "wide", "driver")),
+            ("driver", "Driver Monitoring", ("ui", "wide", "narrow")),
+            ("ui", "Comma UI", ("wide", "narrow", "driver")),
+        ):
+            tap_id("tile_" + feed)
+            assert_multiview(label, others)
+            if feed != "ui":
+                (evidence / ("multiview-" + feed + ".png")).write_bytes(screenshot())
+        tap_id("fullscreen_toggle")
+        (evidence / "multiview-fullscreen.png").write_bytes(wait_color(True, 160 / 90))
+        tap_id("fullscreen_back")
+        assert_multiview("Comma UI", ("wide", "narrow", "driver"))
         adb("shell", "am", "force-stop", APP)
         launch()
         wait_color(True, 160 / 90)
     wait_color(False)
     with mock_stream(jpeg(240, 80), port):
         png = wait_color(True, 3)
-        (evidence / "preview-4-wide.png").write_bytes(png)
+        (evidence / "multiview-recovered.png").write_bytes(png)
     print("Emulator persisted and autoconnected, preserved two aspect ratios, cleared stale output and recovered after sender restart")
 
 

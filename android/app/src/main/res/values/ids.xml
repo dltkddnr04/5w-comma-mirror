@@ -1,7 +1,38 @@
 <resources>
-    <item name="video_surface" type="id" />
     <item name="left_controls" type="id" />
     <item name="video_back" type="id" />
+    <item name="primary_surface" type="id" />
+    <item name="primary_image" type="id" />
+    <item name="primary_placeholder" type="id" />
+    <item name="primary_feed_name" type="id" />
+    <item name="primary_feed_status" type="id" />
+    <item name="secondary_strip" type="id" />
+    <item name="tile_ui" type="id" />
+    <item name="tile_ui_image" type="id" />
+    <item name="tile_ui_placeholder" type="id" />
+    <item name="tile_ui_label" type="id" />
+    <item name="tile_ui_status" type="id" />
+    <item name="tile_wide" type="id" />
+    <item name="tile_wide_image" type="id" />
+    <item name="tile_wide_placeholder" type="id" />
+    <item name="tile_wide_label" type="id" />
+    <item name="tile_wide_status" type="id" />
+    <item name="tile_narrow" type="id" />
+    <item name="tile_narrow_image" type="id" />
+    <item name="tile_narrow_placeholder" type="id" />
+    <item name="tile_narrow_label" type="id" />
+    <item name="tile_narrow_status" type="id" />
+    <item name="tile_driver" type="id" />
+    <item name="tile_driver_image" type="id" />
+    <item name="tile_driver_placeholder" type="id" />
+    <item name="tile_driver_label" type="id" />
+    <item name="tile_driver_status" type="id" />
+    <item name="fullscreen_panel" type="id" />
+    <item name="fullscreen_image" type="id" />
+    <item name="fullscreen_feed_name" type="id" />
+    <item name="fullscreen_feed_status" type="id" />
+    <item name="fullscreen_back" type="id" />
+    <item name="fullscreen_toggle" type="id" />
     <item name="server_host" type="id" />
     <item name="server_port" type="id" />
     <item name="save_settings" type="id" />
@@ -13,8 +44,6 @@
     <item name="diagnostics_panel" type="id" />
     <item name="settings_back" type="id" />
     <item name="diagnostics_back" type="id" />
-    <item name="frame_image" type="id" />
-    <item name="frame_placeholder" type="id" />
     <item name="connection_status" type="id" />
-    <item name="frame_diagnostics" type="id" />
+    <item name="feed_diagnostics" type="id" />
 </resources>
