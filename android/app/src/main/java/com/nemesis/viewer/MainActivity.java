@@ -357,6 +357,12 @@ public final class MainActivity extends Activity {
         rail.addView(button, new LinearLayout.LayoutParams(-1, dp(52)));
     }
 
+    private void styleButton(Button button) {
+        button.setTextColor(0xffe4eaf0);
+        button.setBackgroundColor(0xff242d37);
+        button.setMinHeight(dp(48));
+    }
+
     private FrameLayout buildSettingsPanel() {
         FrameLayout panel = new FrameLayout(this);
         panel.setBackgroundColor(Color.rgb(13, 16, 22));
