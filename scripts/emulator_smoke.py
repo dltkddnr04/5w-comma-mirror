@@ -22,6 +22,7 @@ def adb(*args):
 
 
 def dump_ui():
+    adb("shell", "rm", "-f", "/sdcard/mirror-ui.xml")
     adb("shell", "uiautomator", "dump", "/sdcard/mirror-ui.xml")
     return ET.fromstring(adb("shell", "cat", "/sdcard/mirror-ui.xml"))
 
@@ -158,13 +159,36 @@ def set_field(name, value):
     adb("shell", "input", "keyevent", "KEYCODE_BACK")
 
 
-def assert_multiview(primary, expected_secondaries):
-    root = dump_ui()
-    nodes = {item.get("resource-id", "").split(":id/")[-1]: item for item in root.iter("node")}
-    assert nodes["primary_feed_name"].get("text") == primary
-    positions = [int(re.findall(r"\d+", nodes["tile_" + feed].attrib["bounds"])[1])
-                 for feed in expected_secondaries]
-    assert positions == sorted(set(positions)), positions
+SECONDARY_ROWS = (0.14, 0.47, 0.80)
+
+
+def tap_screen(x, y):
+    with Image.open(io.BytesIO(screenshot())) as image:
+        adb("shell", "input", "tap", str(int(image.width * x)), str(int(image.height * y)))
+
+
+def rendered_feed(image, x, y):
+    rgb = image.getpixel((int(image.width * x), int(image.height * y)))
+    for channel, feed in enumerate(("wide", "ui", "narrow")):
+        if rgb[channel] > 200 and all(rgb[other] < 65 for other in range(3) if other != channel):
+            return feed
+    return "placeholder"
+
+
+def assert_multiview(primary, secondaries):
+    expected = tuple("placeholder" if feed == "driver" else feed
+                     for feed in (primary, *secondaries))
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        png = screenshot()
+        with Image.open(io.BytesIO(png)) as screenshot_image:
+            image = screenshot_image.convert("RGB")
+            actual = (rendered_feed(image, 0.39, 0.42),
+                      *(rendered_feed(image, 0.88, y) for y in SECONDARY_ROWS))
+        if actual == expected:
+            return png
+        time.sleep(0.25)
+    raise AssertionError(f"Visible primary and secondaries {actual} differ from {expected}")
 
 
 def configure_connection(port):
@@ -196,23 +220,24 @@ def main():
         launch()
         if not previous_apk.is_file():
             configure_connection(port)
-        png = wait_color(True, 160 / 90)
-        (evidence / "multiview-ui.png").write_bytes(png)
-        assert_multiview("Comma UI", ("wide", "narrow", "driver"))
-        for feed, label, others in (
-            ("wide", "Wide Road", ("ui", "narrow", "driver")),
-            ("narrow", "Narrow Road", ("ui", "wide", "driver")),
-            ("driver", "Driver Monitoring", ("ui", "wide", "narrow")),
-            ("ui", "Comma UI", ("wide", "narrow", "driver")),
+        wait_color(True, 160 / 90)
+        secondaries = ("wide", "narrow", "driver")
+        (evidence / "multiview-ui.png").write_bytes(assert_multiview("ui", secondaries))
+        for feed, next_secondaries in (
+            ("wide", ("ui", "narrow", "driver")),
+            ("narrow", ("ui", "wide", "driver")),
+            ("driver", ("ui", "wide", "narrow")),
+            ("ui", ("wide", "narrow", "driver")),
         ):
-            tap_id("tile_" + feed)
-            assert_multiview(label, others)
+            tap_screen(0.88, SECONDARY_ROWS[secondaries.index(feed)])
+            png = assert_multiview(feed, next_secondaries)
             if feed != "ui":
-                (evidence / ("multiview-" + feed + ".png")).write_bytes(screenshot())
-        tap_id("fullscreen_toggle")
+                (evidence / ("multiview-" + feed + ".png")).write_bytes(png)
+            secondaries = next_secondaries
+        tap_screen(0.021, 0.047)
         (evidence / "multiview-fullscreen.png").write_bytes(wait_color(True, 160 / 90))
-        tap_id("fullscreen_back")
-        assert_multiview("Comma UI", ("wide", "narrow", "driver"))
+        tap_screen(0.021, 0.047)
+        assert_multiview("ui", ("wide", "narrow", "driver"))
         adb("shell", "am", "force-stop", APP)
         launch()
         wait_color(True, 160 / 90)
