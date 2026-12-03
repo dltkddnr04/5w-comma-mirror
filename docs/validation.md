@@ -27,3 +27,9 @@ Hardware Acceptance is pending physical testing.
 ## Investigating a blank frame
 
 Run `sudo ./comma/status.sh` from the sender bundle and inspect the dedicated service journal. Compare the browser viewer and `/v1/status` on the same Wi-Fi, then open **Info** in the Android viewer. A ready service only proves the transport started. An increasing hook call count confirms the patched renderer loaded. When viewer interest is active, compare capture, encode and publisher counters in that order. A valid LAN JPEG with a blank Android surface points to the receiver path. Exercise the flow after reboot to confirm the running renderer imported the current hook. Fixture images in CI verify transport and rendering. Actual ZoomPilot video remains a separate hardware check.
+
+## Next-generation software and hardware gates
+
+Use four distinct synthetic sources to check canonical ordering and placement, private-driver presentation, per-feed drops and recovery, and fullscreen restoration. Verify capture-age reporting using the co-located sender clock. Client-side measurements on unsynchronized clocks cannot establish one-way end-to-end latency.
+
+On the parked target, record active VisionIPC streams, requested versus observed per-feed FPS, frame age and drops. If evaluating a hardware codec, confirm the codec name and successful concurrent Surface decoding on each supported Gen5W firmware. Record camera, logger and inference rates with and without mirroring. Use a high-speed camera or synchronized clock setup for end-to-end latency; the 20/5/5/5 FPS and 100 ms figures are acceptance targets.

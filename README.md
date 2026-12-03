@@ -3,6 +3,7 @@
 Read-only mirroring for parked tests on a Hyundai Gen5W and comma four. The Android viewer displays ZoomPilot's rendered pixels with their original aspect ratio and clears stale frames when the stream stalls.
 
 - [Architecture](docs/architecture.md)
+- [Read-only multiview development build](docs/adr/0002-read-only-multiview.md)
 - [Upstream compatibility](docs/compatibility.md)
 - [Installation](docs/installation.md)
 - [Acceptance gates](docs/validation.md)

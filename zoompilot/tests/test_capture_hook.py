@@ -96,7 +96,9 @@ class SyntheticFrameTests(unittest.TestCase):
              patch.object(capture_hook, "_interested", True), \
              patch.object(capture_hook, "_last_capture_time", 0.0):
             capture_hook.capture(lambda: screen)
-        self.assertEqual(frames.get_nowait().rows, screen.rows)
+        timestamp, captured = frames.get_nowait()
+        self.assertGreater(timestamp, 0)
+        self.assertEqual(captured.rows, screen.rows)
         after = capture_hook._diagnostic_snapshot()
         self.assertGreaterEqual(after["calls"], self.metrics["calls"] + 2)
         self.assertGreaterEqual(after["captures"], self.metrics["captures"] + 1)
@@ -111,6 +113,21 @@ class SyntheticFrameTests(unittest.TestCase):
         self.assertEqual(after["capture_errors"], self.metrics["capture_errors"] + 1)
         self.assertEqual(after["error_code"], "screen_read")
 
+    def test_demand_pacing_skips_missed_slots(self):
+        now = [100.0]
+        reader = Mock(return_value=SyntheticArray([[[0, 0, 0, 255]]]))
+        with patch.object(capture_hook, "_frames", queue.Queue(maxsize=1)), \
+             patch.object(capture_hook, "_worker_started", True), \
+             patch.object(capture_hook, "_interested", True), \
+             patch.object(capture_hook, "_requested_fps", 20), \
+             patch.object(capture_hook, "_last_capture_time", 0.0), \
+             patch.object(capture_hook.time, "monotonic", side_effect=lambda: now[0]), \
+             patch.object(capture_hook.time, "monotonic_ns", side_effect=lambda: int(now[0] * 1e9)):
+            for stamp in (100.0, 100.025, 100.06, 101.01, 101.015):
+                now[0] = stamp
+                capture_hook.capture(reader)
+        self.assertEqual(reader.call_count, 3)
+
     def test_bad_frame_dtype_or_layout_is_rejected(self):
         frames = queue.Queue(maxsize=1)
         invalid_frames = [
@@ -122,9 +139,9 @@ class SyntheticFrameTests(unittest.TestCase):
              patch.object(capture_hook, "_worker_started", True), \
              patch.object(capture_hook, "_interested", True), \
              patch.object(capture_hook, "_last_capture_time", 0.0), \
-             patch.object(capture_hook, "_MIN_CAPTURE_INTERVAL_SECONDS", 0.0), \
              redirect_stdout(io.StringIO()):
             for frame in invalid_frames:
+                capture_hook._last_capture_time = 0.0
                 capture_hook.capture(lambda frame=frame: frame)
         after = capture_hook._diagnostic_snapshot()
         self.assertEqual(after["capture_errors"], self.metrics["capture_errors"] + 2)

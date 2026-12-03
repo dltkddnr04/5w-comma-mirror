@@ -79,6 +79,18 @@ class ProvisionTests(unittest.TestCase):
         ).stdout
         self.assertEqual(provision._git_blob_sha(self.preview2_capture_helper),
                          provision_system.PREVIEW2_CAPTURE_HELPER_BLOB)
+        self.preview3_sources = {
+            name: subprocess.check_output(["git", "show", f"v0.1.0-preview.3:comma/{name}"])
+            for name in provision_system.PREVIEW3_MODULE_BLOBS
+        }
+        for name, contents in self.preview3_sources.items():
+            self.assertEqual(provision._git_blob_sha(contents), provision_system.PREVIEW3_MODULE_BLOBS[name])
+        self.preview3_capture_helper = subprocess.run(
+            ["git", "show", "v0.1.0-preview.3:zoompilot/capture_hook.py"],
+            check=True, capture_output=True,
+        ).stdout
+        self.assertEqual(provision._git_blob_sha(self.preview3_capture_helper),
+                         provision_system.PREVIEW3_CAPTURE_HELPER_BLOB)
 
         self.system_patches = [
             mock.patch.object(provision_system, "get_ui_user", return_value=("comma", self.ui_uid, self.user_home)),
@@ -136,6 +148,48 @@ class ProvisionTests(unittest.TestCase):
         )
         (self.state / provision.MANIFEST).chmod(0o600)
         old_unit = provision_system.sender_unit_text_preview2(
+            python=str(Path(provision.sys.executable)), user="comma", state_dir=self.state,
+            interface=interface, viewer_host=viewer_host,
+        )
+        self.unit.write_text(old_unit)
+        self.unit.chmod(0o644)
+
+    def make_preview3_install(self, state_mode=0o755, *, interface="wlan0", viewer_host=None):
+        """Create an authentic manifest v2 install from the preview.3 tag."""
+        capture_installer.install(self.root)
+        helper = self.root / capture_installer.HOOK_RELATIVE
+        helper.write_bytes(self.preview3_capture_helper)
+        self.state.mkdir(mode=state_mode)
+        self.state.chmod(state_mode)
+        package = self.state / provision.PACKAGE_DIR
+        package.mkdir(mode=0o755)
+        for name, contents in self.preview3_sources.items():
+            module = package / name
+            module.write_bytes(contents)
+            module.chmod(0o644)
+        (self.state / provision.ENV_FILE).write_text(
+            "COMMA_PUBLISHER_TOKEN=preview3-publisher-token\n"
+        )
+        (self.state / provision.ENV_FILE).chmod(0o600)
+        (self.state / provision.CAPTURE_FILE).write_bytes(
+            provision._capture_config("preview3-publisher-token")
+        )
+        (self.state / provision.CAPTURE_FILE).chmod(0o600)
+        manifest = {
+            "version": 2,
+            "openpilot_root": str(self.root.resolve()),
+            "unit_path": str(self.unit),
+            "user": "comma",
+            "uid": self.ui_uid,
+            "interface": interface,
+            "viewer_host": viewer_host,
+            "publisher_token": "preview3-publisher-token",
+        }
+        (self.state / provision.MANIFEST).write_text(
+            json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n"
+        )
+        (self.state / provision.MANIFEST).chmod(0o600)
+        old_unit = provision_system.sender_unit_text(
             python=str(Path(provision.sys.executable)), user="comma", state_dir=self.state,
             interface=interface, viewer_host=viewer_host,
         )
@@ -284,7 +338,7 @@ class ProvisionTests(unittest.TestCase):
                 manifest = json.loads((self.state / provision.MANIFEST).read_text())
                 env = (self.state / provision.ENV_FILE).read_text()
                 self.assertEqual(self.state.stat().st_mode & 0o777, 0o755)
-                self.assertEqual(manifest["version"], 2)
+                self.assertEqual(manifest["version"], 3)
                 self.assertNotIn("viewer_token", manifest)
                 self.assertEqual(manifest["publisher_token"], "preview2-publisher-token")
                 self.assertEqual(
@@ -324,6 +378,60 @@ class ProvisionTests(unittest.TestCase):
             2,
             "rollback should restart the preview.2 service after restoring its files",
         )
+
+    def test_preview3_install_updates_multi_feed_source_and_capture_helper_only(self):
+        self.make_preview3_install()
+        capture_path = self.state / provision.CAPTURE_FILE
+        env_path = self.state / provision.ENV_FILE
+        user_config = self.user_home / provision.CAPTURE_CONFIG_RELATIVE
+        user_config.parent.mkdir(parents=True)
+        user_config.write_bytes(b'{"url":"http://127.0.0.1:8766","token":"preserved-user-token"}\n')
+        user_config.chmod(0o600)
+        before_capture = capture_path.read_bytes()
+        before_env = env_path.read_bytes()
+        before_user_config = user_config.read_bytes()
+        before_unit = self.unit.read_bytes()
+        before_unit_mode = self.unit.stat().st_mode & 0o777
+        old_helper = self.preview3_capture_helper
+
+        result = self.install()
+
+        manifest = json.loads((self.state / provision.MANIFEST).read_text())
+        self.assertEqual(manifest["version"], 3)
+        self.assertEqual(manifest["publisher_token"], "preview3-publisher-token")
+        self.assertNotIn("viewer_token", manifest)
+        self.assertNotIn("viewer_token", result)
+        self.assertEqual(self.state.stat().st_mode & 0o777, 0o755)
+        self.assertEqual({path.name for path in (self.state / provision.PACKAGE_DIR).iterdir()},
+                         set(provision.PACKAGE_FILES))
+        for name in provision.PACKAGE_FILES:
+            self.assertEqual((self.state / provision.PACKAGE_DIR / name).read_bytes(),
+                             (Path(provision.__file__).parent / name).read_bytes())
+        self.assertEqual(capture_path.read_bytes(), before_capture)
+        self.assertEqual(env_path.read_bytes(), before_env)
+        self.assertEqual(user_config.read_bytes(), before_user_config)
+        self.assertEqual(self.unit.read_bytes(), before_unit)
+        self.assertEqual(self.unit.stat().st_mode & 0o777, before_unit_mode)
+        self.assertEqual((self.root / capture_installer.HOOK_RELATIVE).read_bytes(),
+                         capture_installer.hook_path().read_bytes())
+        self.assertNotEqual((self.root / capture_installer.HOOK_RELATIVE).read_bytes(), old_helper)
+
+        provision.uninstall(runner=self.runner, openpilot_root=self.root,
+                            state_dir=self.state, unit_dir=self.unit_dir)
+        self.assertEqual(self.renderer.read_bytes(), self.pristine)
+
+    def test_preview3_update_failure_restores_source_helper_manifest_and_modes(self):
+        self.make_preview3_install(state_mode=0o711)
+        before = self.snapshot_tree(self.state, self.unit, self.root)
+
+        with self.assertRaisesRegex(provision.ProvisionError, "rolled back"):
+            self.install(ready=False)
+
+        self.assert_snapshot_equal(before)
+        self.assertEqual((self.root / capture_installer.HOOK_RELATIVE).read_bytes(),
+                         self.preview3_capture_helper)
+        starts = [call for call in self.runner.calls if call[:2] == ["systemctl", "start"]]
+        self.assertGreaterEqual(len(starts), 2, "rollback should restart the old preview.3 service")
 
     @unittest.skipUnless(sys.platform == "linux", "the deployed sender import runs on Linux")
     def test_staged_sender_imports_as_unprivileged_user(self):

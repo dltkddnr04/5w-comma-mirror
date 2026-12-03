@@ -29,6 +29,12 @@ Extract the new sender archive into a fresh directory. On the parked comma four,
 
 Install the new Gen5W USB package through NEMESIS Manager. The project certificate is the same as preview.2.
 
+## Test the multiview development build over preview.4
+
+Use the sender archive and Gen5W USB package from the same development build. Run `sha256sum -c SHA256SUMS` after extraction of the GitHub Actions artifact. Park the vehicle, extract the sender archive to a new directory on comma four and run `sudo ./comma/install.sh` from that directory. Reboot comma four to load the updated helper, then run `sudo ./comma/status.sh` and open the sender address in a browser. Install the new USB package in NEMESIS Manager over the existing app to retain its address and port settings. An already-installed preview.4 launcher tile uses the same Android activity.
+
+The development sender can display the ZoomPilot UI if capture succeeds on the device. Wide and narrow camera slots require a source adapter and show a waiting state on the stock installation. The driver slot remains private, and remote input is disabled.
+
 ## Gen5W
 
 Download the preview artifact from the [successful build run](https://github.com/dltkddnr04/5w-comma-mirror/actions/workflows/build.yml). Extract the artifact and use `comma.mirror-usb.zip` for USB installation.

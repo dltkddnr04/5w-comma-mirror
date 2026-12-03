@@ -37,8 +37,9 @@ MANIFEST = "state.json"
 ENV_FILE = "secrets.env"
 CAPTURE_FILE = "capture.json"
 PACKAGE_DIR = "comma"
-PACKAGE_FILES = ("__init__.py", "frame_sender.py", "discovery.py", "web_viewer.py")
-MANIFEST_VERSION = 2
+PACKAGE_FILES = ("__init__.py", "frame_sender.py", "discovery.py", "web_viewer.py", "feeds.py")
+MANIFEST_VERSION = 3
+PREVIEW3_MANIFEST_VERSION = 2
 LEGACY_MANIFEST_VERSION = 1
 
 Runner = Callable[..., Any]
@@ -76,11 +77,11 @@ def _capture_paths(root: Path) -> tuple[Path, Path]:
   return renderer, helper
 
 
-def _remove_capture_hook_legacy(root: Path) -> tuple[bytes, os.stat_result]:
-  """Remove a preview.2 hook after verifying both exact local artifacts."""
+def _remove_capture_hook_pinned(root: Path, helper_blob: str) -> tuple[bytes, os.stat_result]:
+  """Remove a pinned older helper after verifying both local artifacts."""
   from zoompilot import install_capture as installer
   renderer, helper = _capture_paths(root)
-  _preflight_capture(root, installed=True, legacy_helper=True)
+  _preflight_capture(root, installed=True, expected_helper_blob=helper_blob)
   source = renderer.read_bytes()
   helper_info = helper.stat()
   helper_bytes = helper.read_bytes()
@@ -99,7 +100,7 @@ def _remove_capture_hook_legacy(root: Path) -> tuple[bytes, os.stat_result]:
   return helper_bytes, helper_info
 
 
-def _restore_capture_hook_legacy(root: Path, helper_bytes: bytes, helper_info: os.stat_result) -> None:
+def _restore_capture_hook_pinned(root: Path, helper_bytes: bytes, helper_info: os.stat_result) -> None:
   from zoompilot import install_capture as installer
   renderer, helper = _capture_paths(root)
   pristine = renderer.read_bytes()
@@ -114,7 +115,8 @@ def _restore_capture_hook_legacy(root: Path, helper_bytes: bytes, helper_info: o
     raise
 
 
-def _preflight_capture(root: Path, *, installed: bool = False, legacy_helper: bool = False) -> None:
+def _preflight_capture(root: Path, *, installed: bool = False, legacy_helper: bool = False,
+                      expected_helper_blob: str | None = None) -> None:
   try:
     from zoompilot import install_capture as installer
   except ImportError as exc:
@@ -132,7 +134,9 @@ def _preflight_capture(root: Path, *, installed: bool = False, legacy_helper: bo
     if not helper.is_file():
       raise ProvisionError("installed capture helper is missing")
     helper_bytes = helper.read_bytes()
-    if legacy_helper:
+    if expected_helper_blob is not None:
+      valid_helper = _git_blob_sha(helper_bytes) == expected_helper_blob
+    elif legacy_helper:
       valid_helper = _git_blob_sha(helper_bytes) == provision_system.PREVIEW2_CAPTURE_HELPER_BLOB
     else:
       valid_helper = helper_bytes == installer.hook_path().read_bytes()
@@ -301,7 +305,8 @@ def _read_manifest(state_dir: Path) -> dict[str, Any] | None:
     data = json.loads(path.read_text(encoding="utf-8"))
   except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
     raise ProvisionError(f"managed state manifest is invalid: {exc}") from exc
-  if not isinstance(data, dict) or data.get("version") not in (LEGACY_MANIFEST_VERSION, MANIFEST_VERSION):
+  if not isinstance(data, dict) or data.get("version") not in (
+      LEGACY_MANIFEST_VERSION, PREVIEW3_MANIFEST_VERSION, MANIFEST_VERSION):
     raise ProvisionError("managed state manifest has an unsupported version")
   return data
 
@@ -559,6 +564,158 @@ def _run_preview2_migration(state: Path, unit: Path, manifest: dict[str, Any], *
   return {"address": address, "port": "8765", "service": UNIT_NAME}
 
 
+def _validate_preview3_source(state: Path, uid: int) -> None:
+  package = state / PACKAGE_DIR
+  expected_files = set(provision_system.PREVIEW3_MODULE_BLOBS)
+  if package.is_symlink() or not package.is_dir():
+    raise ProvisionError("preview.3 sender source is missing or unsafe")
+  if package.stat().st_uid != uid or stat.S_IMODE(package.stat().st_mode) != 0o755:
+    raise ProvisionError("preview.3 sender source directory ownership or mode changed")
+  if {path.name for path in package.iterdir()} != expected_files:
+    raise ProvisionError("preview.3 sender source has unrecognized files")
+  for name, blob in provision_system.PREVIEW3_MODULE_BLOBS.items():
+    path = package / name
+    if (path.is_symlink() or not path.is_file() or path.stat().st_uid != uid
+        or stat.S_IMODE(path.stat().st_mode) != 0o644
+        or _git_blob_sha(path.read_bytes()) != blob):
+      raise ProvisionError(f"preview.3 sender source was changed: {name}")
+
+
+def _run_preview3_migration(state: Path, unit: Path, manifest: dict[str, Any], *,
+                            root: Path, user: str, uid: int, python: str, runner: Runner,
+                            readiness_check: Callable[[str], bool] | None, address: str) -> dict[str, str]:
+  """Replace the pinned preview.3 sender package with the current source."""
+  old_mode = stat.S_IMODE(state.stat().st_mode)
+  if old_mode not in (0o711, 0o755):
+    raise ProvisionError(f"preview.3 managed directory mode is unsupported: {old_mode:04o}")
+  state_owner = 0 if os.geteuid() == 0 else os.getuid()
+  if state.stat().st_uid != state_owner:
+    raise ProvisionError("preview.3 managed directory has an unexpected owner")
+  if manifest.get("version") != PREVIEW3_MANIFEST_VERSION or "viewer_token" in manifest:
+    raise ProvisionError("preview.3 manifest fields are invalid")
+  if manifest.get("user") != user or manifest.get("uid") != uid:
+    raise ProvisionError("preview.3 UI account does not match the current comma service account")
+  publisher = manifest.get("publisher_token")
+  if not isinstance(publisher, str) or not re.fullmatch(r"[A-Za-z0-9._~+/=-]{1,256}", publisher):
+    raise ProvisionError("preview.3 manifest does not contain a valid publisher token")
+
+  manifest_path = state / MANIFEST
+  env_path = state / ENV_FILE
+  capture_path = state / CAPTURE_FILE
+  manifest_info = _secure_owned_regular(manifest_path, 0o600)
+  env_info = _secure_owned_regular(env_path, 0o600, uid)
+  capture_info = _secure_owned_regular(capture_path, 0o600, uid)
+  old_manifest = manifest_path.read_bytes()
+  old_env = env_path.read_bytes()
+  old_capture = capture_path.read_bytes()
+  expected_env = f"COMMA_PUBLISHER_TOKEN={publisher}\n".encode("utf-8")
+  if old_env != expected_env:
+    raise ProvisionError("preview.3 service credentials do not match the managed manifest")
+  if old_capture != _capture_config(publisher):
+    raise ProvisionError("preview.3 capture config does not match its publisher token")
+
+  _validate_preview3_source(state, uid)
+  _preflight_capture(root, installed=True, expected_helper_blob=provision_system.PREVIEW3_CAPTURE_HELPER_BLOB)
+  _renderer, helper_path = _capture_paths(root)
+  helper_info = _secure_owned_regular(helper_path, expected_uid=_renderer.stat().st_uid)
+  old_helper = helper_path.read_bytes()
+  from zoompilot import install_capture as capture_installer
+  new_helper = capture_installer.hook_path().read_bytes()
+  unit_info = _secure_owned_regular(unit, 0o644)
+  expected_unit = provision_system.sender_unit_text(
+    python=python, user=user, state_dir=state, interface=manifest.get("interface", ""),
+    viewer_host=manifest.get("viewer_host"),
+  ).encode("utf-8")
+  old_unit = unit.read_bytes()
+  if old_unit != expected_unit:
+    raise ProvisionError("preview.3 service unit changed; refusing to alter its paths or settings")
+
+  package_path = state / PACKAGE_DIR
+  active = _run(runner, ["systemctl", "is-active", UNIT_NAME])
+  was_active = getattr(active, "returncode", 1) == 0
+  enabled = _run(runner, ["systemctl", "is-enabled", UNIT_NAME])
+  was_enabled = getattr(enabled, "returncode", 1) == 0
+  stage = Path(tempfile.mkdtemp(prefix=".preview4-stage-", dir=state))
+  os.chmod(stage, 0o700)
+  backup = state / (".preview3-source-" + secrets.token_hex(6))
+  new_manifest = _manifest(root, unit, user, uid, manifest["interface"], manifest.get("viewer_host"), publisher)
+  source_swapped = manifest_swapped = helper_swapped = False
+  stopped = started = False
+  try:
+    _prepare_source(stage)
+    _secure_source(stage / PACKAGE_DIR, uid)
+    if was_active:
+      _run_ok(runner, ["systemctl", "stop", UNIT_NAME], "preview.3 service stop")
+      stopped = True
+    helper_swapped = True
+    _atomic_write(helper_path, new_helper, stat.S_IMODE(helper_info.st_mode))
+    os.chown(helper_path, helper_info.st_uid, helper_info.st_gid)
+    os.replace(package_path, backup)
+    source_swapped = True
+    os.replace(stage / PACKAGE_DIR, package_path)
+    manifest_swapped = True
+    _write_root_file(manifest_path, new_manifest, 0o600)
+    os.chmod(state, 0o755)
+    _preflight_capture(root, installed=True)
+    if was_active or was_enabled:
+      _run_ok(runner, ["systemctl", "start", UNIT_NAME], "preview.4 service start")
+      started = True
+      _ready_or_raise(readiness_check, address)
+  except (Exception, KeyboardInterrupt) as exc:
+    journal = _migration_journal(runner, (publisher,))
+    failures: list[str] = []
+    if started or stopped:
+      try:
+        _run_ok(runner, ["systemctl", "stop", UNIT_NAME], "preview.4 service stop for rollback")
+      except Exception as rollback_exc:
+        failures.append(f"stop preview.4 service: {rollback_exc}")
+    if manifest_swapped:
+      try:
+        _restore_file(manifest_path, old_manifest, manifest_info)
+      except Exception as rollback_exc:
+        failures.append(f"restore preview.3 manifest: {rollback_exc}")
+    if helper_swapped:
+      try:
+        _restore_file(helper_path, old_helper, helper_info)
+      except Exception as rollback_exc:
+        failures.append(f"restore preview.3 capture helper: {rollback_exc}")
+    if source_swapped:
+      try:
+        if package_path.exists():
+          shutil.rmtree(package_path)
+        os.replace(backup, package_path)
+      except Exception as rollback_exc:
+        failures.append(f"restore preview.3 source: {rollback_exc}")
+    try:
+      os.chmod(state, old_mode)
+    except Exception as rollback_exc:
+      failures.append(f"restore preview.3 directory mode: {rollback_exc}")
+    if was_active and not failures:
+      try:
+        _run_ok(runner, ["systemctl", "start", UNIT_NAME], "preview.3 service restart")
+      except Exception as rollback_exc:
+        failures.append(f"restart preview.3 service: {rollback_exc}")
+    if failures:
+      detail = _sanitize_diagnostics("; ".join(failures), (publisher,))
+      raise ProvisionError(f"preview.4 update failed and rollback is incomplete: {detail}; state retained at {state}") from exc
+    detail = _sanitize_diagnostics(str(exc), (publisher,))
+    suffix = f"\nSanitized service journal:\n{journal}" if journal else ""
+    raise ProvisionError(f"preview.4 update rolled back: {detail}{suffix}") from exc
+  else:
+    # Old source is owned by this managed directory and is removed only after
+    # the replacement starts successfully.
+    shutil.rmtree(backup, ignore_errors=True)
+  finally:
+    shutil.rmtree(stage, ignore_errors=True)
+
+  # Capture token/config and unit bytes are intentionally unchanged.
+  if env_path.read_bytes() != old_env or capture_path.read_bytes() != old_capture:
+    raise ProvisionError("preview.4 migration unexpectedly changed capture credentials")
+  if unit.read_bytes() != old_unit or stat.S_IMODE(unit.stat().st_mode) != stat.S_IMODE(unit_info.st_mode):
+    raise ProvisionError("preview.4 migration unexpectedly changed the service unit")
+  return {"address": address, "port": "8765", "service": UNIT_NAME}
+
+
 def _secure_source(package: Path, uid: int) -> None:
   if package.is_symlink() or not package.is_dir():
     raise ProvisionError(f"sender source is unsafe: {package}")
@@ -639,6 +796,11 @@ def install(openpilot_root: Path | None = None, *, runner: Runner = subprocess.r
         state, unit, existing, root=root, user=user, uid=uid, python=python,
         runner=runner, readiness_check=readiness_check, address=address,
         unit_dir=unit_dir,
+      )
+    if existing.get("version") == PREVIEW3_MANIFEST_VERSION:
+      return _run_preview3_migration(
+        state, unit, existing, root=root, user=user, uid=uid, python=python,
+        runner=runner, readiness_check=readiness_check, address=address,
       )
     if "viewer_token" in existing:
       raise ProvisionError("preview.3 state unexpectedly contains a viewer token")
@@ -756,7 +918,12 @@ def status(*, runner: Runner = subprocess.run, home: Path | None = None,
   enabled = "yes" if enabled_result.returncode == 0 else "no"
   root = Path(manifest["openpilot_root"])
   try:
-    _preflight_capture(root, installed=True, legacy_helper=(manifest.get("version") == LEGACY_MANIFEST_VERSION))
+    version = manifest.get("version")
+    _preflight_capture(
+      root, installed=True, legacy_helper=(version == LEGACY_MANIFEST_VERSION),
+      expected_helper_blob=(provision_system.PREVIEW3_CAPTURE_HELPER_BLOB
+                            if version == PREVIEW3_MANIFEST_VERSION else None),
+    )
     hook = "verified"
   except (OSError, ProvisionError):
     hook = "changed or missing"
@@ -820,19 +987,30 @@ def uninstall(*, runner: Runner = subprocess.run, home: Path | None = None,
   )
   if secrets_path.is_symlink() or not secrets_path.is_file() or secrets_path.read_text() != expected_env:
     raise ProvisionError("managed service credentials were changed; refusing removal")
-  _preflight_capture(root, installed=True, legacy_helper=(manifest.get("version") == LEGACY_MANIFEST_VERSION))
+  version = manifest.get("version")
+  _preflight_capture(
+    root, installed=True, legacy_helper=(version == LEGACY_MANIFEST_VERSION),
+    expected_helper_blob=(provision_system.PREVIEW3_CAPTURE_HELPER_BLOB
+                          if version == PREVIEW3_MANIFEST_VERSION else None),
+  )
   hook_script = Path(__file__).resolve().parents[1] / "zoompilot" / "install_capture.py"
   disabled = False
   hook_removed = False
   unit_removed = False
-  legacy_helper_bytes = None
-  legacy_helper_info = None
+  old_helper_bytes = None
+  old_helper_info = None
+  old_helper_blob = (
+    provision_system.PREVIEW2_CAPTURE_HELPER_BLOB
+    if version == LEGACY_MANIFEST_VERSION
+    else provision_system.PREVIEW3_CAPTURE_HELPER_BLOB
+    if version == PREVIEW3_MANIFEST_VERSION else None
+  )
   try:
     with _unit_mount(unit_dir):
       _run_ok(runner, ["systemctl", "disable", "--now", UNIT_NAME], "service stop")
       disabled = True
-    if manifest.get("version") == LEGACY_MANIFEST_VERSION:
-      legacy_helper_bytes, legacy_helper_info = _remove_capture_hook_legacy(root)
+    if old_helper_blob is not None:
+      old_helper_bytes, old_helper_info = _remove_capture_hook_pinned(root, old_helper_blob)
     else:
       _run_ok(runner, [sys.executable, str(hook_script), "uninstall", str(root)], "capture hook removal")
     hook_removed = True
@@ -845,8 +1023,8 @@ def uninstall(*, runner: Runner = subprocess.run, home: Path | None = None,
     recovery_errors: list[str] = []
     if hook_removed:
       try:
-        if manifest.get("version") == LEGACY_MANIFEST_VERSION:
-          _restore_capture_hook_legacy(root, legacy_helper_bytes, legacy_helper_info)
+        if old_helper_blob is not None:
+          _restore_capture_hook_pinned(root, old_helper_bytes, old_helper_info)
         else:
           _run_ok(runner, [sys.executable, str(hook_script), "install", str(root)], "capture recovery")
       except Exception as recovery_exc:

@@ -35,6 +35,13 @@ PREVIEW2_MODULE_BLOBS = {
     "frame_sender.py": "e3c660bbedb368f28b71971662ac004803e59a82",
 }
 PREVIEW2_CAPTURE_HELPER_BLOB = "3bf5e6f36c68204b4c5d4b67f257d7d37dcb37c4"
+PREVIEW3_MODULE_BLOBS = {
+    "__init__.py": "5aa6818b14cfcf00933e784015c992732a7b7cc7",
+    "discovery.py": "3a6b430388a70d03826702764f65cb9f0991b4f0",
+    "frame_sender.py": "5570d833d4792ce20ccaba6979bc7b47d98d30cd",
+    "web_viewer.py": "f7201634aa9b4ada51836fcb7f504e3398673c76",
+}
+PREVIEW3_CAPTURE_HELPER_BLOB = "2269f6aa97b5a59758664f9509f93b310f460146"
 
 
 def _run(args: list[str], *, timeout: float = 5.0) -> subprocess.CompletedProcess[str] | None:

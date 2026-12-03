@@ -10,7 +10,7 @@ import numpy
 from playwright.sync_api import sync_playwright
 
 from comma.frame_sender import LatestFrame, PublisherServer, ViewerServer
-from scripts.emulator_smoke import green_bounds
+from scripts.emulator_smoke import green_bounds, jpeg
 from zoompilot import capture_hook
 
 
@@ -21,6 +21,8 @@ def capture_fixture():
     pixels = numpy.zeros((90, 160, 4), dtype=numpy.uint8)
     pixels[:] = (8, 250, 10, 255)
     copies = []
+    road_fixtures = {"wide": jpeg(168, 95, (225, 31, 45)),
+                     "narrow": jpeg(210, 100, (35, 80, 236))}
 
     def read_screen():
         copies.append(1)
@@ -35,6 +37,8 @@ def capture_fixture():
         def render():
             while not stop.wait(0.04):
                 capture_hook.capture(read_screen)
+                for feed, data in road_fixtures.items():
+                    frames.publish(data, feed_id=feed, capture_monotonic_ns=time.monotonic_ns())
 
         servers = (viewer, publisher)
         for server in servers:
@@ -80,6 +84,23 @@ def main():
                 assert bounds and (bounds[2] - bounds[0]) * (bounds[3] - bounds[1]) > 1500
                 response = page.request.get(f"{url}/v1/status")
                 assert response.ok and isinstance(response.json(), dict)
+                feed_list = page.request.get(f"{url}/v2/feeds").json()["feeds"]
+                assert [item["id"] for item in feed_list] == ["ui", "wide", "narrow", "driver"]
+                assert feed_list[-1]["private"] and not feed_list[-1]["available"]
+                assert page.request.get(f"{url}/v2/frame/driver").status == 404
+            for feed, expected_width in (("wide", 168), ("narrow", 210)):
+                first.wait_for_function(
+                    "([feed, width]) => document.querySelector('[data-feed=' + feed + '] img')?.naturalWidth === width",
+                    arg=[feed, expected_width], timeout=10000,
+                )
+            ids = ["ui", "wide", "narrow", "driver"]
+            for feed in ["wide", "driver", "narrow", "ui"]:
+                first.locator(f"[data-feed='{feed}']").click()
+                assert first.locator("#primary-slot > [data-feed]").get_attribute("data-feed") == feed
+                actual = first.locator("#secondary-list > [data-feed]").evaluate_all(
+                    "cards => cards.map(card => card.dataset.feed)"
+                )
+                assert actual == [candidate for candidate in ids if candidate != feed], actual
             assert copies, "Viewer demand never reached capture stage"
             for _ in range(40):
                 diag = first.request.get(f"{url}/v1/status").json().get("diagnostics") or {}

@@ -77,3 +77,7 @@ The pinned recorder reads this screen as four-channel RGBA (`-pix_fmt rgba`);
 the hook rejects other dtypes/layouts and removes alpha only after flipping.
 
 The packaged installer automates initial provisioning and registers a dedicated sender service. It uses `/data/5w-comma-mirror/capture.json` for persistent configuration on AGNOS. The helper checks that location before falling back to the private per-user file. An explicit `ZOOMPILOT_CAPTURE_CONFIG` path overrides both locations. See the [installation guide](../docs/installation.md) for the normal setup, diagnostics and removal commands.
+
+The separate road-camera stream adapter is not enabled because the pinned
+VisionIPC buffer ownership and reader-slot contracts are unavailable. See
+[`ROAD_FEED.md`](ROAD_FEED.md) for the upstream evidence and limits.

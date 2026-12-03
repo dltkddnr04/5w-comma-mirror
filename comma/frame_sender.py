@@ -16,11 +16,11 @@ import socket
 import struct
 import sys
 import threading
-import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from comma.discovery import DISCOVERY_PORT, DiscoveryResponder
+from comma.feeds import FeedStore, PUBLIC_FEEDS
 from comma.web_viewer import VIEWER_HTML
 
 
@@ -55,8 +55,8 @@ class FrameError(ValueError):
     """Raised when a candidate frame is not an acceptable JPEG fixture."""
 
 
-class LatestFrame:
-    """A bounded latest-frame slot with monotonically increasing sequences."""
+class LatestFrame(FeedStore):
+    """Compatibility facade for the original UI-frame transport API."""
 
     def __init__(
         self,
@@ -66,92 +66,49 @@ class LatestFrame:
     ) -> None:
         if not 1 <= max_bytes <= MAX_FRAME_BYTES:
             raise ValueError(f"max_bytes must be between 1 and {MAX_FRAME_BYTES}")
-        self.max_bytes = max_bytes
-        if frame_ttl_seconds <= 0:
-            raise ValueError("frame_ttl_seconds must be positive")
-        self.frame_ttl_seconds = frame_ttl_seconds
-        if interest_lease_seconds <= 0:
-            raise ValueError("interest_lease_seconds must be positive")
-        self.interest_lease_seconds = interest_lease_seconds
-        self._lock = threading.Lock()
-        self._sequence = 0
-        self.epoch = str(uuid.uuid4())
-        self._latest: tuple[int, bytes, float] | None = None
-        self._interest_until = 0.0
-        self._diagnostics: dict | None = None
-        self._diagnostics_at = 0.0
+        if frame_ttl_seconds <= 0 or interest_lease_seconds <= 0:
+            raise ValueError("frame TTL and interest lease must be positive")
+        super().__init__(max_bytes, frame_ttl_seconds, interest_lease_seconds, str(uuid.uuid4()))
 
-    def publish(self, jpeg: bytes) -> int:
-        """Publish the newest JPEG and return its monotonic sequence number."""
-        if not isinstance(jpeg, bytes):
-            raise FrameError("frame must be bytes")
-        if len(jpeg) > self.max_bytes:
-            raise FrameError("frame exceeds configured byte limit")
-        if len(jpeg) < 4 or not jpeg.startswith(b"\xff\xd8") or not jpeg.endswith(b"\xff\xd9"):
-            raise FrameError("frame must contain JPEG SOI and EOI markers")
-        with self._lock:
-            self._sequence += 1
-            self._latest = (self._sequence, jpeg, time.monotonic())
-            return self._sequence
+    def publish(self, jpeg: bytes, feed_id: str = "ui", capture_monotonic_ns: int | None = None) -> int:
+        try:
+            return super().publish(jpeg, feed_id, capture_monotonic_ns)
+        except ValueError as exc:
+            raise FrameError(str(exc)) from exc
 
     def take(self) -> tuple[int, bytes] | None:
-        """Return the most recent unexpired frame without consuming it."""
-        with self._lock:
-            return self._fresh_frame_locked()
+        frame = self.snapshot("ui", refresh_interest=False)
+        return None if frame is None else (frame.sequence, frame.jpeg)
 
     def request_frame(self) -> tuple[int, bytes] | None:
-        """Signal capture interest and return the current shared frame."""
         frame = self.request_frame_with_age()
         return None if frame is None else (frame[0], frame[1])
 
     def request_frame_with_age(self) -> tuple[int, bytes, int] | None:
-        """Return a shared frame and its age, while refreshing capture interest."""
-        with self._lock:
-            now = time.monotonic()
-            self._interest_until = now + self.interest_lease_seconds
-            frame = self._latest
-            if frame is None or now - frame[2] >= self.frame_ttl_seconds:
-                return None
-            return frame[0], frame[1], round((now - frame[2]) * 1000)
+        frame = self.request_feed_with_age("ui", legacy=True)
+        return None if frame is None else (frame.sequence, frame.jpeg, frame.frame_age_ms)
 
-    def _fresh_frame_locked(self) -> tuple[int, bytes] | None:
-        frame = self._latest
-        if frame is None or time.monotonic() - frame[2] >= self.frame_ttl_seconds:
-            return None
-        return frame[0], frame[1]
+    def request_feed_with_age(self, feed_id: str, legacy: bool = False, role: str = "secondary"):
+        return self.snapshot(feed_id, refresh_interest=True, legacy=legacy, role=role)
 
     def interested(self) -> bool:
-        with self._lock:
-            return time.monotonic() < self._interest_until
-
-    def update_diagnostics(self, snapshot: dict) -> None:
-        with self._lock:
-            self._diagnostics = dict(snapshot)
-            self._diagnostics_at = time.monotonic()
-
-    def diagnostics(self) -> dict | None:
-        with self._lock:
-            return dict(self._diagnostics) if self._diagnostics is not None else None
+        return self.demand_fps() > 0
 
     def status(self) -> dict:
-        now = time.monotonic()
-        with self._lock:
-            frame = self._fresh_frame_locked()
-            age_ms = None if frame is None else round((now - self._latest[2]) * 1000)
-            return {
-                "status": "ready",
-                "frame_available": frame is not None,
-                "frame_epoch": self.epoch,
-                "frame_sequence": self._sequence if frame is not None else None,
-                "frame_age_ms": age_ms,
-                "frame_ttl_ms": round(self.frame_ttl_seconds * 1000),
-                "capture_interest": now < self._interest_until,
-                "diagnostics": dict(self._diagnostics) if self._diagnostics is not None else None,
-                "diagnostics_age_ms": (
-                    round((now - self._diagnostics_at) * 1000)
-                    if self._diagnostics is not None else None
-                ),
-            }
+        feeds = self.feeds_status()
+        ui = next(feed for feed in feeds if feed["id"] == "ui")
+        return {
+            "status": "ready",
+            "frame_available": ui["available"],
+            "frame_epoch": self.epoch,
+            "frame_sequence": ui["sequence"],
+            "frame_age_ms": ui["age_ms"],
+            "frame_ttl_ms": round(self.frame_ttl_seconds * 1000),
+            "capture_interest": self.interested(),
+            "diagnostics": self.diagnostics(),
+            "diagnostics_age_ms": self.diagnostics_age_ms(),
+            "feeds": feeds,
+        }
 
 
 def _is_loopback(host: str) -> bool:
@@ -221,22 +178,44 @@ def make_viewer_handler(frames: LatestFrame):
                 body = json.dumps(frames.status(), separators=(",", ":")).encode("utf-8")
                 self._reply(200, body, "application/json")
                 return
-            if self.path != "/v1/frame":
+            if self.path == "/v2/feeds":
+                body = json.dumps({"feeds": frames.feeds_status()}, separators=(",", ":")).encode("utf-8")
+                self._reply(200, body, "application/json")
+                return
+            legacy = self.path == "/v1/frame"
+            if legacy:
+                feed_id = "ui"
+            elif self.path.startswith("/v2/frame/"):
+                feed_id = self.path.removeprefix("/v2/frame/")
+                if feed_id not in PUBLIC_FEEDS:
+                    self._reply(404)
+                    return
+            else:
                 self._reply(404)
                 return
-            frame = frames.request_frame_with_age()
+            role = "secondary" if legacy else self.headers.get("X-Feed-Role", "secondary")
+            if role not in ("primary", "secondary"):
+                self._reply(400)
+                return
+            frame = frames.request_feed_with_age(feed_id, legacy=legacy, role=role)
             if frame is None:
                 self._reply(204)
                 return
-            sequence, jpeg, age_ms = frame
-            etag = f'"{frames.epoch}-{sequence}"'
+            etag = f'"{frame.epoch}-{frame.feed_id}-{frame.sequence}"'
             common_headers = (
                 ("ETag", etag),
                 ("Cache-Control", "no-store"),
-                ("X-Frame-Epoch", frames.epoch),
-                ("X-Frame-Sequence", str(sequence)),
-                ("X-Frame-Age-Ms", str(age_ms)),
+                ("X-Frame-Feed", frame.feed_id),
+                ("X-Feed-Role", "secondary" if legacy else role),
+                ("X-Frame-Epoch", frame.epoch),
+                ("X-Frame-Sequence", str(frame.sequence)),
+                ("X-Frame-Age-Ms", str(frame.frame_age_ms)),
+                ("X-Frame-Ttl-Ms", str(round(frames.frame_ttl_seconds * 1000))),
+                ("X-Received-Age-Ms", str(frame.received_age_ms)),
+                ("X-Received-Time-Unix-Ms", str(frame.received_at_ms)),
             )
+            if frame.capture_age_ms is not None:
+                common_headers += (("X-Capture-Age-Ms", str(frame.capture_age_ms)),)
             if etag in {part.strip() for part in self.headers.get("If-None-Match", "").split(",")}:
                 self.send_response(304)
                 for name, value in common_headers:
@@ -246,16 +225,19 @@ def make_viewer_handler(frames: LatestFrame):
                 return
             self.send_response(200)
             self.send_header("Content-Type", "image/jpeg")
-            self.send_header("Content-Length", str(len(jpeg)))
+            self.send_header("Content-Length", str(len(frame.jpeg)))
             for name, value in common_headers:
                 self.send_header(name, value)
             self.end_headers()
-            self.wfile.write(jpeg)
+            self.wfile.write(frame.jpeg)
 
     return Handler
 
 
 def make_publisher_handler(frames: LatestFrame, token: str):
+    if not token:
+        raise ValueError("a non-empty publisher token is required")
+
     class Handler(_base_handler(token)):
         def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
             if self.path not in ("/v1/capture/interest", "/v1/capture/diagnostics"):
@@ -271,7 +253,8 @@ def make_publisher_handler(frames: LatestFrame, token: str):
                 else:
                     self._reply(200, json.dumps(snapshot, separators=(",", ":")).encode("utf-8"), "application/json")
                 return
-            body = json.dumps({"interested": frames.interested()}).encode("ascii")
+            fps = frames.demand_fps()
+            body = json.dumps({"interested": fps > 0, "fps": fps}, separators=(",", ":")).encode("ascii")
             self._reply(200, body, "application/json")
 
         def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
@@ -290,7 +273,14 @@ def make_publisher_handler(frames: LatestFrame, token: str):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            if self.path not in ("/v1/fixture", "/v1/capture"):
+            if self.path in ("/v1/fixture", "/v1/capture"):
+                feed_id = "ui"
+            elif self.path.startswith("/v2/capture/"):
+                feed_id = self.path.removeprefix("/v2/capture/")
+                if feed_id not in PUBLIC_FEEDS:
+                    self._reply(404)
+                    return
+            else:
                 self._reply(404)
                 return
             if not self._authorized():
@@ -308,9 +298,15 @@ def make_publisher_handler(frames: LatestFrame, token: str):
             if len(jpeg) != length:
                 self._reply(400)
                 return
+            capture_time_header = self.headers.get("X-Capture-Monotonic-Ns")
             try:
-                sequence = frames.publish(jpeg)
-            except FrameError as exc:
+                capture_monotonic_ns = int(capture_time_header) if capture_time_header is not None else None
+            except ValueError:
+                self._reply(400)
+                return
+            try:
+                sequence = frames.publish(jpeg, feed_id, capture_monotonic_ns)
+            except (FrameError, ValueError) as exc:
                 self._reply(400, str(exc).encode("utf-8"))
                 return
             self._reply(201, str(sequence).encode("ascii"))

@@ -42,6 +42,19 @@ class LatestFrameTests(unittest.TestCase):
         self.assertEqual(frames.take(), (2, JPEG_TWO))
         self.assertEqual(frames.take(), (2, JPEG_TWO))
 
+    def test_sequences_are_per_feed_and_driver_stays_private(self) -> None:
+        frames = LatestFrame()
+        self.assertEqual(frames.publish(JPEG_ONE, "ui"), 1)
+        self.assertEqual(frames.publish(JPEG_TWO, "wide"), 1)
+        self.assertEqual(frames.publish(JPEG_ONE, "ui"), 2)
+        with self.assertRaises(FrameError):
+            frames.publish(JPEG_TWO, "driver")
+        metadata = {entry["id"]: entry for entry in frames.feeds_status()}
+        self.assertEqual(metadata["ui"]["sequence"], 2)
+        self.assertEqual(metadata["wide"]["sequence"], 1)
+        self.assertFalse(metadata["driver"]["available"])
+        self.assertTrue(metadata["driver"]["private"])
+
     def test_expired_frame_is_not_returned(self) -> None:
         frames = LatestFrame(frame_ttl_seconds=0.01)
         frames.publish(JPEG_ONE)
@@ -71,6 +84,18 @@ class LatestFrameTests(unittest.TestCase):
         for client in clients:
             client.join()
         self.assertEqual(results, [(sequence, JPEG_ONE)] * 16)
+
+    def test_interest_rate_tracks_primary_secondary_and_legacy_leases(self) -> None:
+        frames = LatestFrame(interest_lease_seconds=0.02)
+        self.assertEqual(frames.demand_fps(), 0)
+        frames.request_feed_with_age("wide", role="secondary")
+        self.assertEqual(frames.demand_fps(), 5)
+        frames.request_feed_with_age("ui", role="primary")
+        self.assertEqual(frames.demand_fps(), 20)
+        time.sleep(0.03)
+        self.assertEqual(frames.demand_fps(), 0)
+        frames.request_feed_with_age("ui", legacy=True)
+        self.assertEqual(frames.demand_fps(), 5)
 
     def test_viewer_bind_is_limited_to_loopback_or_rfc1918(self) -> None:
         for host in ("127.0.0.1", "10.4.5.6", "172.31.1.9", "192.168.1.4"):
@@ -145,6 +170,40 @@ class HttpHandlerTests(unittest.TestCase):
         )
         self.assertEqual((status, body), (200, JPEG_ONE))
 
+    def test_multifeed_endpoints_and_role_headers(self) -> None:
+        self.frames.publish(JPEG_ONE, "wide")
+        status, _, body = self.request("GET", "/v2/feeds")
+        self.assertEqual(status, 200)
+        feeds = {feed["id"]: feed for feed in json.loads(body)["feeds"]}
+        self.assertEqual(set(feeds), {"ui", "wide", "narrow", "driver"})
+        self.assertTrue(feeds["wide"]["available"])
+        self.assertFalse(feeds["driver"]["available"])
+        self.assertTrue(feeds["driver"]["private"])
+
+        status, headers, frame = self.request(
+            "GET", "/v2/frame/wide", extra_headers={"X-Feed-Role": "primary"}
+        )
+        self.assertEqual((status, frame), (200, JPEG_ONE))
+        self.assertEqual(headers["X-Frame-Feed"], "wide")
+        self.assertEqual(headers["X-Feed-Role"], "primary")
+        status, _, _ = self.request("GET", "/v2/frame/driver")
+        self.assertEqual(status, 404)
+        status, _, _ = self.request("GET", "/v2/frame/unknown")
+        self.assertEqual(status, 404)
+
+    def test_capture_monotonic_timestamp_controls_expiration(self) -> None:
+        timestamp = time.monotonic_ns() - 3_000_000_000
+        status, _, _ = self.request(
+            "POST", "/v2/capture/narrow", JPEG_TWO,
+            handler_factory=make_publisher_handler, token=PUBLISH_TOKEN,
+            extra_headers={"X-Capture-Monotonic-Ns": str(timestamp)},
+        )
+        self.assertEqual(status, 201)
+        status, _, body = self.request("GET", "/v2/frame/narrow")
+        self.assertEqual((status, body), (204, b""))
+        narrow = next(feed for feed in self.frames.feeds_status() if feed["id"] == "narrow")
+        self.assertGreaterEqual(narrow["capture_age_ms"], 3000)
+
     def test_concurrent_http_viewers_all_receive_same_latest_jpeg(self) -> None:
         self.frames.publish(JPEG_TWO)
         results = []
@@ -166,7 +225,7 @@ class HttpHandlerTests(unittest.TestCase):
     def test_expired_frame_returns_204_even_if_client_etag_matches(self) -> None:
         self.frames.publish(JPEG_ONE)
         _, headers, _ = self.request("GET", "/v1/frame")
-        self.frames._latest = (1, JPEG_ONE, time.monotonic() - self.frames.frame_ttl_seconds - 1)
+        self.frames._feeds["ui"].received_monotonic_ns = time.monotonic_ns() - int((self.frames.frame_ttl_seconds + 1) * 1_000_000_000)
         status, _, body = self.request(
             "GET", "/v1/frame", extra_headers={"If-None-Match": headers["ETag"]}
         )

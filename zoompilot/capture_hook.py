@@ -73,7 +73,8 @@ def _capture_settings() -> tuple[str, str]:
 
 
 _INTEREST_POLL_SECONDS = 0.4
-_MIN_CAPTURE_INTERVAL_SECONDS = 0.2
+_LEGACY_CAPTURE_FPS = 5
+_MAX_CAPTURE_FPS = 20
 _DIAGNOSTIC_INTERVAL_SECONDS = 5.0
 _JPEG_QUALITY = 82
 _MAX_WIDTH = 3840
@@ -82,6 +83,7 @@ _MAX_PIXELS = 8_294_400
 _frames: queue.Queue = queue.Queue(maxsize=1)
 _lock = threading.Lock()
 _interested = False
+_requested_fps = _LEGACY_CAPTURE_FPS
 _last_interest_check = 0.0
 _last_capture_time = 0.0
 _worker_started = False
@@ -197,15 +199,19 @@ def _configure_capture() -> None:
     _mark_error("invalid_url", "load_errors")
 
 
-def _request(path: str, *, method: str = "GET", body: bytes | None = None, content_type="application/json"):
+def _request(path: str, *, method: str = "GET", body: bytes | None = None,
+             content_type="application/json", captured_ns: int | None = None):
   # A direct HTTPConnection bypasses system proxy settings and never follows
   # redirects, keeping the bearer token on loopback only.
   connection = http.client.HTTPConnection(_host, _PORT, timeout=0.5)
   try:
-    connection.request(method, _BASE_PATH + path, body=body, headers={
+    headers = {
       "Authorization": f"Bearer {_TOKEN}", "Content-Type": content_type,
       "Cache-Control": "no-store",
-    })
+    }
+    if captured_ns is not None:
+      headers["X-Capture-Monotonic-Ns"] = str(captured_ns)
+    connection.request(method, _BASE_PATH + path, body=body, headers=headers)
     response = connection.getresponse()
     return response.status, response.read(4096)
   finally:
@@ -213,12 +219,13 @@ def _request(path: str, *, method: str = "GET", body: bytes | None = None, conte
 
 
 def _check_interest(now: float) -> bool:
-  global _interested, _last_interest_check
+  global _interested, _last_interest_check, _requested_fps, _last_capture_time
   with _lock:
     if now - _last_interest_check < _INTEREST_POLL_SECONDS:
       return _interested
     _last_interest_check = now
   started = time.monotonic()
+  fps = _LEGACY_CAPTURE_FPS
   _diag_count("interest_checks")
   try:
     status, payload = _request("/v1/capture/interest")
@@ -226,6 +233,9 @@ def _check_interest(now: float) -> bool:
     if status == 200:
       value = json.loads(payload.decode("utf-8"))
       interested = isinstance(value, dict) and value.get("interested") is True
+      if interested and type(value.get("fps")) is int:
+        fps = max(0, min(_MAX_CAPTURE_FPS, value["fps"]))
+        interested = fps > 0
     else:
       _mark_error("interest_http", "interest_errors")
   except Exception:
@@ -235,7 +245,10 @@ def _check_interest(now: float) -> bool:
   if interested:
     _diag_count("interest_true")
   with _lock:
+    if interested != _interested or fps != _requested_fps:
+      _last_capture_time = 0.0
     _interested = interested
+    _requested_fps = fps
     return _interested
 
 
@@ -258,13 +271,18 @@ def capture(read_screen) -> None:
   with _lock:
     interested = _interested
     now = time.monotonic()
-    if interested and now - _last_capture_time >= _MIN_CAPTURE_INTERVAL_SECONDS:
-      _last_capture_time = now
+    interval = 1.0 / max(1, _requested_fps)
+    if interested and (_last_capture_time == 0 or now - _last_capture_time >= interval):
+      if _last_capture_time:
+        _last_capture_time += int((now - _last_capture_time) / interval) * interval
+      else:
+        _last_capture_time = now
     else:
       interested = False
   if not interested:
     return
-  capture_started = time.monotonic()
+  captured_ns = time.monotonic_ns()
+  capture_started = captured_ns / 1_000_000_000
   try:
     screen = read_screen()
   except Exception:
@@ -296,20 +314,20 @@ def capture(read_screen) -> None:
       _capture_window_start = now
       _capture_window_count = 0
     _capture_window_count += 1
-    window_elapsed = max(_MIN_CAPTURE_INTERVAL_SECONDS, now - _capture_window_start)
-    fps = _capture_window_count / window_elapsed
+    window_elapsed = max(interval, now - _capture_window_start)
+    fps = (_capture_window_count - 1) / window_elapsed
   _diag_count("captures")
   _diag_update(width=width, height=height, pixel_count=width * height,
                copy_ms=elapsed_ms, capture_fps=fps)
   try:
     try:
-      _frames.put_nowait(snapshot)
+      _frames.put_nowait((captured_ns, snapshot))
     except queue.Full:
       # Replace a queued stale frame with the newest renderer state.
       _frames.get_nowait()
       _frames.task_done()
       _diag_count("dropped")
-      _frames.put_nowait(snapshot)
+      _frames.put_nowait((captured_ns, snapshot))
   except Exception:
     _mark_error("queue", "capture_errors")
     return
@@ -325,7 +343,7 @@ def _worker() -> None:
     _check_interest(now)
     _publish_diagnostics(now)
     try:
-      frame = _frames.get(timeout=0.1)
+      captured_ns, frame = _frames.get(timeout=0.1)
     except queue.Empty:
       continue
     try:
@@ -335,7 +353,8 @@ def _worker() -> None:
         continue
       upload_started = time.monotonic()
       try:
-        status, _ = _request("/v1/capture", method="POST", body=jpeg, content_type="image/jpeg")
+        status, _ = _request("/v1/capture", method="POST", body=jpeg,
+                             content_type="image/jpeg", captured_ns=captured_ns)
         if status not in (200, 201, 204):
           _mark_error("publish_http", "upload_errors")
         else:
