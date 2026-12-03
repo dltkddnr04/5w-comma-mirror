@@ -125,10 +125,28 @@ try {
   process.exitCode = 1;
 } finally {
   if (ws && ws.readyState === WebSocket.OPEN) ws.close();
-  proc.kill('SIGTERM');
-  await new Promise(resolve => {
-    const timer = setTimeout(resolve, 2000);
-    proc.once('exit', () => { clearTimeout(timer); resolve(); });
+  const waitForExit = ms => new Promise(resolve => {
+    if (proc.exitCode !== null || proc.signalCode !== null || !proc.pid) {
+      resolve(true);
+      return;
+    }
+    const done = exited => {
+      clearTimeout(timer);
+      proc.removeListener('exit', onExit);
+      resolve(exited);
+    };
+    const onExit = () => done(true);
+    const timer = setTimeout(() => done(false), ms);
+    proc.once('exit', onExit);
   });
-  await fs.rm(profile, { recursive: true, force: true });
+  const terminated = waitForExit(5000);
+  proc.kill('SIGTERM');
+  if (!await terminated) {
+    const killed = waitForExit(3000);
+    proc.kill('SIGKILL');
+    if (!await killed) throw new Error('Chrome could not be stopped');
+  }
+  // Browser helper processes may finish writing the private profile after
+  // the parent exits; do not race that teardown on Linux CI.
+  await fs.rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
 }
