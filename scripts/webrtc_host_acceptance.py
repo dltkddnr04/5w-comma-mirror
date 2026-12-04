@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run and verify source-only WebRTC host acceptance evidence."""
+"""Verify source-only host evidence or assess a separately collected parked trace."""
 
 import argparse
 import hashlib
@@ -9,6 +9,11 @@ import re
 import shutil
 import subprocess
 import sys
+
+if __package__:
+    from .measure_resources import assess_performance
+else:
+    from measure_resources import assess_performance
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -168,15 +173,25 @@ def main():
     run_parser.add_argument("--output", required=True)
     verify_parser = sub.add_parser("verify", help="verify previously recorded host evidence")
     verify_parser.add_argument("--evidence", required=True)
+    parked = sub.add_parser("assess-parked", help="check an offline performance JSONL trace")
+    parked.add_argument("--trace", type=Path, required=True)
+    parked.add_argument("--expected-apk-sha256", required=True)
+    parked.add_argument("--expected-sender-sha256", required=True)
     args = parser.parse_args()
     try:
         if args.action == "run":
             run(args.output, args.android_jar)
-        else:
+        elif args.action == "verify":
             verify(args.evidence)
+        else:
+            result = assess_performance(args.trace, args.expected_apk_sha256, args.expected_sender_sha256)
+            print(json.dumps(result, sort_keys=True, indent=2))
+            return 0 if result["status"] == "passed" else 1
     except (OSError, ValueError, subprocess.SubprocessError, json.JSONDecodeError) as error:
-        parser.exit(1, f"Host acceptance failed: {error}\n")
+        label = "Performance observation check" if args.action == "assess-parked" else "Host acceptance"
+        parser.exit(1, f"{label} failed: {error}\n")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
