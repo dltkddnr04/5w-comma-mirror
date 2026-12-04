@@ -24,7 +24,9 @@ package="io.github.dltkddnr04.commamirror">
 <uses-sdk android:minSdkVersion="19" android:targetSdkVersion="28" />
 <uses-permission android:name="android.permission.INTERNET" />
 <application android:allowBackup="false" android:debuggable="false" android:usesCleartextTraffic="false">
-<activity android:name="com.nemesis.viewer.MainActivity"><intent-filter />
+<activity android:name="com.nemesis.viewer.MainActivity" android:exported="true">
+<intent-filter><action android:name="android.intent.action.MAIN" />
+<category android:name="android.intent.category.LAUNCHER" /></intent-filter>
 </activity></application></manifest>'''
 BADGING = (f"package: name='{PACKAGE}' versionCode='{VERSION_CODE}' versionName='{VERSION}'\n"
            "sdkVersion:'19'\nnative-code: 'x86'\n"

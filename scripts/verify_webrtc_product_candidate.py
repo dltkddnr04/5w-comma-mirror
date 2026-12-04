@@ -10,6 +10,7 @@ import zipfile
 
 from scripts.check_webrtc_aar import MACHINES, native_api, unique_read
 from scripts.check_webrtc_jni_elf import JNI_PREFIX
+from scripts.preflight_webrtc_manager_package import check_launcher
 from scripts.stage_webrtc_jni_evidence import sha256
 from scripts.verify_webrtc_release_apk import ACTIVITY, PACKAGE, assert_badging, release_version
 
@@ -41,8 +42,16 @@ def check_manifest_root(manifest, compiled=False):
         raise ValueError("Product candidate requires no backup, debug or cleartext")
     children = list(app)
     if (len(children) != 1 or children[0].tag != "activity" or
-            children[0].get(ANDROID + "name") != ACTIVITY):
-        raise ValueError("Only the installed launcher activity is allowed")
+            children[0].get(ANDROID + "name") != ACTIVITY or
+            children[0].get(ANDROID + "exported") != "true"):
+        raise ValueError("Only the installed exported launcher activity is allowed")
+    filters = list(children[0])
+    if (len(filters) != 1 or filters[0].tag != "intent-filter" or
+            [(node.tag, node.get(ANDROID + "name")) for node in filters[0]] != [
+                ("action", "android.intent.action.MAIN"),
+                ("category", "android.intent.category.LAUNCHER"),
+            ]):
+        raise ValueError("Product launcher must keep the exact MAIN/LAUNCHER intent")
 
 
 def check_manifest(path):
@@ -92,6 +101,7 @@ def main():
         if args.version_code <= 5:
             raise ValueError("Candidate version code must be newer than the previous viewer")
         check_manifest(args.manifest)
+        check_launcher(Path(__file__).resolve().parents[1] / "launcher/comma-mirror/mod.json")
         check_native(args.native, args.elf_report, args.abi)
         if args.apk is not None:
             if args.aapt2 is None:

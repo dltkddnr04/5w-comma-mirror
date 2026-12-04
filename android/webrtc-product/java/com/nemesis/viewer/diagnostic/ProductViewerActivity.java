@@ -5,6 +5,7 @@ import android.app.AlertDialog;
 import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.SurfaceTexture;
+import android.graphics.drawable.ColorDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -72,6 +73,10 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        // Paint only this Activity window, including the gap before content
+        // layout. The system bars and higher-priority OEM windows stay owned
+        // by Android/the vehicle.
+        getWindow().setBackgroundDrawable(new ColorDrawable(Color.BLACK));
         LinearLayout screen = new LinearLayout(this) {
             @Override protected void onWindowVisibilityChanged(int visibility) {
                 super.onWindowVisibilityChanged(visibility);
@@ -102,6 +107,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         multiviewButton = button(controls, "Try multiview", () -> setLiveThumbnails(!liveThumbnails));
         refreshFeedTiles();
         video = new FrameLayout(this);
+        video.setBackgroundColor(Color.BLACK);
         video.addOnLayoutChangeListener((view, left, top, right, bottom,
                                         oldLeft, oldTop, oldRight, oldBottom) -> fitVideo());
         screen.addView(video, new LinearLayout.LayoutParams(0, -1, 1));

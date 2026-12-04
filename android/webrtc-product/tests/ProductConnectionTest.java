@@ -16,6 +16,10 @@ public final class ProductConnectionTest {
         rejected(() -> new ProductConnection("10.1.0.2", "8769", "", ""));
         rejected(() -> new ProductConnection("10.1.0.2", "8769",
                 "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", ""));
+        // 1920x720 Gen5W reference canvas: the portrait-independent aspect
+        // policy must not stretch the source to the available full width.
+        check(Arrays.equals(new int[]{1608, 720}, ProductConnection.fit(1920, 720, 536, 240)));
+        check(Arrays.equals(new int[]{1280, 720}, ProductConnection.fit(1920, 720, 1920, 1080)));
         check(Arrays.equals(new int[]{1408, 630}, ProductConnection.fit(1408, 720, 536, 240)));
         check(Arrays.equals(new int[]{1273, 720}, ProductConnection.fit(1408, 720, 1344, 760)));
         check(Arrays.equals(new int[]{400, 225}, ProductConnection.fit(400, 600, 1920, 1080)));

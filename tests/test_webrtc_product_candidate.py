@@ -21,6 +21,21 @@ class ProductCandidateTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "cleartext"):
                 product.check_manifest(manifest)
 
+    def test_manifest_requires_exported_main_launcher_and_agrees_with_hmg_tile(self):
+        launcher = ROOT / "launcher/comma-mirror/mod.json"
+        product.check_manifest(MANIFEST)
+        product.check_launcher(launcher)
+        for original, replacement in (
+            ('android:exported="true"', 'android:exported="false"'),
+            ('android.intent.action.MAIN', 'android.intent.action.VIEW'),
+            ('android.intent.category.LAUNCHER', 'android.intent.category.DEFAULT'),
+        ):
+            with self.subTest(replacement=replacement), tempfile.TemporaryDirectory() as directory:
+                manifest = Path(directory) / MANIFEST.name
+                manifest.write_text(MANIFEST.read_text().replace(original, replacement))
+                with self.assertRaisesRegex(ValueError, "launcher"):
+                    product.check_manifest(manifest)
+
     def test_product_archive_rejects_fixture_code_wrong_identity_and_library_mismatch(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

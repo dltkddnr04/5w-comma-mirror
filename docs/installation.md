@@ -49,4 +49,10 @@ The archive contains the ordinary Android viewer and package descriptors. Distri
 
 ## Optional stock app-menu tile
 
-Install the viewer through NEMESIS first. On a compatible car with HMG-API already installed, place the signed Comma Mirror launcher mod ZIP in `HMGAPI/updates/` on the USB drive. Open HMG-API, check USB updates, review the author and change plan, and apply the mod. Restart the head unit if HMG-API requests it and look for **Comma Mirror** in the stock all-apps menu. The tile targets the viewer activity directly. Remove or disable the launcher mod from HMG-API to clear the tile. The viewer remains available from NEMESIS Manager. [HMG-API launcher interface](https://github.com/Open-HMG/HMG-API/blob/v1.1.0/docs/mod-reference.md)
+Install the viewer through NEMESIS first. The optional stock-menu tile requires HMG-API 1.1.0 or newer; a working Viewer install in NEMESIS Manager by itself does not register the stock-menu tile. HMG-API 1.0.2 does not satisfy this module's declared minimum. Do not lower the requirement or replace an active HMG-API installation just to force the tile to appear. On a compatible car with a supported HMG-API version already installed, place the signed Comma Mirror launcher mod ZIP in `HMGAPI/updates/` on the USB drive. Open HMG-API, check USB updates, review the author and change plan, and apply the mod. Restart the head unit if HMG-API requests it and look for **Comma Mirror** in the stock all-apps menu. The tile targets the viewer activity directly. Remove or disable the launcher mod from HMG-API to clear the tile. The viewer remains available from NEMESIS Manager. [HMG-API launcher interface](https://github.com/Open-HMG/HMG-API/blob/v1.1.0/docs/mod-reference.md)
+
+The viewer paints its own Activity window and video background black so
+app-owned layout gaps are not white. It does not hide or draw over the Android
+or vehicle system bars or other OEM windows. A visible strip outside the app
+window, and the final appearance of the launcher tile, must be checked on
+parked target hardware.
