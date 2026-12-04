@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 from scripts import rehearse_webrtc_sender_transaction as transaction
@@ -104,6 +105,60 @@ class FakeRootTransactions(unittest.TestCase):
         candidate.write_bytes(b"tampered")
         with self.assertRaisesRegex(ValueError, "binary digest"):
             self.apply(approval=approval, **self.next)
+
+    def test_reviewed_staged_bundle_digest_is_external_and_binds_full_fake_install(self):
+        candidate = self.next["candidate"]
+        stage_manifest_digest = transaction.sender.status(candidate)["manifest_sha256"]
+        before = transaction._managed_files(candidate, empty_private=True)
+        with mock.patch.object(transaction.sender, "validate_binary", return_value=None):
+            report = transaction.rehearse(
+                candidate_stage=candidate,
+                expected_stage_manifest=stage_manifest_digest,
+                version=14,
+            )
+        self.assertEqual(report["mode"], "offline-fake-root-only")
+        self.assertEqual(report["candidate"], "reviewed-staged-tree")
+        self.assertEqual(report["candidate_stage_manifest_sha256"], stage_manifest_digest)
+        self.assertEqual(report["candidate_version_code"], 14)
+        self.assertEqual(report["initial_install"], "pass")
+        self.assertEqual(report["explicit_rollback"], "pass")
+        self.assertEqual(report["system_manager_invocations"], 0)
+        self.assertFalse(report["release_eligible"])
+        self.assertEqual(transaction._managed_files(candidate, empty_private=True), before)
+
+    def test_reviewed_staged_bundle_rejects_bad_external_digest_and_private_activation(self):
+        candidate = self.next["candidate"]
+        good_digest = transaction.sender.status(candidate)["manifest_sha256"]
+        with self.assertRaisesRegex(ValueError, "manifest digest mismatch"):
+            transaction.rehearse(candidate_stage=candidate, expected_stage_manifest="0" * 64, version=14)
+        self.assertTrue(candidate.is_dir())
+        self.assertTrue(transaction.sender.status(candidate)["private_directory_empty"])
+
+        private = candidate / "private/lan.json"
+        private.write_text('{"synthetic":"private test config"}', encoding="utf-8")
+        # Private operator configuration is intentionally omitted from the
+        # package inventory, but it prevents a candidate from rehearsal.
+        self.assertEqual(transaction.sender.status(candidate)["manifest_sha256"], good_digest)
+        with self.assertRaisesRegex(ValueError, "inactive and contain no operator configuration"):
+            transaction.rehearse(candidate_stage=candidate, expected_stage_manifest=good_digest, version=14)
+        private.unlink()
+
+    def test_reviewed_staged_bundle_rejects_manifest_tamper_and_version_errors(self):
+        candidate = self.next["candidate"]
+        manifest_path = candidate / transaction.sender.MANIFEST
+        original = manifest_path.read_bytes()
+        manifest = json.loads(original)
+        manifest["activation_default"] = True
+        manifest_path.write_text(json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n",
+                                 encoding="utf-8")
+        altered_digest = transaction._hash(manifest_path)
+        with self.assertRaisesRegex(ValueError, "ownership manifest"):
+            transaction.rehearse(candidate_stage=candidate, expected_stage_manifest=altered_digest, version=14)
+        manifest_path.write_bytes(original)
+        with self.assertRaisesRegex(ValueError, "version"):
+            transaction.rehearse(candidate_stage=candidate,
+                                 expected_stage_manifest=transaction.sender.status(candidate)["manifest_sha256"],
+                                 version=0)
 
     def test_first_install_refuses_existing_unowned_unit_or_state(self):
         approval = self.proposed(**self.first)

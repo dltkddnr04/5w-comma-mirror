@@ -1,10 +1,12 @@
 """Create or remove a reviewable WebRTC sender tree without invoking systemd."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -14,6 +16,9 @@ REPO = Path(__file__).resolve().parents[1]
 NAME = "5w-comma-mirror-webrtc"
 DEVICE_PATH = f"/data/{NAME}"
 MARKER = ".staged-webrtc-sender"
+MANIFEST = "manifest.json"
+MAX_MANIFEST_BYTES = 64 * 1024
+MAX_BINARY_BYTES = 64 * 1024 * 1024
 BUILD_PATH = "github.com/dltkddnr04/5w-comma-mirror/webrtc/cmd/mirror-integration"
 SOURCES = (
     "comma/media_contract.py", "comma/media_ipc_v3.py",
@@ -51,6 +56,58 @@ def validate_binary(binary):
         raise ValueError("expected the Linux ARM64 static mirror-integration build")
 
 
+def _sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _inventory(root):
+    """Hash only fixed project paths; private operator state is never inventoried."""
+    inventory = {}
+    for path in sorted(root.rglob("*"), key=lambda item: item.relative_to(root).as_posix()):
+        relative = path.relative_to(root).as_posix()
+        if relative == MANIFEST or relative.startswith("private/"):
+            continue
+        if path.is_symlink():
+            raise ValueError("staged inventory contains a symlink")
+        mode = stat.S_IMODE(path.stat().st_mode)
+        if path.is_dir():
+            expected_mode = 0o700 if relative == "private" else 0o755
+            if mode != expected_mode:
+                raise ValueError("staged directory permissions are invalid")
+            inventory[relative] = {"mode": mode, "sha256": None}
+        elif path.is_file():
+            expected_mode = 0o755 if relative == "bin/mirror-integration" else 0o644
+            if mode != expected_mode:
+                raise ValueError("staged file permissions are invalid")
+            if relative == "bin/mirror-integration" and path.stat().st_size > MAX_BINARY_BYTES:
+                raise ValueError("staged sender binary exceeds the size limit")
+            inventory[relative] = {"mode": mode, "sha256": _sha256(path)}
+        else:
+            raise ValueError("staged inventory contains an unsupported file type")
+    return inventory
+
+
+def _manifest(root):
+    files = _inventory(root)
+    return {
+        "schema": 1,
+        "product": NAME,
+        "classification": "unsigned-stage-untrusted",
+        "target": {"os": "linux", "architecture": "arm64", "cgo": False},
+        "activation_default": False,
+        "files": files,
+        "binary_sha256": files["bin/mirror-integration"]["sha256"],
+    }
+
+
+def _manifest_bytes(root):
+    return (json.dumps(_manifest(root), sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+
 def stage(root, binary):
     validate_binary(binary)
     if root.exists() or root.is_symlink():
@@ -84,6 +141,8 @@ def stage(root, binary):
         (payload / MARKER).write_text(NAME + "\n", encoding="utf-8")
         (payload / MARKER).chmod(0o644)
         (payload / f"{NAME}.service").chmod(0o644)
+        (payload / MANIFEST).write_bytes(_manifest_bytes(payload))
+        (payload / MANIFEST).chmod(0o644)
         # mkdir reserves the destination without replacing even an empty directory.
         root.mkdir(mode=0o755)
         try:
@@ -97,6 +156,8 @@ def stage(root, binary):
 def status(root):
     if root.is_symlink() or not root.is_dir():
         raise ValueError("expected a staged sender directory")
+    if stat.S_IMODE(root.stat().st_mode) != 0o755:
+        raise ValueError("staged root directory permissions are invalid")
     marker = root / MARKER
     if marker.is_symlink() or not marker.is_file() or marker.read_text() != NAME + "\n":
         raise ValueError("directory is not managed by this staging tool")
@@ -105,7 +166,7 @@ def status(root):
         raise ValueError("invalid private staging directory")
     expected = set(SOURCES) | {
         "bin", "bin/mirror-integration", "comma", "zoompilot", "private",
-        MARKER, f"{NAME}.service",
+        MARKER, f"{NAME}.service", MANIFEST,
     }
     observed = {path.relative_to(root).as_posix() for path in root.rglob("*")
                 if not path.relative_to(root).as_posix().startswith("private/")}
@@ -113,8 +174,27 @@ def status(root):
         raise ValueError("staged inventory changed; refusing to report managed status")
     if (root / f"{NAME}.service").read_text(encoding="utf-8") != UNIT:
         raise ValueError("staged sender unit was changed")
+    manifest_path = root / MANIFEST
+    if (manifest_path.is_symlink() or not manifest_path.is_file()
+            or manifest_path.stat().st_size > MAX_MANIFEST_BYTES):
+        raise ValueError("staged ownership manifest is missing or oversized")
+    try:
+        observed_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise ValueError("staged ownership manifest is invalid") from error
+    computed_manifest = _manifest(root)
+    if observed_manifest != computed_manifest:
+        if (isinstance(observed_manifest, dict)
+                and observed_manifest.get("binary_sha256") != computed_manifest["binary_sha256"]):
+            raise ValueError("staged sender binary digest differs from the ownership manifest")
+        raise ValueError("staged files do not match the ownership manifest")
+    if (manifest_path.read_bytes() != _manifest_bytes(root)
+            or stat.S_IMODE(manifest_path.stat().st_mode) != 0o644):
+        raise ValueError("staged ownership manifest is not canonical")
     return {"staged": True, "private_directory_empty": not any(private.iterdir()),
-            "service": f"{NAME}.service"}
+            "service": f"{NAME}.service", "activation_default": False,
+            "manifest_sha256": _sha256(manifest_path),
+            "binary_sha256": observed_manifest["binary_sha256"]}
 
 
 def remove(root):
@@ -126,7 +206,7 @@ def remove(root):
         raise ValueError("remove private configuration from the staging tree first")
     expected = set(SOURCES) | {
         "bin", "bin/mirror-integration", "comma", "zoompilot", "private",
-        MARKER, f"{NAME}.service",
+        MARKER, f"{NAME}.service", MANIFEST,
     }
     if {path.relative_to(root).as_posix() for path in root.rglob("*")} != expected:
         raise ValueError("staged inventory changed; refusing recursive removal")

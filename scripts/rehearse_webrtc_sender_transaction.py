@@ -499,18 +499,57 @@ def _stage_reviewed_binary(fake, binary, expected):
     return {"candidate": stage, "version": 13, "binary_sha256": expected}
 
 
-def rehearse(binary=None, expected=None):
+def _stage_reviewed_tree(fake, candidate_stage, expected_manifest, version):
+    if (not isinstance(expected_manifest, str) or not DIGEST.fullmatch(expected_manifest)
+            or type(version) is not int or version < 1
+            or candidate_stage.is_symlink() or not candidate_stage.is_dir()):
+        raise ValueError("reviewed staged tree, independent manifest digest, and version are required")
+    result = sender.status(candidate_stage)
+    if result["manifest_sha256"] != expected_manifest:
+        raise ValueError("reviewed staged manifest digest mismatch")
+    if not result["private_directory_empty"] or result["activation_default"] is not False:
+        raise ValueError("candidate stage must be inactive and contain no operator configuration")
+    binary = candidate_stage / "bin/mirror-integration"
+    sender.validate_binary(binary)
+    stage = fake.home / "reviewed-staged-tree"
+    shutil.copytree(candidate_stage, stage)
+    copied = sender.status(stage)
+    if (copied["manifest_sha256"] != expected_manifest
+            or copied["binary_sha256"] != result["binary_sha256"]
+            or not copied["private_directory_empty"]):
+        raise ValueError("reviewed staged tree changed while entering the fake root")
+    if _managed_files(stage, empty_private=True) != _managed_files(candidate_stage, empty_private=True):
+        raise ValueError("reviewed staged inventory changed while entering the fake root")
+    return {"candidate": stage, "version": version, "binary_sha256": result["binary_sha256"],
+            "stage_manifest_sha256": expected_manifest}
+
+
+def rehearse(binary=None, expected=None, candidate_stage=None, expected_stage_manifest=None,
+             version=None):
     with FakeRoot() as fake:
+        if binary is not None and candidate_stage is not None:
+            raise ValueError("choose either a reviewed binary or a reviewed staged tree")
         if (binary is None) != (expected is None):
             raise ValueError("reviewed candidate and its independently supplied digest are both required")
-        artifact = _stage_reviewed_binary(fake, binary, expected) if binary is not None else None
+        if (candidate_stage is None) != (expected_stage_manifest is None):
+            raise ValueError("reviewed stage and its independently supplied manifest digest are both required")
+        if candidate_stage is not None and version is None:
+            raise ValueError("reviewed staged tree requires an externally supplied version code")
+        if candidate_stage is None and version is not None:
+            raise ValueError("version code is accepted only with a reviewed staged tree")
+        artifact = (_stage_reviewed_binary(fake, binary, expected) if binary is not None else
+                    _stage_reviewed_tree(fake, candidate_stage, expected_stage_manifest, version)
+                    if candidate_stage is not None else None)
         with mock.patch.object(subprocess, "run", side_effect=AssertionError("fake installation cannot run subprocesses")), \
                 mock.patch.object(subprocess, "Popen", side_effect=AssertionError("fake installation cannot launch processes")):
             environment = synthetic_environment()
 
             def approved(operation, *, interrupt_at=None, **args):
-                _, approval = prepare(fake, operation, environment, **args)
-                return apply(fake, operation, environment, approval=approval, interrupt_at=interrupt_at, **args)
+                transaction_args = {key: value for key, value in args.items()
+                                    if key in ("candidate", "version", "binary_sha256")}
+                _, approval = prepare(fake, operation, environment, **transaction_args)
+                return apply(fake, operation, environment, approval=approval,
+                             interrupt_at=interrupt_at, **transaction_args)
 
             old = _stage_fixture(fake, 12)
             accepted = artifact if artifact is not None else _stage_fixture(fake, 13)
@@ -557,8 +596,11 @@ def rehearse(binary=None, expected=None):
                 raise ValueError("unrelated content or permissions changed")
             return {
                 "mode": "offline-fake-root-only", "static_compatibility": "synthetic-only",
-                "candidate": "reviewed-linux-arm64-artifact" if artifact else "nonexecutable-fixtures",
+                "candidate": ("reviewed-staged-tree" if artifact and "stage_manifest_sha256" in artifact
+                              else "reviewed-linux-arm64-artifact" if artifact else "nonexecutable-fixtures"),
                 "candidate_binary_sha256": accepted["binary_sha256"],
+                "candidate_stage_manifest_sha256": accepted.get("stage_manifest_sha256"),
+                "candidate_version_code": accepted.get("version"),
                 "initial_install": "pass", "update": "pass", "interrupted_update_recovery": "pass",
                 "readiness_failure_recovery": "pass", "explicit_rollback": "pass",
                 "idempotent_replay": "pass", "removal": "pass",
@@ -572,9 +614,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate-binary", type=Path, help="read-only Linux ARM64 build artifact")
     parser.add_argument("--expected-candidate-sha256", help="digest from independent artifact review")
+    parser.add_argument("--candidate-stage", type=Path, help="read-only staged sender tree")
+    parser.add_argument("--expected-stage-manifest-sha256",
+                        help="manifest digest supplied independently of the candidate tree")
+    parser.add_argument("--version-code", type=int, help="externally reviewed candidate version code")
     args = parser.parse_args(argv)
     try:
-        print(json.dumps(rehearse(args.candidate_binary, args.expected_candidate_sha256), sort_keys=True))
+        print(json.dumps(rehearse(args.candidate_binary, args.expected_candidate_sha256,
+                                  args.candidate_stage, args.expected_stage_manifest_sha256,
+                                  args.version_code), sort_keys=True))
     except (OSError, ValueError, SimulatedPowerLoss, subprocess.SubprocessError) as error:
         print(f"sender transaction rehearsal failed: {error}", file=sys.stderr)
         return 1

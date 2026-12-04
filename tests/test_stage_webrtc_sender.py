@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import shutil
 import stat
@@ -22,6 +23,9 @@ class SenderStageTest(unittest.TestCase):
                 self.assertEqual(sender.stage(root, binary), initial)
                 self.assertEqual(sender.status(root), initial)
             self.assertTrue(initial["private_directory_empty"])
+            self.assertFalse(initial["activation_default"])
+            self.assertEqual(len(initial["manifest_sha256"]), 64)
+            self.assertEqual(initial["binary_sha256"], sender._sha256(root / "bin/mirror-integration"))
             self.assertEqual(stat.S_IMODE((root / "private").stat().st_mode), 0o700)
             self.assertEqual(stat.S_IMODE((root / "bin/mirror-integration").stat().st_mode), 0o755)
             unit = (root / f"{sender.NAME}.service").read_text()
@@ -73,7 +77,60 @@ class SenderStageTest(unittest.TestCase):
             self.assertFalse((root / "private/lan.json").exists())
             self.assertFalse((root / "private/approved").exists())
             self.assertFalse((root / "etc/systemd/system").exists())
-            self.assertTrue(sender.status(root)["private_directory_empty"])
+            state = sender.status(root)
+            manifest = json.loads((root / sender.MANIFEST).read_text())
+            self.assertTrue(state["private_directory_empty"])
+            self.assertFalse(state["activation_default"])
+            self.assertEqual(manifest["classification"], "unsigned-stage-untrusted")
+            self.assertEqual(manifest["target"], {"os": "linux", "architecture": "arm64", "cgo": False})
+            self.assertNotIn("private/lan.json", json.dumps(manifest))
+            self.assertNotIn(sender.MANIFEST, manifest["files"])
+
+    def test_manifest_fails_closed_on_tamper_extra_files_and_private_state_is_excluded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            root, binary = base / "staged", base / "fixture"
+            binary.write_bytes(b"synthetic binary fixture")
+            with patch.object(sender, "validate_binary", return_value=None):
+                sender.stage(root, binary)
+            original_manifest_digest = sender.status(root)["manifest_sha256"]
+            (root / "private/operator-fixture.txt").write_text("synthetic-private", encoding="utf-8")
+            # Private files are excluded from the staged payload manifest but
+            # status reports their presence; the manifest remains byte-stable.
+            manifest_digest = sender.status(root)["manifest_sha256"]
+            self.assertEqual(manifest_digest, original_manifest_digest)
+            (root / "private/operator-fixture.txt").unlink()
+
+            (root / "comma/media_contract.py").write_bytes(b"changed source")
+            with self.assertRaisesRegex(ValueError, "ownership manifest"):
+                sender.status(root)
+
+            # Restore the source and verify an unowned file is rejected even
+            # if every known file is intact.
+            (root / "comma/media_contract.py").write_bytes((sender.REPO / "comma/media_contract.py").read_bytes())
+            (root / "unowned.txt").write_text("outside the staged inventory", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "inventory changed"):
+                sender.status(root)
+
+    def test_manifest_rejects_unsafe_mode_even_if_contents_match(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            root, binary = base / "staged", base / "fixture"
+            binary.write_bytes(b"synthetic binary fixture")
+            with patch.object(sender, "validate_binary", return_value=None):
+                sender.stage(root, binary)
+            target = root / "bin/mirror-integration"
+            target.chmod(0o777)
+            with self.assertRaisesRegex(ValueError, "permissions"):
+                sender.status(root)
+            target.chmod(0o4755)
+            if stat.S_IMODE(target.stat().st_mode) & 0o7000:
+                with self.assertRaisesRegex(ValueError, "permissions"):
+                    sender.status(root)
+            target.chmod(0o755)
+            root.chmod(0o777)
+            with self.assertRaisesRegex(ValueError, "root directory permissions"):
+                sender.status(root)
 
     def test_fake_root_registration_or_start_failure_restores_only_project_paths(self):
         class FakeServiceManager:

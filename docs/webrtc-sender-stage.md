@@ -6,8 +6,24 @@ Build from the repository root and stage into a new local directory.
 (cd webrtc && GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -mod=readonly -trimpath -o /tmp/comma-webrtc-sender ./cmd/mirror-integration)
 python3 scripts/stage_webrtc_sender.py stage /tmp/comma-webrtc-stage --binary /tmp/comma-webrtc-sender
 python3 scripts/stage_webrtc_sender.py status /tmp/comma-webrtc-stage
+shasum -a 256 /tmp/comma-webrtc-stage/manifest.json
+python3 scripts/rehearse_webrtc_sender_transaction.py \
+  --candidate-stage /tmp/comma-webrtc-stage \
+  --expected-stage-manifest-sha256 "$REVIEWED_STAGE_MANIFEST_SHA256" \
+  --version-code 13
 python3 scripts/stage_webrtc_sender.py remove /tmp/comma-webrtc-stage
 ```
+
+The stage includes a canonical `manifest.json` with SHA-256 and mode for each
+fixed project-owned path, the Linux ARM64/CGO-disabled target, and an explicit
+`activation_default: false` declaration. The manifest does not include files
+under `private/`; candidate status separately requires that directory to be
+empty before rehearsal. It is an unsigned integrity inventory, not a
+signature. The rehearsal therefore requires the exact manifest digest to be
+provided independently of the stage, checks the staged Go binary's build
+metadata, and runs its transaction only in a sentinel-protected temporary
+fake root. The version code is also supplied outside the bundle. Its JSON
+receipt is synthetic and never satisfies release or hardware acceptance.
 
 The stage contains a manually started systemd unit for a separate sender under
 `/data/5w-comma-mirror-webrtc`. It has no automatic boot activation. Both
