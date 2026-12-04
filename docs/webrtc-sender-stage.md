@@ -75,17 +75,20 @@ python3 -m unittest tests.test_webrtc_lan_supervisor tests.test_stage_webrtc_sen
 Local staging verifies archive inputs and file layout. Actual AGNOS service
 activation, capture, LAN streaming, and Gen5W reception require separate checks.
 
-The stage tool is deliberately not an installer: it does not copy into the
-device root, register a unit, invoke systemd, or create an account. Repeating
-stage is a no-op only when the managed files match the same input binary and
-checked-in sources; changed content is never overwritten. `status` is
-read-only. `remove` removes only the exact staged tree and is a no-op when it
-is already absent. A populated private directory blocks removal. Offline
-fake-root tests model registration and start failures; they do not prove that
+The stage tool remains a local bundle builder: it does not copy into the
+device root, register a unit, invoke systemd, or create an account. The
+separate [`inactive placement transaction`](webrtc-sender-installation.md)
+can place a reviewed bundle under `/data` while leaving it inactive; it does
+not register or start the unit. Both are distinct from production activation.
+Repeating stage is a no-op only when the managed files match the same input
+binary and checked-in sources; changed content is never overwritten. `status`
+is read-only. `remove` removes only the exact staged tree and is a no-op when
+it is already absent. A populated private directory blocks staging removal.
+Offline fake-root tests model placement and rollback; they do not prove that
 AGNOS systemd accepts this unit.
 
-Before implementing a target installer, collect these read-only facts from a
-parked comma four and retain sanitized output only:
+Before using the inactive target placement path, collect these read-only facts
+from a parked comma four and retain sanitized output only:
 
 - `/etc/os-release`, `uname -m`, `systemd --version`, and whether PID 1 is
   systemd.
