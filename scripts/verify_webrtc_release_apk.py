@@ -59,11 +59,12 @@ def assert_payload(apk, abi):
             raise ValueError("APK has duplicate entries")
         unique_read(package, "classes.dex", 64 * 1024 * 1024)
         unique_read(package, "AndroidManifest.xml", 1024 * 1024)
-        expected = f"lib/{abi}/libjingle_peerconnection_so.so"
-        observed = {entry for entry in package.namelist() if entry.startswith("lib/") and "/libjingle_peerconnection_so.so" in entry}
+        expected = f"lib/{abi}/libcomma_receiver.so"
+        observed = {entry for entry in package.namelist() if entry.startswith("lib/")}
         if observed != {expected}:
-            raise ValueError("APK is missing its selected native WebRTC library or contains a mismatched copy")
-        native_api(unique_read(package, expected, 64 * 1024 * 1024), abi)
+            raise ValueError("APK must contain only the selected maintained receiver library")
+        if native_api(unique_read(package, expected, 64 * 1024 * 1024), abi) != SDK:
+            raise ValueError("Product native library must declare API 19")
 
 
 def check_apk(apk, tool_dir, version, version_code, abi, cert=None):

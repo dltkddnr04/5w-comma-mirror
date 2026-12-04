@@ -1,7 +1,12 @@
+import tempfile
 import unittest
+import zipfile
+from pathlib import Path
 
 from scripts.package import ROOT, versioned_descriptor
-from scripts.verify_webrtc_release_apk import ACTIVITY, PACKAGE, assert_badging, assert_signer, release_version
+from scripts.verify_webrtc_release_apk import ACTIVITY, PACKAGE, assert_badging, assert_payload, assert_signer, release_version
+
+from tests.test_webrtc_aar import android_elf
 
 CERT = "a" * 64
 VERSION = "0.2.0-preview.1"
@@ -31,6 +36,32 @@ class WebRtcReleaseTests(unittest.TestCase):
                 assert_badging(fixture, VERSION, 6, "armeabi-v7a")
         with self.assertRaisesRegex(ValueError, "increase"):
             assert_badging(badging(code=5), VERSION, 5, "armeabi-v7a")
+
+    def test_payload_requires_exact_maintained_receiver_and_api(self):
+        native = "lib/armeabi-v7a/libcomma_receiver.so"
+        legacy = "lib/armeabi-v7a/libjingle_peerconnection_so.so"
+        cases = [
+            ([(native, android_elf())], True),
+            ([(legacy, android_elf())], False),
+            ([(native, android_elf()), (legacy, android_elf())], False),
+            ([(native, android_elf()), ("lib/x86/libcomma_receiver.so", android_elf(3))], False),
+            ([(native, android_elf(3))], False),
+            ([(native, android_elf(api=18))], False),
+        ]
+        for libs, valid in cases:
+            with self.subTest(libraries=[name for name, _ in libs], valid=valid):
+                with tempfile.TemporaryDirectory() as tmp:
+                    apk = Path(tmp) / "test.apk"
+                    with zipfile.ZipFile(apk, "w") as archive:
+                        archive.writestr("classes.dex", b"dex")
+                        archive.writestr("AndroidManifest.xml", b"manifest")
+                        for name, data in libs:
+                            archive.writestr(name, data)
+                    if valid:
+                        assert_payload(apk, "armeabi-v7a")
+                    else:
+                        with self.assertRaises(ValueError):
+                            assert_payload(apk, "armeabi-v7a")
 
     def test_update_requires_single_pinned_signer_and_api19_v1_signature(self):
         valid = f"Verified using v1 scheme (JAR signing): true\nSigner #1 certificate SHA-256 digest: {CERT}\n"

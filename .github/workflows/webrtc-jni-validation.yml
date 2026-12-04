@@ -365,6 +365,11 @@ jobs:
             --abi "$ABI" \
             --aapt2 "$ANDROID_SDK_ROOT/build-tools/35.0.0/aapt2" \
             --apkanalyzer "$(command -v apkanalyzer)"
+          # Run the same no-key APK check that the protected signer runs.
+          python3 -m scripts.verify_webrtc_release_apk \
+            "$RUNNER_TEMP/comma-product-candidate/CommaMirror-product-unsigned.apk" \
+            --tools "$ANDROID_SDK_ROOT/build-tools/35.0.0" --version "$PRODUCT_VERSION" \
+            --version-code "$PRODUCT_VERSION_CODE" --abi "$ABI"
           python3 -m unittest tests.test_webrtc_product_candidate_intake -v
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
