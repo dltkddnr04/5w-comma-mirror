@@ -148,27 +148,30 @@ class FFmpegBackendTests(unittest.TestCase):
             for sequence in range(1, 25):
                 channel = sequence % 220
                 frame = bytes((channel, 80, 160, 255)) * (64 * 64)
-                session.submit(frame, sequence=sequence,
-                               captured_at_ns=time.monotonic_ns(), epoch="continuous-ui")
-                time.sleep(0.05)
-                output = session.read_latest()
-                if output is not None:
-                    observed.append(output)
-            deadline = time.monotonic() + 1.0
-            while time.monotonic() < deadline:
-                output = session.read_latest()
-                if output is not None:
-                    observed.append(output)
-                if session.frames_encoded >= 22:
-                    break
-                time.sleep(0.01)
+                captured = time.monotonic_ns()
+                self.assertTrue(session.submit(frame, sequence=sequence, captured_at_ns=captured,
+                                               epoch="continuous-ui"))
+                # This test verifies one continuous decodable reference chain.
+                # Waiting for each result avoids accidentally exercising the
+                # depth-one overflow policy when the test process is descheduled.
+                deadline = time.monotonic() + 1.0
+                output = None
+                while output is None and time.monotonic() < deadline:
+                    output = session.read_latest()
+                    if output is None:
+                        time.sleep(0.005)
+                self.assertIsNotNone(output, f"encoder did not deliver frame {sequence}")
+                self.assertEqual((output.sequence, output.captured_at_ns), (sequence, captured))
+                self.assertEqual(session.pid, pid, "all frames must share one persistent encoder process")
+                observed.append(output)
             self.assertIsNotNone(pid)
-            self.assertEqual(session.pid, pid, "all frames must share one persistent encoder process")
-            self.assertGreaterEqual(session.frames_encoded, 22)
+            self.assertEqual(session.frames_encoded, 24)
+            self.assertEqual(session.output_overflows, 0)
             self.assertTrue(any(item.kind == "idr" for item in observed))
             self.assertTrue(any(item.kind == "p" for item in observed))
             self.assertTrue(all(item.epoch == "continuous-ui" and item.config for item in observed))
-            bitstream = b"".join(item.config + item.payload for item in observed)
+            bitstream = b"".join((item.config if item.kind == "idr" else b"") + item.payload
+                                 for item in observed)
             decoded = subprocess.run(
                 [ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "h264", "-i", "pipe:0",
                  "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"],
@@ -177,7 +180,7 @@ class FFmpegBackendTests(unittest.TestCase):
             )
             self.assertEqual(decoded.returncode, 0, decoded.stderr.decode(errors="replace"))
             decoded_frame_bytes = 64 * 64 * 3
-            self.assertGreaterEqual(len(decoded.stdout) // decoded_frame_bytes, 20)
+            self.assertEqual(len(decoded.stdout), 24 * decoded_frame_bytes)
             first_pixels = {decoded.stdout[index:index + 3] for index in range(0, len(decoded.stdout), decoded_frame_bytes)}
             self.assertGreater(len(first_pixels), 1, "decoded synthetic frames should retain changing source pixels")
             with self.assertRaisesRegex(FFmpegBackendError, "epoch changed"):
