@@ -75,6 +75,164 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  sender-stage:
+    name: Linux ARM64 unsigned sender stage
+    if: github.repository == 'dltkddnr04/5w-comma-mirror' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [host-acceptance]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.27.1'
+          cache-dependency-path: webrtc/go.sum
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Sender-stage package contract
+        run: python3 -m unittest tests.test_webrtc_sender_ci_artifact -v
+      - name: Build and verify exact-source Linux ARM64 sender
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          command -v go
+          command -v readelf
+          command -v tar
+          command -v sha256sum
+          (cd webrtc && go mod verify)
+          workspace="$RUNNER_TEMP/comma-webrtc-sender-work"
+          artifact="$RUNNER_TEMP/comma-webrtc-sender-artifact"
+          binary="$workspace/mirror-integration"
+          stage="$workspace/stage/5w-comma-mirror-webrtc"
+          mkdir -p "$workspace/stage" "$artifact"
+          (
+            cd webrtc
+            GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -buildvcs=true -trimpath -mod=readonly -o "$binary" ./cmd/mirror-integration
+          )
+          go version -m "$binary" > "$artifact/BUILD-INFO.txt"
+          grep -F $'path\tgithub.com/dltkddnr04/5w-comma-mirror/webrtc/cmd/mirror-integration' "$artifact/BUILD-INFO.txt"
+          grep -F $'build\tGOOS=linux' "$artifact/BUILD-INFO.txt"
+          grep -F $'build\tGOARCH=arm64' "$artifact/BUILD-INFO.txt"
+          grep -F $'build\tCGO_ENABLED=0' "$artifact/BUILD-INFO.txt"
+          grep -F "vcs.revision=$GITHUB_SHA" "$artifact/BUILD-INFO.txt"
+          grep -F 'vcs.modified=false' "$artifact/BUILD-INFO.txt"
+          readelf -h "$binary" > "$artifact/ELF-HEADER.txt"
+          grep -Eq '^[[:space:]]*Class:[[:space:]]+ELF64$' "$artifact/ELF-HEADER.txt"
+          grep -Eq '^[[:space:]]*Machine:[[:space:]]+AArch64$' "$artifact/ELF-HEADER.txt"
+          python3 -m scripts.stage_webrtc_sender stage "$stage" --binary "$binary"
+          python3 -m scripts.stage_webrtc_sender status "$stage" > "$workspace/stage-status.json"
+          manifest_sha="$(sha256sum "$stage/manifest.json" | cut -d' ' -f1)"
+          printf '%s\n' "$GITHUB_SHA" > "$artifact/SOURCE-SHA"
+          printf '%s  manifest.json\n' "$manifest_sha" > "$artifact/STAGE-MANIFEST-SHA256"
+          cat > "$artifact/README.txt" <<'EOF'
+          Classification: unsigned-stage-untrusted
+          Activation default: disabled; the included unit is not registered, enabled, or started.
+          This artifact contains no target evidence, private LAN configuration, approval marker, key, or signed application.
+          The CI fake-root transaction rehearsal is synthetic software evidence only; hardware acceptance was not run.
+          SHA256SUMS covers the downloadable archives and provenance sidecars. It is an integrity list, not a publisher signature.
+          EOF
+          source_epoch="$(git show -s --format=%ct "$GITHUB_SHA")"
+          tar_flags=(--sort=name --mtime="@$source_epoch" --owner=0 --group=0 --numeric-owner --format=gnu)
+          tar "${tar_flags[@]}" -cf - -C "$workspace/stage" 5w-comma-mirror-webrtc \
+            | gzip -n > "$artifact/comma-mirror-webrtc-sender-unsigned.tar.gz"
+          tar "${tar_flags[@]}" -cf - scripts/install_webrtc_sender.py scripts/stage_webrtc_sender.py \
+            docs/webrtc-sender-installation.md \
+            | gzip -n > "$artifact/comma-mirror-webrtc-installer-sources.tar.gz"
+          python3 - "$artifact/comma-mirror-webrtc-installer-sources.tar.gz" <<'PY'
+          from pathlib import PurePosixPath
+          import sys
+          import tarfile
+
+          expected = {
+              "scripts/install_webrtc_sender.py",
+              "scripts/stage_webrtc_sender.py",
+              "docs/webrtc-sender-installation.md",
+          }
+          with tarfile.open(sys.argv[1], "r:gz") as bundle:
+              members = bundle.getmembers()
+              names = {member.name for member in members}
+              if len(members) != len(expected) or names != expected or any(
+                  PurePosixPath(name).is_absolute() or ".." in PurePosixPath(name).parts
+                  or not member.isfile()
+                  for member in members for name in (member.name,)
+              ):
+                  raise SystemExit("installer source archive differs from its fixed source list")
+          PY
+          python3 - "$artifact/comma-mirror-webrtc-sender-unsigned.tar.gz" "$stage" "$workspace/unpacked" <<'PY'
+          from pathlib import Path, PurePosixPath
+          import sys
+          import tarfile
+
+          archive, stage, unpacked = map(Path, sys.argv[1:])
+          root = stage.name
+          expected = {root} | {
+              f"{root}/{path.relative_to(stage).as_posix()}"
+              for path in stage.rglob("*")
+          }
+          unpacked.mkdir()
+          with tarfile.open(archive, "r:gz") as bundle:
+              members = bundle.getmembers()
+              names = []
+              for member in members:
+                  name = member.name.rstrip("/")
+                  parsed = PurePosixPath(name)
+                  if parsed.is_absolute() or ".." in parsed.parts:
+                      raise SystemExit("sender archive contains an unsafe path")
+                  if not (member.isdir() or member.isfile()):
+                      raise SystemExit("sender archive contains a non-file payload")
+                  names.append(name)
+              if len(names) != len(set(names)) or set(names) != expected:
+                  raise SystemExit("sender archive paths differ from the staged inventory")
+              # The allowlist rejects links and special files; preserve the 0700 private directory.
+              bundle.extractall(unpacked, filter="tar")
+          PY
+          extracted="$workspace/unpacked/5w-comma-mirror-webrtc"
+          python3 -m scripts.stage_webrtc_sender status "$extracted" > "$workspace/unpacked-status.json"
+          python3 - "$workspace/stage-status.json" "$workspace/unpacked-status.json" <<'PY'
+          import json
+          import sys
+          original, extracted = (json.load(open(path, encoding="utf-8")) for path in sys.argv[1:])
+          if original != extracted or original.get("activation_default") is not False or not original.get("private_directory_empty"):
+              raise SystemExit("extracted sender stage differs from the inactive source stage")
+          PY
+          python3 scripts/rehearse_webrtc_sender_transaction.py \
+            --candidate-stage "$extracted" \
+            --expected-stage-manifest-sha256 "$manifest_sha" \
+            --version-code 17 > "$workspace/rehearsal.json"
+          python3 - "$workspace/rehearsal.json" <<'PY'
+          import json
+          import sys
+          result = json.load(open(sys.argv[1], encoding="utf-8"))
+          if (result.get("mode") != "offline-fake-root-only"
+                  or result.get("system_manager_invocations") != 0
+                  or result.get("release_eligible") is not False
+                  or result.get("hardware_acceptance") != "not-run"):
+              raise SystemExit("sender transaction rehearsal did not remain synthetic and inactive")
+          print("SENDER_STAGE_FAKE_ROOT_REHEARSAL_PASS")
+          PY
+          (
+            cd "$artifact"
+            sha256sum BUILD-INFO.txt ELF-HEADER.txt README.txt SOURCE-SHA \
+              STAGE-MANIFEST-SHA256 comma-mirror-webrtc-sender-unsigned.tar.gz \
+              comma-mirror-webrtc-installer-sources.tar.gz > SHA256SUMS
+            sha256sum --strict -c SHA256SUMS
+          )
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: webrtc-sender-stage-unsigned
+          path: ${{ runner.temp }}/comma-webrtc-sender-artifact/
+          if-no-files-found: error
+          retention-days: 7
+
   host-acceptance:
     name: Linux source lifecycle and decoded three-feed fixture
     runs-on: ubuntu-24.04
