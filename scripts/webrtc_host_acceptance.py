@@ -19,6 +19,7 @@ else:
 ROOT = Path(__file__).resolve().parents[1]
 LIFECYCLE_MARKERS = (
     "FeedSelectorModelTest: PASS",
+    "ProductPaneGeometryTest: PASS",
     "DiscoveryLifecycleTest: PASS",
     "ProductConnectionTest: PASS",
     "ThumbnailPlanTest: PASS",

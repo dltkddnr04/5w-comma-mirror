@@ -1,5 +1,8 @@
 package com.nemesis.viewer.diagnostic;
 
+import java.util.Arrays;
+import java.util.List;
+
 public final class FeedSelectorModelTest {
     public static void main(String[] args) {
         String[] order = {"ui", "wide", "narrow"};
@@ -16,6 +19,11 @@ public final class FeedSelectorModelTest {
                     throw new AssertionError("thumbnail must not claim to be live");
                 }
             }
+            List<String> cards = FeedSelectorModel.secondaryCards(order[primary]);
+            List<String> expected = primary == 0 ? Arrays.asList("wide", "narrow", "driver")
+                    : primary == 1 ? Arrays.asList("ui", "narrow", "driver")
+                    : Arrays.asList("ui", "wide", "driver");
+            if (!expected.equals(cards)) throw new AssertionError("canonical secondary card order for " + order[primary]);
         }
         if (FeedSelectorModel.supports("driver")) throw new AssertionError("driver must remain unavailable");
         try {

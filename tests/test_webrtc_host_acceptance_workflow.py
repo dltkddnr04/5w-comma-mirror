@@ -41,6 +41,7 @@ class HostAcceptanceWorkflowTests(unittest.TestCase):
         self.assertIn("HOST_ACCEPTANCE_EVIDENCE_PASS", self.host_job)
         harness = HARNESS.read_text(encoding="utf-8")
         self.assertIn("android/webrtc-product/run-host.sh", harness)
+        self.assertIn("ProductPaneGeometryTest: PASS", harness)
         self.assertIn("android.product-ui-smoke.test_simultaneous_fixture", harness)
         self.assertIn("libx264", harness)
         self.assertIn("skip", harness.lower())

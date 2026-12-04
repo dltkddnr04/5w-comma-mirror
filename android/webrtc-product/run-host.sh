@@ -16,12 +16,14 @@ surface="$repo/android/receiver-surface/java/com/nemesis/viewer/diagnostic"
     "$viewer/Discovery.java" "$viewer/LanOfferClient.java" "$viewer/ViewerSession.java" \
     "$peer/DiagnosticPeer.java" "$peer/NativeReceiver.java" \
     "$surface/AnnexBInput.java" "$surface/SurfaceDecoder.java" \
+    "$product/tests/ProductPaneGeometryTest.java" \
     "$product/tests/ProductConnectionTest.java" \
     "$product/tests/FeedSelectorModelTest.java" \
     "$product/tests/DiscoveryLifecycleTest.java" \
     "$product/tests/ThumbnailPlanTest.java" \
     "$repo/android/host-tests/com/nemesis/viewer/ViewerSessionTest.java"
 "${java_bin}java" -cp "$stage:$platform" com.nemesis.viewer.diagnostic.FeedSelectorModelTest
+"${java_bin}java" -cp "$stage:$platform" com.nemesis.viewer.diagnostic.ProductPaneGeometryTest
 "${java_bin}java" -cp "$stage:$platform" com.nemesis.viewer.diagnostic.DiscoveryLifecycleTest
 "${java_bin}java" -cp "$stage:$platform" com.nemesis.viewer.diagnostic.ProductConnectionTest
 "${java_bin}java" -cp "$stage:$platform" com.nemesis.viewer.diagnostic.ThumbnailPlanTest

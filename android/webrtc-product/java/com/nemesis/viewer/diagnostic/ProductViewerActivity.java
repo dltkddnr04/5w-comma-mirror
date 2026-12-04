@@ -3,7 +3,9 @@ package com.nemesis.viewer.diagnostic;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.SharedPreferences;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
 import android.graphics.SurfaceTexture;
 import android.graphics.drawable.ColorDrawable;
 import android.os.Bundle;
@@ -14,6 +16,7 @@ import android.text.InputType;
 import android.view.Gravity;
 import android.view.TextureView;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.EditText;
@@ -48,15 +51,22 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
     private AlertDialog discoveryRouteDialog;
     private final WeakHashMap<SurfaceTexture, Boolean> ownedTextures = new WeakHashMap<>();
     private final Map<String, TextView> tileStatus = new HashMap<>();
-    private final Map<String, View> feedTiles = new HashMap<>();
+    private final Map<String, FrameLayout> feedTiles = new HashMap<>();
+    private final Map<String, FrameLayout> previewAreas = new HashMap<>();
     private final Map<String, Thumbnail> thumbnails = new HashMap<>();
     private final ThumbnailPlan.Startup thumbnailStartup = new ThumbnailPlan.Startup();
     private static final ThumbnailPlan.Leases DECODER_LEASES = new ThumbnailPlan.Leases();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable retryLease = this::reconcile;
     private boolean liveThumbnails;
-    private Button multiviewButton;
+    private boolean multiviewSupported;
+    private ProductPaneGeometry.Layout paneLayout;
+    private View multiviewButton;
     private boolean destroyed;
+    private FrameLayout screen;
+    private LinearLayout rail;
+    private FrameLayout secondaryPane;
+    private FrameLayout driverTile;
     private FrameLayout video;
     private TextureView textureView;
     private View cover;
@@ -77,77 +87,173 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         // layout. The system bars and higher-priority OEM windows stay owned
         // by Android/the vehicle.
         getWindow().setBackgroundDrawable(new ColorDrawable(Color.BLACK));
-        LinearLayout screen = new LinearLayout(this) {
+        screen = new FrameLayout(this) {
             @Override protected void onWindowVisibilityChanged(int visibility) {
                 super.onWindowVisibilityChanged(visibility);
                 reconcile();
             }
         };
-        screen.setOrientation(LinearLayout.HORIZONTAL);
         screen.setBackgroundColor(Color.BLACK);
-        ScrollView rail = new ScrollView(this);
-        rail.setFillViewport(true);
+        rail = new LinearLayout(this);
+        rail.setOrientation(LinearLayout.VERTICAL);
         rail.setBackgroundColor(Color.rgb(24, 29, 36));
-        LinearLayout controls = new LinearLayout(this);
-        controls.setOrientation(LinearLayout.VERTICAL);
-        controls.setPadding(dp(4), dp(4), dp(4), dp(4));
-        rail.addView(controls);
-        screen.addView(rail, new LinearLayout.LayoutParams(dp(128), -1));
-        button(controls, "Back", this::finish);
-        button(controls, "Connection", this::showSettings);
-        addFeedTile(controls, "ui");
-        addFeedTile(controls, "wide");
-        addFeedTile(controls, "narrow");
-        Button driver = button(controls, "Driver unavailable", () -> { });
-        driver.setEnabled(false);
+        screen.addView(rail, new FrameLayout.LayoutParams(dp(80), -1, Gravity.LEFT | Gravity.TOP));
+        addIconButton(rail, IconButton.BACK, "Back", this::finish);
+        addIconButton(rail, IconButton.CONNECTION, "Connection settings", this::showSettings);
+        addIconButton(rail, IconButton.FEEDS, "Choose primary feed", this::showFeedPicker);
+        multiviewButton = addIconButton(rail, IconButton.MULTIVIEW, "Enable live road thumbnails",
+                () -> setLiveThumbnails(!liveThumbnails));
         status = new TextView(this);
-        status.setPadding(dp(8), dp(8), dp(8), dp(8));
+        status.setGravity(Gravity.CENTER);
+        status.setTextColor(Color.rgb(163, 175, 190));
+        status.setTextSize(9);
+        status.setPadding(dp(2), dp(4), dp(2), dp(4));
         status.setText("Enroll sender");
-        controls.addView(status);
-        multiviewButton = button(controls, "Try multiview", () -> setLiveThumbnails(!liveThumbnails));
-        refreshFeedTiles();
+        rail.addView(status, new LinearLayout.LayoutParams(-1, -2));
+
+        secondaryPane = new FrameLayout(this);
+        secondaryPane.setClickable(false);
+        addFeedTile("ui");
+        addFeedTile("wide");
+        addFeedTile("narrow");
+        driverTile = createDriverUnavailableTile();
+        secondaryPane.addView(driverTile, new FrameLayout.LayoutParams(1, 1));
+
         video = new FrameLayout(this);
         video.setBackgroundColor(Color.BLACK);
         video.addOnLayoutChangeListener((view, left, top, right, bottom,
                                         oldLeft, oldTop, oldRight, oldBottom) -> fitVideo());
-        screen.addView(video, new LinearLayout.LayoutParams(0, -1, 1));
+        screen.addView(video, new FrameLayout.LayoutParams(1, 1, Gravity.LEFT | Gravity.TOP));
+        screen.addView(secondaryPane, new FrameLayout.LayoutParams(-1, -1));
+        screen.addOnLayoutChangeListener((view, left, top, right, bottom,
+                                          oldLeft, oldTop, oldRight, oldBottom) -> applyPaneLayout());
+        refreshFeedTiles();
         setContentView(screen);
     }
 
-    private Button button(LinearLayout controls, String label, Runnable action) {
-        Button button = new Button(this);
-        button.setText(label);
-        button.setMinHeight(dp(48));
+    private View addIconButton(LinearLayout controls, int icon, String description, Runnable action) {
+        IconButton button = new IconButton(icon, description);
         button.setOnClickListener(view -> action.run());
-        controls.addView(button, new LinearLayout.LayoutParams(-1, -2));
+        controls.addView(button, new LinearLayout.LayoutParams(-1, dp(56)));
         return button;
     }
 
-    private void addFeedTile(LinearLayout controls, String feed) {
-        LinearLayout tile = new LinearLayout(this);
-        tile.setOrientation(LinearLayout.VERTICAL);
-        tile.setPadding(dp(5), dp(4), dp(5), dp(4));
+    private void addFeedTile(String feed) {
+        FrameLayout tile = new FrameLayout(this);
         tile.setBackgroundColor(Color.rgb(36, 45, 55));
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        tile.addView(content, new FrameLayout.LayoutParams(-1, -1));
         TextView title = new TextView(this);
         title.setText(FeedSelectorModel.title(feed));
         title.setTextColor(Color.rgb(228, 234, 240));
-        title.setTextSize(13);
-        tile.addView(title);
+        title.setTextSize(12);
+        title.setGravity(Gravity.CENTER_VERTICAL);
+        title.setPadding(dp(8), 0, dp(4), 0);
+        content.addView(title, new LinearLayout.LayoutParams(-1, dp(28)));
+        FrameLayout previewArea = new FrameLayout(this);
+        previewArea.setBackgroundColor(Color.rgb(9, 11, 14));
         TextView preview = new TextView(this);
         preview.setGravity(Gravity.CENTER);
         preview.setTextColor(Color.rgb(163, 175, 190));
-        preview.setTextSize(10);
-        preview.setMinHeight(dp(38));
-        preview.setBackgroundColor(Color.rgb(9, 11, 14));
-        tile.addView(preview, new LinearLayout.LayoutParams(-1, -2));
+        preview.setTextSize(11);
+        previewArea.addView(preview, new FrameLayout.LayoutParams(-1, -1));
+        content.addView(previewArea, new LinearLayout.LayoutParams(-1, 0, 1));
         tileStatus.put(feed, preview);
         feedTiles.put(feed, tile);
+        previewAreas.put(feed, previewArea);
         tile.setClickable(true);
         tile.setFocusable(true);
         tile.setOnClickListener(view -> select(feed));
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
-        params.setMargins(dp(2), dp(3), dp(2), dp(3));
-        controls.addView(tile, params);
+        tile.setContentDescription(FeedSelectorModel.title(feed));
+        secondaryPane.addView(tile, new FrameLayout.LayoutParams(1, 1));
+    }
+
+    private FrameLayout createDriverUnavailableTile() {
+        FrameLayout tile = new FrameLayout(this);
+        tile.setBackgroundColor(Color.rgb(36, 45, 55));
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        tile.addView(content, new FrameLayout.LayoutParams(-1, -1));
+        TextView title = new TextView(this);
+        title.setText("Driver Monitoring");
+        title.setTextColor(Color.rgb(228, 234, 240));
+        title.setTextSize(12);
+        title.setGravity(Gravity.CENTER_VERTICAL);
+        title.setPadding(dp(8), 0, dp(4), 0);
+        content.addView(title, new LinearLayout.LayoutParams(-1, dp(28)));
+        TextView unavailable = new TextView(this);
+        unavailable.setGravity(Gravity.CENTER);
+        unavailable.setText("Unavailable");
+        unavailable.setTextColor(Color.rgb(163, 175, 190));
+        unavailable.setTextSize(11);
+        unavailable.setBackgroundColor(Color.rgb(9, 11, 14));
+        content.addView(unavailable, new LinearLayout.LayoutParams(-1, 0, 1));
+        tile.setContentDescription("Driver Monitoring unavailable");
+        tile.setClickable(false);
+        tile.setFocusable(false);
+        return tile;
+    }
+
+    private void applyPaneLayout() {
+        if (screen == null || screen.getWidth() <= 0 || screen.getHeight() <= 0) return;
+        int width = screen.getWidth();
+        int height = screen.getHeight();
+        ProductPaneGeometry.Layout next = ProductPaneGeometry.calculate(width, height,
+                dp(48), dp(320), dp(160), dp(48));
+        boolean wasSupported = multiviewSupported;
+        paneLayout = next;
+        multiviewSupported = next.multiviewSupported;
+        if (multiviewSupported) {
+            setBounds(rail, next.rail.x, next.rail.y, next.rail.width, next.rail.height);
+            setBounds(video, next.primary.x, next.primary.y, next.primary.width, next.primary.height);
+            secondaryPane.setVisibility(View.VISIBLE);
+            placeSecondaryCards();
+        } else {
+            secondaryPane.setVisibility(View.GONE);
+            int fallbackRail = Math.min(dp(80), Math.max(dp(48), width / 8));
+            int gap = Math.min(dp(4), Math.max(0, width - fallbackRail));
+            if (width > fallbackRail + gap + dp(48)) {
+                setBounds(rail, 0, 0, fallbackRail, height);
+                setBounds(video, fallbackRail + gap, 0, width - fallbackRail - gap, height);
+            } else {
+                setBounds(rail, 0, 0, 0, height);
+                setBounds(video, 0, 0, width, height);
+            }
+            if (liveThumbnails) detachThumbnails();
+        }
+        refreshFeedTiles();
+        fitVideo();
+        if (multiviewSupported && !wasSupported && liveThumbnails) main.post(this::reconcile);
+    }
+
+    private void setBounds(View view, int x, int y, int width, int height) {
+        ViewGroup.LayoutParams current = view.getLayoutParams();
+        if (current instanceof FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams old = (FrameLayout.LayoutParams) current;
+            if (old.width == width && old.height == height && old.leftMargin == x && old.topMargin == y) return;
+        }
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(width, height, Gravity.LEFT | Gravity.TOP);
+        params.leftMargin = x;
+        params.topMargin = y;
+        view.setLayoutParams(params);
+    }
+
+    private void placeSecondaryCards() {
+        if (paneLayout == null || !multiviewSupported) return;
+        List<String> cards = FeedSelectorModel.secondaryCards(selected);
+        for (int index = 0; index < cards.size(); index++) {
+            String feed = cards.get(index);
+            FrameLayout card = "driver".equals(feed) ? driverTile : feedTiles.get(feed);
+            ProductPaneGeometry.Bounds slot;
+            switch (index) {
+                case 0: slot = paneLayout.secondaryTop; break;
+                case 1: slot = paneLayout.secondaryMiddle; break;
+                case 2: slot = paneLayout.secondaryBottom; break;
+                default: throw new IllegalArgumentException("three secondary slots only");
+            }
+            setBounds(card, slot.x, slot.y, slot.width, slot.height);
+        }
     }
 
     private void refreshFeedTiles() {
@@ -155,14 +261,80 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
             String feed = item.getKey();
             String state = FeedSelectorModel.previewStatus(feed, selected);
             item.getValue().setText(state);
-            feedTiles.get(feed).setContentDescription(FeedSelectorModel.title(feed) + ", " + state);
-            feedTiles.get(feed).setBackgroundColor(feed.equals(selected)
-                    ? Color.rgb(44, 70, 62) : Color.rgb(36, 45, 55));
+            FrameLayout tile = feedTiles.get(feed);
+            tile.setContentDescription(FeedSelectorModel.title(feed) + ", " + state);
+            tile.setVisibility(multiviewSupported && !feed.equals(selected) ? View.VISIBLE : View.GONE);
         }
+        if (driverTile != null) driverTile.setVisibility(multiviewSupported ? View.VISIBLE : View.GONE);
     }
 
     private int dp(int value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private final class IconButton extends View {
+        static final int BACK = 1;
+        static final int CONNECTION = 2;
+        static final int MULTIVIEW = 3;
+        static final int FEEDS = 4;
+        private final int icon;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        IconButton(int icon, String description) {
+            super(ProductViewerActivity.this);
+            this.icon = icon;
+            setContentDescription(description);
+            setFocusable(true);
+            setClickable(true);
+            setMinimumHeight(dp(48));
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float cx = getWidth() / 2f;
+            float cy = getHeight() / 2f;
+            float unit = dp(1);
+            paint.setColor(isActivated() ? Color.rgb(131, 200, 170) : Color.rgb(228, 234, 240));
+            paint.setStrokeWidth(Math.max(1f, dp(2)));
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStyle(Paint.Style.STROKE);
+            if (icon == BACK) {
+                canvas.drawLine(cx + 8 * unit, cy, cx - 8 * unit, cy, paint);
+                canvas.drawLine(cx - 8 * unit, cy, cx, cy - 8 * unit, paint);
+                canvas.drawLine(cx - 8 * unit, cy, cx, cy + 8 * unit, paint);
+            } else if (icon == CONNECTION) {
+                canvas.drawCircle(cx, cy, 8 * unit, paint);
+                canvas.drawCircle(cx, cy, 2 * unit, paint);
+                canvas.drawLine(cx - 12 * unit, cy - 10 * unit, cx - 8 * unit, cy - 6 * unit, paint);
+                canvas.drawLine(cx + 12 * unit, cy + 10 * unit, cx + 8 * unit, cy + 6 * unit, paint);
+            } else if (icon == MULTIVIEW) {
+                float size = 16 * unit;
+                float gap = 3 * unit;
+                float cell = (size - gap) / 2;
+                float left = cx - size / 2;
+                float top = cy - size / 2;
+                for (int row = 0; row < 2; row++) {
+                    for (int column = 0; column < 2; column++) {
+                        float x = left + column * (cell + gap);
+                        float y = top + row * (cell + gap);
+                        canvas.drawRect(x, y, x + cell, y + cell, paint);
+                    }
+                }
+            } else {
+                for (int row = -1; row <= 1; row++) {
+                    float y = cy + row * 7 * unit;
+                    canvas.drawCircle(cx - 8 * unit, y, 1.5f * unit, paint);
+                    canvas.drawLine(cx - 2 * unit, y, cx + 8 * unit, y, paint);
+                }
+            }
+        }
+    }
+
+    private void showFeedPicker() {
+        String[] labels = new String[FeedSelectorModel.FEEDS.size()];
+        for (int i = 0; i < labels.length; i++) labels[i] = FeedSelectorModel.title(FeedSelectorModel.FEEDS.get(i));
+        new AlertDialog.Builder(this).setTitle("Primary feed").setItems(labels, (dialog, index) ->
+                select(FeedSelectorModel.FEEDS.get(index))).setNegativeButton("Cancel", null).show();
     }
 
     @Override protected void onResume() {
@@ -199,7 +371,13 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         if (Looper.myLooper() != Looper.getMainLooper()) throw new IllegalStateException("UI thread required");
         if (liveThumbnails == enabled) return;
         liveThumbnails = enabled;
-        multiviewButton.setText(enabled ? "Single view" : "Try multiview");
+        multiviewButton.setContentDescription(enabled ? "Disable live road thumbnails" : "Enable live road thumbnails");
+        multiviewButton.setActivated(enabled);
+        multiviewButton.invalidate();
+        if (enabled && !multiviewSupported) {
+            status.setText("Multiview unavailable at this size");
+            return;
+        }
         if (!enabled) {
             detachThumbnails();
         } else if (target != null) {
@@ -234,7 +412,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
             video.addView(cover, new FrameLayout.LayoutParams(-1, -1));
         }
         if (textureView.isAvailable()) startPrimary(textureView.getSurfaceTexture());
-        if (target == null || !liveThumbnails || !thumbnailStartup.admitsThumbnails()) return;
+        if (target == null || !liveThumbnails || !multiviewSupported || !thumbnailStartup.admitsThumbnails()) return;
         for (String feed : ThumbnailPlan.subscriptions(selected, true, true)) {
             if (feed.equals(selected) || thumbnails.containsKey(feed)) continue;
             long now = SystemClock.uptimeMillis();
@@ -312,6 +490,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         if (promoted != null) promoted.detach();
         selected = feed;
         refreshFeedTiles();
+        placeSecondaryCards();
         detachPrimary();
         reconcile();
     }
@@ -404,9 +583,9 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
             frame.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> fit());
             frame.setOnClickListener(v -> select(feed));
             frame.setContentDescription(FeedSelectorModel.title(feed) + " preview");
-            LinearLayout tile = (LinearLayout) feedTiles.get(feed);
+            FrameLayout tile = feedTiles.get(feed);
             tileStatus.get(feed).setVisibility(View.GONE);
-            tile.addView(frame, new LinearLayout.LayoutParams(-1, dp(64)));
+            previewAreas.get(feed).addView(frame, new FrameLayout.LayoutParams(-1, -1));
         }
 
         void detach() {
@@ -415,7 +594,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
             // Close media before dropping the last Surface reference, but let GL
             // detach before Target releases the retained SurfaceTexture.
             if (playback != null) playback.close();
-            ((LinearLayout) feedTiles.get(feed)).removeView(frame);
+            previewAreas.get(feed).removeView(frame);
             tileStatus.get(feed).setVisibility(View.VISIBLE);
             if (!targetOwnsLease) releaseLease(feed);
         }

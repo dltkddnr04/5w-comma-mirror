@@ -1,6 +1,7 @@
 package com.nemesis.viewer.diagnostic;
 
 import java.util.Arrays;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
@@ -11,6 +12,15 @@ final class FeedSelectorModel {
 
     static boolean supports(String feed) {
         return FEEDS.contains(feed);
+    }
+
+    /** Public secondary selectors retain canonical order; Driver is a separate passive card. */
+    static List<String> secondaryCards(String primary) {
+        if (!supports(primary)) throw new IllegalArgumentException("Feed unavailable");
+        List<String> result = new ArrayList<>();
+        for (String feed : FEEDS) if (!feed.equals(primary)) result.add(feed);
+        result.add("driver");
+        return Collections.unmodifiableList(result);
     }
 
     static String title(String feed) {
