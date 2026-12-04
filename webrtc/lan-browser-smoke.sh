@@ -13,6 +13,7 @@ for bin in ip unshare nsenter sudo certutil openssl curl ffmpeg python3; do comm
 stage="$(mktemp -d /tmp/comma-lan-browser-smoke.XXXXXX)"
 trap 'rm -rf -- "$stage"' EXIT
 umask 077
+echo "LAN_BROWSER_PHASE build disposable sender"
 (
     cd webrtc
     go build -mod=readonly -o "$stage/sender" ./cmd/mirror-integration
@@ -30,6 +31,7 @@ printf '%s\n' 'subjectAltName=IP:192.168.240.2' 'extendedKeyUsage=serverAuth' > 
 openssl x509 -req -in "$stage/leaf.csr" -CA "$stage/root.pem" -CAkey "$stage/root.key" \
     -CAcreateserial -days 1 -extfile "$stage/x509.ext" -out "$stage/cert.pem" 2>/dev/null
 printf '{"bind":"192.168.240.2:8769","scope":"192.168.240.0/24","interface":"smoke0","certificate":"cert.pem","private_key":"key.pem","token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","browser_viewer":true}\n' > "$stage/lan.json"
+echo "LAN_BROWSER_PHASE configure isolated network and test CA home"
 sudo -n unshare --net --mount bash -s -- "$stage" "$chrome" "$node" "$(id -u)" "$HOME" <<'NAMESPACE'
 set -euo pipefail
 stage=$1 chrome=$2 node=$3 uid=$4 user_home=$5
@@ -69,6 +71,7 @@ nsenter -t "$browser_ns_pid" -n -- ip link set lo up
 nsenter -t "$browser_ns_pid" -n -- ip addr add 192.168.240.3/24 dev smoke1
 nsenter -t "$browser_ns_pid" -n -- ip link set smoke1 up
 as_browser() (exec nsenter -t "$browser_ns_pid" -n -- sudo -n -u "#$uid" -H -- env "$@")
+echo "LAN_BROWSER_PHASE wait for HTTPS readiness across veth"
 as_user ./sender --lan-config lan.json &
 sender_pid=$!
 ready=0
@@ -81,7 +84,9 @@ for ((i=0;i<100;i++)); do
     sleep 0.1
 done
 [[ "$ready" == 1 ]] || { echo "TLS fixture unavailable" >&2; exit 1; }
+echo "LAN_BROWSER_PHASE reject the untrusted certificate"
 as_browser CHROME_BIN="$chrome" COMMA_LAN_BROWSER_SMOKE=untrusted "$node" "$stage/fixture/smoke.mjs" https://192.168.240.2:8769/
+echo "LAN_BROWSER_PHASE trust only the disposable fixture CA"
 for nss in "$user_home/.pki/nssdb" "$user_home/.local/share/pki/nssdb"; do
     as_user mkdir -p "$nss"
     as_user certutil -N -d "sql:$nss" --empty-password
@@ -89,6 +94,7 @@ for nss in "$user_home/.pki/nssdb" "$user_home/.local/share/pki/nssdb"; do
 done
 as_user PYTHONPATH="$stage/fixture" PYTHONDONTWRITEBYTECODE=1 python3 "$stage/fixture/zoompilot/lan_browser_fixture.py" "$stage" &
 fixture_pid=$!
+echo "LAN_BROWSER_PHASE play authenticated streams and recover a stale feed"
 as_browser CHROME_BIN="$chrome" COMMA_LAN_BROWSER_SMOKE=trusted COMMA_LAN_FIXTURE_DIR="$stage" \
     "$node" "$stage/fixture/smoke.mjs" https://192.168.240.2:8769/
 NAMESPACE

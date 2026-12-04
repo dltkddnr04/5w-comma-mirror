@@ -53,7 +53,7 @@ jobs:
         run: |
           python3 -m pip install Pillow==11.3.0 numpy==2.2.6
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ffmpeg
+          sudo apt-get install -y --no-install-recommends ffmpeg iproute2 libnss3-tools
           command -v google-chrome
       - name: Python media and installer regressions
         run: |
@@ -95,9 +95,9 @@ jobs:
         timeout-minutes: 5
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
-          sudo apt-get install -y --no-install-recommends iproute2 libnss3-tools
           export CHROME_BIN="$(command -v google-chrome)"
-          bash webrtc/lan-browser-smoke.sh
+          echo "Starting isolated browser and TLS fixture"
+          timeout --signal=TERM --kill-after=10s 210s bash webrtc/lan-browser-smoke.sh
       - uses: android-actions/setup-android@v3
         with:
           packages: 'platforms;android-35 build-tools;35.0.0'
