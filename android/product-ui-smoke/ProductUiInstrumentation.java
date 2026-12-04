@@ -164,12 +164,15 @@ public final class ProductUiInstrumentation extends Instrumentation {
                 await(this::simultaneousRgb, 20000);
 
                 phase = "single view button releases secondary decoders";
+                Object primaryBeforeToggle = onMain(() -> field("texture"));
+                require(primaryBeforeToggle != null);
                 onMain(() -> {
                     require(activityLabel("Single view").performClick());
                     require(activityLabel("Try multiview").isEnabled() && thumbnails().isEmpty());
                     return null;
                 });
                 await(() -> "wide".equals(selected()) && showingColor(1)
+                        && field("texture") == primaryBeforeToggle
                         && leasedFeeds().equals(java.util.Collections.singleton("wide")), 15000);
 
                 phase = "multiview button reinitializes both secondary decoders";
@@ -178,7 +181,8 @@ public final class ProductUiInstrumentation extends Instrumentation {
                     require(activityLabel("Single view").isEnabled());
                     return null;
                 });
-                await(() -> "wide".equals(selected()) && simultaneousRgb(), 20000);
+                await(() -> "wide".equals(selected()) && field("texture") == primaryBeforeToggle
+                        && simultaneousRgb(), 20000);
 
                 phase = "focus loss clears every decoder";
                 signal("lan-background");

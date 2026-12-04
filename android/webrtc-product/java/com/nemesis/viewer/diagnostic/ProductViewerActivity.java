@@ -55,6 +55,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
     private FrameLayout video;
     private TextureView textureView;
     private View cover;
+    private String primaryState = "connecting";
     private TextView status;
     private SurfaceTexture texture;
     private SurfaceDecoder.Target target;
@@ -187,7 +188,16 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         if (liveThumbnails == enabled) return;
         liveThumbnails = enabled;
         multiviewButton.setText(enabled ? "Single view" : "Try multiview");
-        detachVideo();
+        if (!enabled) {
+            detachThumbnails();
+        } else if (target != null) {
+            thumbnailStartup.primaryStarted(SystemClock.uptimeMillis());
+            if ("receiving".equals(primaryState)) thumbnailStartup.primaryReady();
+            else if ("trust_failed".equals(primaryState) ||
+                    "authentication_failed".equals(primaryState)) thumbnailStartup.primaryRejected();
+        }
+        // The primary video and its authenticated transport do not change when
+        // the user toggles preview panes.
         reconcile();
     }
 
@@ -252,9 +262,13 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
 
     private void detachVideo() {
         main.removeCallbacks(retryLease);
+        detachThumbnails();
+        detachPrimary();
+    }
+
+    private void detachThumbnails() {
         for (Thumbnail thumb : thumbnails.values()) thumb.detach();
         thumbnails.clear();
-        detachPrimary();
         refreshFeedTiles();
     }
 
@@ -271,6 +285,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
     private void stopAttempt() {
         ViewerSession old = session;
         session = null;
+        primaryState = "connecting";
         if (cover != null) cover.setVisibility(View.VISIBLE);
         if (target != null) target.detach();
         target = null;
@@ -318,6 +333,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
             @Override public void onState(String state, String feed) {
                 runOnUiThread(() -> {
                     if (target != current) return;
+                    primaryState = state;
                     cover.setVisibility("receiving".equals(state) ? View.INVISIBLE : View.VISIBLE);
                     switch (state) {
                         case "receiving":
