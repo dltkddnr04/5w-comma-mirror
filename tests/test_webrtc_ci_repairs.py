@@ -1,5 +1,8 @@
 from pathlib import Path
 import re
+import os
+from tempfile import TemporaryDirectory
+import subprocess
 import unittest
 
 
@@ -25,6 +28,29 @@ class WebRtcCiRepairTests(unittest.TestCase):
                 self.assertIn("packages:", block)
         self.assertIn("ndk;25.2.9519653", workflow)
         self.assertIn('--apkanalyzer "$(command -v apkanalyzer)"', workflow)
+
+    def test_linux_uses_bash_for_bash_only_discovery_rehearsal(self):
+        workflow = JNI_WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("run: bash android/host-tests/run-discovery-test.sh", workflow)
+        self.assertNotIn("run: sh android/host-tests/run-discovery-test.sh", workflow)
+        self.assertIn("JNI SDK preflight:", workflow)
+
+    def test_jni_script_parses_both_valid_abis_before_toolchain_preflight(self):
+        script = ROOT / "scripts/ci_build_webrtc_jni_validation.sh"
+        with TemporaryDirectory() as directory:
+            env = {**os.environ, "ANDROID_SDK_ROOT": directory}
+            for abi in ("x86", "armeabi-v7a"):
+                result = subprocess.run(
+                    ["bash", str(script), abi, f"{directory}/work", f"{directory}/out"],
+                    capture_output=True, text=True, env=env, check=False,
+                )
+                self.assertEqual(result.returncode, 2)
+                self.assertNotIn("Unsupported JNI validation ABI", result.stderr)
+                self.assertTrue(
+                    "Linux x86_64 runner required" in result.stderr
+                    or "Expected Android NDK revision" in result.stderr,
+                    result.stderr,
+                )
 
     def test_api19_compile_jar_is_from_versioned_aosp_and_sha256_pinned(self):
         workflow = JNI_WORKFLOW.read_text(encoding="utf-8")

@@ -59,7 +59,13 @@ jobs:
         with:
           packages: 'platforms;android-35 build-tools;35.0.0 ndk;25.2.9519653'
       - name: Build, audit and stage unsigned diagnostic
+        shell: bash
         run: |
+          set -euo pipefail
+          command -v bash
+          test -x "$ANDROID_SDK_ROOT/build-tools/35.0.0/aapt2"
+          test -x "$ANDROID_SDK_ROOT/ndk/25.2.9519653/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          printf 'JNI SDK preflight: ABI=%s kernel=%s arch=%s\n' "$ABI" "$(uname -s)" "$(uname -m)"
           bash scripts/ci_build_webrtc_jni_validation.sh "$ABI" \
             "$RUNNER_TEMP/comma-jni-work" "$RUNNER_TEMP/comma-jni-artifact"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -112,7 +118,7 @@ jobs:
           install -m 0644 "$android_jar" "$RUNNER_TEMP/platform19/android-19/android.jar"
           test -s "$RUNNER_TEMP/platform19/android-19/android.jar"
       - name: Legacy JPEG discovery contract
-        run: sh android/host-tests/run-discovery-test.sh
+        run: bash android/host-tests/run-discovery-test.sh
       - name: CI repair regression contracts
         run: python3 -m unittest tests.test_webrtc_ci_repairs -v
       - name: Require lifecycle and decoded H.264 pixel evidence

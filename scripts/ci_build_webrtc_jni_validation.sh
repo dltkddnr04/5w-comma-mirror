@@ -1,18 +1,33 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
+trap 'status=$?; printf "JNI validation failed at line %s with exit %s\n" "$LINENO" "$status" >&2; exit "$status"' ERR
 repo="$(cd "$(dirname "$0")/.." && pwd)"
-abi="${1:?Usage: $0 {x86|armeabi-v7a} WORK_DIRECTORY NEW_OUTPUT_DIRECTORY}"
-work="${2:?Pass a writable work directory}"
-output="${3:?Pass a new output directory}"
+if [[ $# -ne 3 ]]; then
+    printf 'Usage: %s ABI WORK_DIRECTORY NEW_OUTPUT_DIRECTORY (ABI: x86 or armeabi-v7a)\n' "$0" >&2
+    exit 2
+fi
+abi="$1"
+work="$2"
+output="$3"
 case "$abi" in
     x86) openssl_target=android-x86 ;;
     armeabi-v7a) openssl_target=android-arm ;;
-    *) exit 2 ;;
+    *) printf "Unsupported JNI validation ABI: %s\n" "$abi" >&2; exit 2 ;;
 esac
-[[ "$(uname -sm)" == "Linux x86_64" ]] || { echo "Linux x86_64 runner required" >&2; exit 2; }
+kernel="$(uname -s)"
+machine="$(uname -m)"
+[[ "$kernel" == "Linux" && "$machine" == "x86_64" ]] || {
+    printf 'Linux x86_64 runner required (got %s %s)\n' "$kernel" "$machine" >&2
+    exit 2
+}
 sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:?Android SDK required}}"
 ndk="$sdk/ndk/25.2.9519653"
-grep -Eq '^Pkg\.Revision[[:space:]]*=[[:space:]]*25\.2\.9519653[[:space:]]*$' "$ndk/source.properties"
+if [[ ! -r "$ndk/source.properties" ]] ||
+    ! grep -Eq '^Pkg\.Revision[[:space:]]*=[[:space:]]*25\.2\.9519653[[:space:]]*$' "$ndk/source.properties"; then
+    printf 'Expected Android NDK revision 25.2.9519653 in %s/source.properties\n' "$ndk" >&2
+    exit 2
+fi
+printf 'Building JNI diagnostic ABI=%s with Android NDK 25.2.9519653\n' "$abi"
 mkdir -p "$work"
 work="$(cd "$work" && pwd)"
 sources="$work/libdatachannel"
