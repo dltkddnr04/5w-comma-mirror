@@ -247,7 +247,11 @@ class SyntheticFrameTests(unittest.TestCase):
     def test_diagnostics_publish_is_bounded_and_uses_publisher_route(self):
         with patch.object(capture_hook, "_request", return_value=(204, b"")) as request, \
              patch.object(capture_hook, "_last_diagnostic_time", 0.0):
-            capture_hook._publish_diagnostics(time.monotonic())
+            interval = capture_hook._DIAGNOSTIC_INTERVAL_SECONDS
+            capture_hook._publish_diagnostics(interval / 2)
+            request.assert_not_called()
+            capture_hook._publish_diagnostics(interval)
+            request.assert_called_once()
         args, kwargs = request.call_args
         self.assertEqual(args, ("/v1/capture/diagnostics",))
         self.assertEqual(kwargs["method"], "POST")
