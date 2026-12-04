@@ -29,12 +29,16 @@ const profile = await fs.mkdtemp(path.join(os.tmpdir(), '5w-webrtc-chrome-'));
 const proc = spawn(chrome, [
   '--headless=new', '--no-first-run', '--no-default-browser-check',
   '--disable-background-networking', '--disable-component-update', '--disable-sync',
-  '--disable-extensions', '--remote-debugging-port=0', `--user-data-dir=${profile}`, url,
+  '--disable-extensions', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
+  ...(process.platform === 'linux' ? ['--disable-dev-shm-usage'] : []),
+  `--user-data-dir=${profile}`, url,
 ], { stdio: ['ignore', 'ignore', 'pipe'] });
 
 let stderr = '';
+let spawnError;
+proc.on('error', error => { spawnError = error; });
 proc.stderr.setEncoding('utf8');
-proc.stderr.on('data', chunk => { stderr += chunk; });
+proc.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-8192); });
 let ws;
 let nextId = 0;
 const pending = new Map();
@@ -44,11 +48,24 @@ function command(method, params = {}) {
   return new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
 }
 async function waitForDebugger() {
-  const deadline = Date.now() + 10000;
+  const deadline = Date.now() + 30000;
   while (Date.now() < deadline) {
-    const match = stderr.match(/DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\/[^\s]+)/);
-    if (match) return match[1];
-    if (proc.exitCode !== null) throw new Error(`Chrome exited with ${proc.exitCode}: ${stderr}`);
+    if (spawnError) throw spawnError;
+    if (proc.exitCode !== null || proc.signalCode !== null) {
+      throw new Error(`Chrome exited with ${proc.exitCode ?? proc.signalCode}: ${stderr}`);
+    }
+    // Chrome writes the port to its fresh private profile; Linux stderr may
+    // contain only DBus warnings, even when its debugger is ready.
+    try {
+      const active = await fs.readFile(path.join(profile, 'DevToolsActivePort'), 'utf8');
+      const [port, endpoint] = active.trim().split(/\r?\n/);
+      if (/^[0-9]{1,5}$/.test(port) && Number(port) >= 1 && Number(port) <= 65535 &&
+          /^\/devtools\/browser\/[0-9a-zA-Z-]+$/.test(endpoint)) {
+        return `ws://127.0.0.1:${port}${endpoint}`;
+      }
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
     await new Promise(resolve => setTimeout(resolve, 100));
   }
   throw new Error(`Chrome DevTools endpoint timed out: ${stderr}`);

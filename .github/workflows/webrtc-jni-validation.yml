@@ -57,10 +57,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends cmake ninja-build build-essential perl ffmpeg zip
       - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4, cmdline-tools 22.0
         with:
-          packages: |
-            platforms;android-35
-            build-tools;35.0.0
-            ndk;25.2.9519653
+          packages: 'platforms;android-35 build-tools;35.0.0 ndk;25.2.9519653'
       - name: Build, audit and stage unsigned diagnostic
         run: |
           bash scripts/ci_build_webrtc_jni_validation.sh "$ABI" \
@@ -99,9 +96,7 @@ jobs:
           ffmpeg -hide_banner -encoders | grep -E '^[[:space:]]*[A-Z.]{6}[[:space:]]+libx264([[:space:]]|$)'
       - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4, cmdline-tools 22.0
         with:
-          packages: |
-            platforms;android-35
-            build-tools;35.0.0
+          packages: 'platforms;android-35 build-tools;35.0.0'
       - name: Fetch pinned official Android 19 compile API
         run: |
           set -euo pipefail
@@ -175,9 +170,7 @@ jobs:
           java-version: '17.0.17+10'
       - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4, cmdline-tools 22.0
         with:
-          packages: |
-            platforms;android-35
-            build-tools;35.0.0
+          packages: 'platforms;android-35 build-tools;35.0.0'
       - name: Verify source evidence and build isolated unsigned product APK
         run: |
           set -euo pipefail
@@ -207,7 +200,7 @@ jobs:
             --version-code "$PRODUCT_VERSION_CODE" \
             --abi "$ABI" \
             --aapt2 "$ANDROID_SDK_ROOT/build-tools/35.0.0/aapt2" \
-            --apkanalyzer "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/apkanalyzer"
+            --apkanalyzer "$(command -v apkanalyzer)"
           python3 -m unittest tests.test_webrtc_product_candidate_intake -v
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

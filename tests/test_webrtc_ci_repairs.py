@@ -13,8 +13,8 @@ class WebRtcCiRepairTests(unittest.TestCase):
         workflow = JNI_WORKFLOW.read_text(encoding="utf-8")
         setup = "android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd"
         self.assertEqual(workflow.count(setup), 3)
-        self.assertGreaterEqual(workflow.count("          packages: |"), 3)
-        self.assertIn("            ndk;25.2.9519653", workflow)
+        self.assertEqual(workflow.count("          packages: 'platforms;android-35 build-tools;35.0.0"), 3)
+        self.assertIn("build-tools;35.0.0 ndk;25.2.9519653'", workflow)
         for job_name in ("diagnostic", "host-acceptance", "product-candidate"):
             start = workflow.index(f"  {job_name}:")
             end_match = re.search(r"(?m)^  [a-z][a-z-]+:", workflow[start + 1:])
@@ -24,7 +24,7 @@ class WebRtcCiRepairTests(unittest.TestCase):
                 self.assertIn(setup, block)
                 self.assertIn("packages:", block)
         self.assertIn("ndk;25.2.9519653", workflow)
-        self.assertIn("cmdline-tools/latest/bin/apkanalyzer", workflow)
+        self.assertIn('--apkanalyzer "$(command -v apkanalyzer)"', workflow)
 
     def test_api19_compile_jar_is_from_versioned_aosp_and_sha256_pinned(self):
         workflow = JNI_WORKFLOW.read_text(encoding="utf-8")
