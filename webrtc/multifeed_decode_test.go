@@ -2,12 +2,14 @@ package webrtcmirror
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -140,6 +142,69 @@ func TestThreePublicFeedsRouteAndDecodeDistinctH264Pixels(t *testing.T) {
 	if _, requested := tracks["driver"]; requested {
 		t.Fatal("Driver track was not requested or authorized")
 	}
+	// Publish each framed capture through CMIP and read its RTP marker before
+	// submitting another frame. This catches a one-frame timing dependency.
+	var captureToRTP []time.Duration
+	sequences := make(map[string]uint64)
+	var timedFrames []struct {
+		feed string
+		rtpFrame
+	}
+	capture := func(feed, epoch string, stamp time.Duration) uint32 {
+		t.Helper()
+		unit := colorAccessUnit(t, feed, fixtures[colors[feed].name], 1)
+		var feedID, profile byte
+		if feed == "wide" {
+			feedID, profile = 1, 1
+		}
+		sequences[feed]++
+		capturedAt := time.Now() // synthetic encoded capture made available to CMIP now
+		record := encodeFixtureEnvelope(1, feedID, profile, 0, epoch, unit.Config, unit.Payload, uint64(stamp))
+		binary.BigEndian.PutUint64(record[12:20], sequences[feed])
+		envelope, err := ReadSourceEnvelope(bytes.NewReader(record))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := broker.PublishEnvelope(envelope); err != nil {
+			t.Fatal(err)
+		}
+		frame, err := readRTPFrame(tracks[feed], time.Second)
+		received := time.Now()
+		if err != nil {
+			t.Fatalf("%s %s: %v", feed, epoch, err)
+		}
+		captureToRTP = append(captureToRTP, received.Sub(capturedAt))
+		timedFrames = append(timedFrames, struct {
+			feed string
+			rtpFrame
+		}{feed, frame})
+		return frame.timestamp
+	}
+	ui0 := capture("ui", "ui-clock-a", time.Second)
+	wide0 := capture("wide", "wide-clock-a", 10*time.Second)
+	ui1 := capture("ui", "ui-clock-a", time.Second+37*time.Millisecond)
+	wide1 := capture("wide", "wide-clock-a", 10*time.Second+117*time.Millisecond)
+	ui2 := capture("ui", "ui-clock-a", time.Second+128*time.Millisecond)
+	ui3 := capture("ui", "ui-clock-b", 4*time.Millisecond)
+	ui4 := capture("ui", "ui-clock-b", 72*time.Millisecond)
+	wide2 := capture("wide", "wide-clock-a", 10*time.Second+209*time.Millisecond)
+	for _, check := range []struct{ actual, expected uint32 }{
+		{ui1 - ui0, 3330}, {ui2 - ui1, 8190}, {ui3 - ui2, 4500}, {ui4 - ui3, 6120},
+		{wide1 - wide0, 10530}, {wide2 - wide1, 8280},
+	} {
+		if check.actual != check.expected {
+			t.Fatalf("received RTP timestamp delta %d, expected %d", check.actual, check.expected)
+		}
+	}
+	for _, frame := range timedFrames {
+		got, err := decodeAnnexB(ffmpeg, frame.annexB)
+		if err != nil || !closeRGB(got, colors[frame.feed].rgb, 40) {
+			t.Fatalf("%s timestamped frame RGB=%v: %v", frame.feed, got, err)
+		}
+	}
+	sort.Slice(captureToRTP, func(i, j int) bool { return captureToRTP[i] < captureToRTP[j] })
+	fmt.Printf("CAPTURE_CLOCK_RTP_PASS samples=%d encoded_capture_to_rtp_min=%s median=%s max=%s\n",
+		len(captureToRTP), captureToRTP[0], (captureToRTP[3]+captureToRTP[4])/2, captureToRTP[len(captureToRTP)-1])
 	fmt.Println("THREE_FEED_H264_DECODE_PASS ui=red wide=green narrow=blue switch=verified driver=denied")
 }
 
@@ -152,6 +217,13 @@ func makeColorH264(ffmpeg, color string) ([]byte, error) {
 }
 
 func publishH264Frame(t *testing.T, broker *Broker, feed string, stream []byte, sequence uint64) {
+	t.Helper()
+	if err := broker.Publish(colorAccessUnit(t, feed, stream, sequence)); err != nil {
+		t.Fatalf("publish %s access unit: %v", feed, err)
+	}
+}
+
+func colorAccessUnit(t *testing.T, feed string, stream []byte, sequence uint64) AccessUnit {
 	t.Helper()
 	nals, err := parseAnnexB(stream)
 	if err != nil {
@@ -169,10 +241,8 @@ func publishH264Frame(t *testing.T, broker *Broker, feed string, stream []byte, 
 			payload = append(payload, nal...)
 		}
 	}
-	if err = broker.Publish(AccessUnit{Feed: feed, Profile: profileFor(feed), Sequence: sequence,
-		Timestamp: time.Duration(sequence) * time.Second, Config: config, Payload: payload, Keyframe: true}); err != nil {
-		t.Fatalf("publish %s access unit: %v", feed, err)
-	}
+	return AccessUnit{Feed: feed, Profile: profileFor(feed), Sequence: sequence,
+		Timestamp: time.Duration(sequence) * time.Second, Config: config, Payload: payload, Keyframe: true}
 }
 
 func profileFor(feed string) Profile {
@@ -192,29 +262,52 @@ func receiveAndDecode(t *testing.T, ffmpeg string, track *webrtc.TrackRemote) [3
 }
 
 func receiveAndDecodeBounded(ffmpeg string, track *webrtc.TrackRemote, timeout time.Duration) ([3]byte, error) {
-	var rgb [3]byte
-	if err := track.SetReadDeadline(time.Now().Add(timeout)); err != nil {
-		return rgb, err
+	frame, err := readRTPFrame(track, timeout)
+	if err != nil {
+		return [3]byte{}, err
 	}
-	var annexB []byte
+	return decodeAnnexB(ffmpeg, frame.annexB)
+}
+
+type rtpFrame struct {
+	annexB    []byte
+	timestamp uint32
+}
+
+func readRTPFrame(track *webrtc.TrackRemote, timeout time.Duration) (rtpFrame, error) {
+	var frame rtpFrame
+	if err := track.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+		return frame, err
+	}
 	depacketizer := &codecs.H264Packet{}
+	first := true
 	for {
 		packet, _, err := track.ReadRTP()
 		if err != nil {
-			return rgb, err
+			return frame, err
+		}
+		if first {
+			frame.timestamp = packet.Timestamp
+			first = false
+		} else if frame.timestamp != packet.Timestamp {
+			return frame, fmt.Errorf("RTP timestamp changed within an access unit")
 		}
 		nal, err := depacketizer.Unmarshal(packet.Payload)
 		if err != nil {
-			return rgb, err
+			return frame, err
 		}
 		if len(nal) > 0 {
-			annexB = append(annexB, 0, 0, 0, 1)
-			annexB = append(annexB, nal...)
+			frame.annexB = append(frame.annexB, 0, 0, 0, 1)
+			frame.annexB = append(frame.annexB, nal...)
 		}
 		if packet.Marker {
-			break
+			return frame, nil
 		}
 	}
+}
+
+func decodeAnnexB(ffmpeg string, annexB []byte) ([3]byte, error) {
+	var rgb [3]byte
 	decoder := exec.Command(ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "h264", "-i", "pipe:0",
 		"-frames:v", "1", "-vf", "crop=iw/2:ih/2:iw/4:ih/4", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1")
 	decoder.Stdin = bytes.NewReader(annexB)

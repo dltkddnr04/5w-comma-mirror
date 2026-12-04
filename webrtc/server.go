@@ -53,6 +53,7 @@ type AccessUnit struct {
 	Payload     []byte // one H.264 access unit
 	Keyframe    bool   // metadata hint; IDR is independently parsed
 	DriverGrant DriverGrant
+	queuedAt    time.Time
 }
 
 type requestFeed struct {
@@ -78,7 +79,10 @@ type Subscription struct {
 	decodable      bool
 	sourceEpoch    string
 	sourceClock    string
-	lastCapturedNS uint64
+	lastCapturedNS time.Duration
+	sourceAnchor   time.Duration
+	arrivalAnchor  time.Time
+	pendingEpoch   string
 	seenEpochs     map[string]struct{}
 	closed         bool // protected by broker.mu
 	grant          DriverGrant
@@ -201,8 +205,9 @@ func (b *Broker) Publish(unit AccessUnit) error {
 	if !validProfile(unit.Profile) {
 		return errors.New("invalid feed profile")
 	}
-	if unit.SourceEpoch != "" && unit.ClockDomain != string(ClockMonotonic) && unit.ClockDomain != string(ClockBoottime) {
-		return errors.New("invalid source clock domain")
+	if unit.SourceEpoch != "" && (unit.Timestamp <= 0 ||
+		(unit.ClockDomain != string(ClockMonotonic) && unit.ClockDomain != string(ClockBoottime))) {
+		return errors.New("invalid capture timestamp or source clock domain")
 	}
 	if len(unit.Config) == 0 || len(unit.Config) > maxCodecConfigBytes {
 		return errors.New("codec config is empty or exceeds 64 KiB")
@@ -224,6 +229,7 @@ func (b *Broker) Publish(unit AccessUnit) error {
 	}
 	unit.Config = append([]byte(nil), unit.Config...)
 	unit.Payload = append([]byte(nil), unit.Payload...)
+	unit.queuedAt = time.Now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {
@@ -245,36 +251,27 @@ func (b *Broker) Publish(unit AccessUnit) error {
 		purged:
 			continue
 		}
-		if unit.SourceEpoch != "" && sub.sourceEpoch == unit.SourceEpoch && sub.sourceClock != unit.ClockDomain {
+		if sub.pendingEpoch != "" && unit.SourceEpoch != sub.pendingEpoch {
+			continue
+		}
+		if unit.SourceEpoch == "" && sub.sourceEpoch != "" {
 			continue
 		}
 		if unit.SourceEpoch != "" && sub.sourceEpoch != unit.SourceEpoch {
-			if _, replay := sub.seenEpochs[unit.SourceEpoch]; replay {
-				continue
-			}
-			if len(sub.seenEpochs) >= 8 {
+			if _, replay := sub.seenEpochs[unit.SourceEpoch]; replay || len(sub.seenEpochs) >= 8 {
 				continue
 			}
 			sub.sourceEpoch = unit.SourceEpoch
 			sub.sourceClock = unit.ClockDomain
 			sub.lastCapturedNS = 0
-			sub.decodable = false
-			for {
-				select {
-				case <-sub.queue:
-				default:
-					goto epochDrained
-				}
-			}
-		epochDrained:
+			sub.resetDecoder()
 			sub.seenEpochs[unit.SourceEpoch] = struct{}{}
 		}
-		if unit.SourceEpoch != "" {
-			captured := uint64(unit.Timestamp)
-			if captured < sub.lastCapturedNS {
-				continue
-			}
-			sub.lastCapturedNS = captured
+		if unit.SourceEpoch != "" && (sub.sourceClock != unit.ClockDomain ||
+			(sub.lastCapturedNS != 0 && (unit.Timestamp <= sub.lastCapturedNS ||
+				!captureClockInWindow(unit.Timestamp-sub.sourceAnchor, unit.queuedAt.Sub(sub.arrivalAnchor))))) {
+			sub.resetDecoder()
+			continue
 		}
 		if !sub.decodable {
 			if !idr {
@@ -282,6 +279,13 @@ func (b *Broker) Publish(unit AccessUnit) error {
 			}
 			sub.decodable = true
 		}
+		if unit.SourceEpoch != "" {
+			if sub.lastCapturedNS == 0 {
+				sub.sourceAnchor, sub.arrivalAnchor = unit.Timestamp, unit.queuedAt
+			}
+			sub.lastCapturedNS = unit.Timestamp
+		}
+		sub.pendingEpoch = ""
 		copyUnit := unit
 		select {
 		case sub.queue <- copyUnit:
@@ -328,6 +332,19 @@ func (b *Broker) Close() {
 	}
 }
 
+// resetDecoder runs under the broker lock and drops pending media that could
+// depend on a picture we rejected.
+func (s *Subscription) resetDecoder() {
+	s.decodable = false
+	for {
+		select {
+		case <-s.queue:
+		default:
+			return
+		}
+	}
+}
+
 func (b *Broker) Discontinue(feed string, profile Profile, epoch string) error {
 	if !validFeed(feed) || !validProfile(profile) || epoch == "" {
 		return errors.New("invalid discontinuity metadata")
@@ -341,16 +358,11 @@ func (b *Broker) Discontinue(feed string, profile Profile, epoch string) error {
 		if sub.profile != profile {
 			continue
 		}
-		sub.decodable = false
-		sub.sourceEpoch = epoch
-		for {
-			select {
-			case <-sub.queue:
-			default:
-				goto drainedDiscontinuity
-			}
+		if _, replay := sub.seenEpochs[epoch]; replay && epoch != sub.sourceEpoch {
+			continue
 		}
-	drainedDiscontinuity:
+		sub.pendingEpoch = epoch
+		sub.resetDecoder()
 	}
 	return nil
 }
@@ -569,7 +581,7 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "source unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		track, e := webrtc.NewTrackLocalStaticSample(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"}, f.ID, "comma-mirror")
+		track, e := newVideoRTPTrack(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: videoRTPClock, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"}, f.ID)
 		if e != nil {
 			sub.Close()
 			cleanupPrepared()
@@ -741,7 +753,7 @@ type peerFeed struct {
 	request requestFeed
 	sub     *Subscription
 	sender  *webrtc.RTPSender
-	track   *webrtc.TrackLocalStaticSample
+	track   webrtc.TrackLocal
 	grant   DriverGrant
 	sendMu  sync.RWMutex
 	write   func(media.Sample) error
@@ -782,9 +794,6 @@ func (p *peerSession) startFeedWorkers(feeds []*peerFeed) error {
 			return errors.New("peer closed during feed setup")
 		default:
 		}
-		if feed.write == nil {
-			feed.write = feed.track.WriteSample
-		}
 		if err := feed.sub.startWorkers(2, func() {
 			feed.sendMu.Lock()
 			defer feed.sendMu.Unlock()
@@ -818,10 +827,7 @@ func (p *peerSession) pump(feed *peerFeed) {
 			if unit.Feed != feed.request.ID || unit.Profile != feed.request.Profile {
 				continue
 			}
-			duration := time.Second / 20
-			if feed.request.Profile == Secondary {
-				duration = time.Second / 5
-			}
+			duration := nominalFrameInterval(feed.request.Profile)
 			if err := p.sendAccessUnit(feed, unit, duration); err != nil {
 				if feed.request.ID == "driver" && unit.DriverGrant == feed.grant {
 					go p.revokeDriver(feed.grant)
@@ -839,7 +845,6 @@ func (p *peerSession) sendAccessUnit(feed *peerFeed, unit AccessUnit, duration t
 	if feed.request.ID == "driver" && unit.DriverGrant != feed.grant {
 		return errors.New("driver access unit grant mismatch")
 	}
-	sample := media.Sample{Data: toAnnexB(unit), Duration: duration}
 	writeActive := func() error {
 		feed.sendMu.RLock()
 		defer feed.sendMu.RUnlock()
@@ -849,18 +854,18 @@ func (p *peerSession) sendAccessUnit(feed *peerFeed, unit AccessUnit, duration t
 		case <-feed.sub.Done():
 			return errors.New("feed closed")
 		default:
-			return feed.writeSample(sample)
+			return feed.writeUnit(unit, duration)
 		}
 	}
 	if feed.request.ID != "driver" {
 		return writeActive()
 	}
 	return p.server.gate.withValid(feed.grant, func() error {
-		return writeActiveWithSessionState(p, feed, sample)
+		return writeActiveWithSessionState(p, feed, unit, duration)
 	})
 }
 
-func writeActiveWithSessionState(p *peerSession, feed *peerFeed, sample media.Sample) error {
+func writeActiveWithSessionState(p *peerSession, feed *peerFeed, unit AccessUnit, duration time.Duration) error {
 	feed.sendMu.RLock()
 	defer feed.sendMu.RUnlock()
 	select {
@@ -875,14 +880,17 @@ func writeActiveWithSessionState(p *peerSession, feed *peerFeed, sample media.Sa
 	if p.driverGrant == nil || *p.driverGrant != feed.grant || p.feeds["driver"] != feed {
 		return errors.New("driver feed grant no longer active")
 	}
-	return feed.writeSample(sample)
+	return feed.writeUnit(unit, duration)
 }
 
-func (f *peerFeed) writeSample(sample media.Sample) error {
+func (f *peerFeed) writeUnit(unit AccessUnit, duration time.Duration) error {
 	if f.write != nil {
-		return f.write(sample)
+		return f.write(media.Sample{Data: toAnnexB(unit), Duration: duration})
 	}
-	return f.track.WriteSample(sample)
+	if track, ok := f.track.(*videoRTPTrack); ok {
+		return track.writeUnit(unit)
+	}
+	return errors.New("peer has no RTP writer")
 }
 
 func toAnnexB(unit AccessUnit) []byte {

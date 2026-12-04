@@ -27,6 +27,29 @@ receiver are required for a product candidate. See
 [Android WebRTC feasibility](../docs/android-webrtc.md) and
 [validation gates](../docs/validation.md).
 
+## Capture-clock RTP timestamps
+
+For versioned CMIP media, each peer track maps capture timestamps from its
+feed, profile, source epoch and clock domain to a 90 kHz RTP offset. The
+offset is applied to the current packet fragments. It uses the capture clock's
+elapsed time without retaining a frame to calculate the next interval.
+Track identity, the random RTP origin and sequence, and negotiated payload type
+and SSRC remain independent of capture clock resets. A new epoch or a valid gap
+over one second restarts at an IDR, one nominal profile interval after the
+last transmitted timestamp. Unstamped development fixtures use nominal pacing.
+
+The subscriber discards queued media after 250 ms. It rejects clock jumps when
+capture and broker arrival deltas differ by more than 400 ms, and resumes with
+an eligible IDR. This relative bound cannot establish the absolute capture age
+of a new epoch's first frame. The production dispatcher checks that age before
+publishing using the source frame's declared clock.
+
+`go test -mod=readonly -run TestThreePublicFeedsRouteAndDecodeDistinctH264Pixels -v .`
+prints `CAPTURE_CLOCK_RTP_PASS` when decoded tracks preserve unequal capture
+intervals and independent epoch transitions. Its local timing sample spans
+synthetic encoded input handoff, CMIP framing and parsing, and receipt of the
+RTP marker. It excludes capture, encoding, decoding, and display time.
+
 ## Supervised sender integration
 
 The integration publisher is built separately from `annexb-dev`. It accepts
