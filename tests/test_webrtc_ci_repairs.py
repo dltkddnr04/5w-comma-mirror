@@ -133,11 +133,24 @@ class WebRtcCiRepairTests(unittest.TestCase):
         self.assertIn("LAN_BROWSER_DIAGNOSTIC ui_playback", browser)
         playback_diagnostic = browser[browser.index("async function lanPlaybackSnapshot()"):
                                       browser.index("async function testLANViewer()")]
-        for field in ("sameOrigin", "connectionState", "iceConnectionState", "videoWidth", "totalVideoFrames"):
+        for field in (
+            "sameOrigin", "connectionState", "iceConnectionState", "answerVideo",
+            "direction", "msid", "trackEvents", "expectedTransceiver", "expectedReceiver",
+            "receiverTrack", "trackIdMatchesFeed", "inboundVideo", "packetsReceived",
+            "framesReceived", "framesDecoded", "videoWidth", "totalVideoFrames",
+        ):
             self.assertIn(field, playback_diagnostic)
         self.assertNotIn("Authorization", playback_diagnostic)
         self.assertNotIn("localDescription", playback_diagnostic)
         self.assertNotIn("192.168.", playback_diagnostic)
+        observation_hooks = browser[browser.index("lanPhase('install browser observation hooks')"):
+                                    browser.index("if (lan) {", browser.index("lanPhase('install browser observation hooks')"))]
+        for field in (
+            "item.localDescription?.sdp === request.offer?.sdp", "pc.__mirrorExpectedTransceiver",
+            "event.receiver === expected?.receiver", "event.track === expected?.receiver?.track",
+            "event.track.id === pc.__mirrorRequestFeed",
+        ):
+            self.assertIn(field, observation_hooks)
         self.assertGreater(browser.index("LAN_BROWSER_RTP_PIXELS_AUTH_PASS"),
                            browser.index("LAN_BROWSER_PHASE disconnect and clear viewer state"))
         nss_receipt_pattern = r"^LAN_BROWSER_NSS_FAILURE [a-z_]+ ([a-z_]+|timeout|exit_[0-9]+)$"

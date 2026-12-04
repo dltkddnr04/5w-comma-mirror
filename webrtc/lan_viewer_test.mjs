@@ -32,6 +32,9 @@ class Element {
 const ids = ['status', 'access-code', 'connect', 'disconnect', 'previews', 'stage', 'tiles', 'fullscreen'];
 const elements = Object.fromEntries(ids.map(id => [id, new Element()]));
 const peers = [];
+let answerFeedOverride = null;
+let answerMIDOverride = null;
+let answerDirectionOverride = null;
 class Peer {
   constructor(config) {
     assert.equal(config.iceServers.length, 0);
@@ -41,21 +44,30 @@ class Peer {
   addTransceiver(kind, {direction}) {
     assert.equal(kind, 'video');
     assert.equal(direction, 'recvonly');
-    this.transceiver = {};
+    const track = {id: `browser-track-${peers.length}`, kind: 'video'};
+    this.transceiver = {mid: null, receiver: {track}};
     return this.transceiver;
   }
   async createOffer() { return {type: 'offer', sdp: 'synthetic'}; }
-  async setLocalDescription(description) { this.localDescription = description; }
-  async setRemoteDescription(answer) { this.answer = answer; }
+  async setLocalDescription(description) {
+    this.localDescription = description;
+    this.transceiver.mid = '0';
+  }
+  async setRemoteDescription(answer) {
+    this.answer = answer;
+    this.connectionState = 'connected';
+    this.onconnectionstatechange?.();
+  }
   close() {
     this.connectionState = 'closed';
     this.onconnectionstatechange?.();
   }
   addEventListener() {}
   removeEventListener() {}
-  frame(feed, video) {
-    this.ontrack({transceiver: this.transceiver, track: {id: feed, kind: 'video'}});
-    video.nextFrame();
+  frame(video, overrides = {}) {
+    this.ontrack({transceiver: this.transceiver, receiver: this.transceiver.receiver,
+      track: this.transceiver.receiver.track, ...overrides});
+    video.nextFrame?.();
   }
 }
 
@@ -88,7 +100,16 @@ const context = createContext({
     if (options.headers.Authorization !== 'Bearer ' + token('a')) {
       return {ok: false, status: 401};
     }
-    return new Response('{"answer":{"type":"answer","sdp":"synthetic"}}',
+    const requestedFeed = body.feeds[0].id;
+    const answerFeed = answerFeedOverride || requestedFeed;
+    const answerMID = answerMIDOverride || '0';
+    const answerDirection = answerDirectionOverride || 'sendonly';
+    answerFeedOverride = null;
+    answerMIDOverride = null;
+    answerDirectionOverride = null;
+    const sdp = 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=mid:' + answerMID +
+      '\r\na=' + answerDirection + '\r\na=msid:comma-mirror ' + answerFeed + '\r\n';
+    return new Response(JSON.stringify({answer: {type: 'answer', sdp}}),
       {headers: {'Content-Type': 'application/json'}});
   },
 });
@@ -116,21 +137,23 @@ enter(token('a'));
 await settle();
 assert.deepEqual(offers.at(-1), {id: 'ui', profile: 'primary'});
 const uiPeer = peers.at(-1);
-uiPeer.frame('ui', video('ui'));
+assert.equal(uiPeer.answer.type, 'answer');
+assert.notEqual(uiPeer.transceiver.receiver.track.id, 'ui');
+uiPeer.frame(video('ui'));
 assert(cell('ui').classList.contains('live'));
 elements.previews.checked = true;
 elements.previews.listeners.change();
 await settle();
 assert.deepEqual(offers.slice(-2), [{id: 'wide', profile: 'secondary'}, {id: 'narrow', profile: 'secondary'}]);
 const narrow = peers.at(-1);
-narrow.frame('narrow', video('narrow'));
+narrow.frame(video('narrow'));
 const narrowMedia = video('narrow').srcObject;
 cell('wide').click();
 await settle();
 assert.equal(video('narrow').srcObject, narrowMedia);
 assert.equal(uiPeer.connectionState, 'closed');
 const wide = peers.at(-1);
-wide.frame('wide', video('wide'));
+wide.frame(video('wide'));
 assert(cell('wide').classList.contains('live'));
 tick(1500);
 assert.match(elements.status.textContent, /waiting for fresh frames/);
@@ -147,4 +170,61 @@ elements.disconnect.click();
 assert(peers.every(peer => peer.connectionState === 'closed'));
 assert.equal(timers.size, 0);
 assert.equal(elements['access-code'].value, '');
+
+// An authenticated answer must bind this peer's single m-line to the
+// requested feed. A different MSID is rejected before remote-description use.
+elements.previews.checked = false;
+cell('ui').click();
+answerFeedOverride = 'narrow';
+enter(token('a'));
+await settle();
+const crossFeedPeer = peers.at(-1);
+assert.equal(crossFeedPeer.answer, undefined);
+assert.equal(crossFeedPeer.connectionState, 'closed');
+assert.match(elements.status.textContent, /identity could not be verified/);
+assert.equal(video('ui').srcObject, null);
+
+// A stale peer event and a track event from an unexpected transceiver cannot
+// attach media to the currently selected feed.
+elements.disconnect.click();
+enter(token('a'));
+await settle();
+const activePeer = peers.at(-1);
+const activeVideo = video('ui');
+crossFeedPeer.frame(activeVideo);
+assert.equal(activeVideo.srcObject, null);
+activePeer.frame(activeVideo, {transceiver: {mid: '1', receiver: activePeer.transceiver.receiver}});
+assert.equal(activeVideo.srcObject, null);
+assert.equal(activePeer.connectionState, 'closed');
+assert.match(elements.status.textContent, /Unexpected video track rejected/);
+
+elements.disconnect.click();
+enter(token('a'));
+await settle();
+const receiverMismatchPeer = peers.at(-1);
+const receiverMismatchVideo = video('ui');
+const foreignReceiverTrack = {id: 'unmatched-browser-track', kind: 'video'};
+receiverMismatchPeer.frame(receiverMismatchVideo, {
+  receiver: {track: foreignReceiverTrack}, track: foreignReceiverTrack,
+});
+assert.equal(receiverMismatchVideo.srcObject, null);
+assert.equal(receiverMismatchPeer.connectionState, 'closed');
+assert.match(elements.status.textContent, /Unexpected video track rejected/);
+
+elements.disconnect.click();
+answerMIDOverride = '9';
+enter(token('a'));
+await settle();
+assert.equal(peers.at(-1).answer, undefined);
+assert.equal(peers.at(-1).connectionState, 'closed');
+assert.match(elements.status.textContent, /identity could not be verified/);
+
+elements.disconnect.click();
+answerDirectionOverride = 'recvonly';
+enter(token('a'));
+await settle();
+assert.equal(peers.at(-1).answer, undefined);
+assert.equal(peers.at(-1).connectionState, 'closed');
+assert.match(elements.status.textContent, /identity could not be verified/);
+assert.equal(timers.size, 0);
 console.log('LAN_VIEWER_LIFECYCLE_PASS');

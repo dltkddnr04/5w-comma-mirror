@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,6 +37,48 @@ func annexB(nals ...[]byte) []byte {
 		out = append(out, nal...)
 	}
 	return out
+}
+
+type videoAnswerSection struct {
+	msid      string
+	direction string
+	port      int
+}
+
+func videoAnswerSectionsByMID(sdp string) map[string]videoAnswerSection {
+	result := make(map[string]videoAnswerSection)
+	var kind, mid, msid, direction string
+	var port int
+	flush := func() {
+		if kind == "video" && mid != "" {
+			result[mid] = videoAnswerSection{msid: msid, direction: direction, port: port}
+		}
+	}
+	for _, line := range strings.Split(sdp, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if strings.HasPrefix(line, "m=") {
+			flush()
+			fields := strings.Fields(strings.TrimPrefix(line, "m="))
+			kind, mid, msid, direction, port = "", "", "", "", 0
+			if len(fields) > 1 {
+				kind = fields[0]
+				port, _ = strconv.Atoi(strings.SplitN(fields[1], "/", 2)[0])
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "a=mid:") {
+			mid = strings.TrimPrefix(line, "a=mid:")
+		} else if strings.HasPrefix(line, "a=msid:") {
+			msid = strings.TrimPrefix(line, "a=msid:")
+		} else if strings.HasPrefix(line, "a=") {
+			switch strings.TrimPrefix(line, "a=") {
+			case "sendrecv", "sendonly", "recvonly", "inactive":
+				direction = strings.TrimPrefix(line, "a=")
+			}
+		}
+	}
+	flush()
+	return result
 }
 
 func readRTPAccessUnit(track *webrtc.TrackRemote, timeout time.Duration) ([][]byte, error) {
@@ -326,6 +369,18 @@ func TestOfferAnswerFourCanonicalTracksAndDriverRevocation(t *testing.T) {
 	var answer answerResponse
 	if err = json.NewDecoder(resp.Body).Decode(&answer); err != nil {
 		t.Fatal(err)
+	}
+	sections := videoAnswerSectionsByMID(answer.Answer.SDP)
+	transceivers := client.GetTransceivers()
+	if len(transceivers) != len(feeds) || len(sections) != len(feeds) {
+		t.Fatalf("answer must map exactly %d video m-lines: transceivers=%d sections=%v", len(feeds), len(transceivers), sections)
+	}
+	for i, feed := range feeds {
+		mid := transceivers[i].Mid()
+		got := sections[mid]
+		if got.msid != "comma-mirror "+feed.ID || got.direction != "sendonly" || got.port == 0 {
+			t.Fatalf("answer MID %q must be active sendonly for requested feed %q, got %+v (all=%v)", mid, feed.ID, got, sections)
+		}
 	}
 	if !strings.Contains(answer.Answer.SDP, " typ host ") || strings.Contains(answer.Answer.SDP, " typ srflx ") || strings.Contains(answer.Answer.SDP, " typ relay ") {
 		t.Fatalf("expected host candidates only: %s", answer.Answer.SDP)

@@ -104,36 +104,88 @@ async function evaluate(expression) {
 }
 
 async function lanPlaybackSnapshot() {
-  return evaluate(`(() => ({
-    offers: (window.__lanOffers || []).map(item => ({
-      status: item.status, sameOrigin: item.sameOrigin,
-      feed: (() => { const id = item.feeds?.[0]?.id; return ['ui','wide','narrow'].includes(id) ? id : 'other'; })(),
-      profile: (() => { const value = item.feeds?.[0]?.profile; return ['primary','secondary'].includes(value) ? value : 'other'; })(),
-      peer: item.peer ? {
-        connection: ['new','connecting','connected','disconnected','failed','closed'].includes(item.peer.connectionState) ? item.peer.connectionState : 'other',
-        ice: ['new','checking','connected','completed','disconnected','failed','closed'].includes(item.peer.iceConnectionState) ? item.peer.iceConnectionState : 'other',
-        gathering: ['new','gathering','complete'].includes(item.peer.iceGatheringState) ? item.peer.iceGatheringState : 'other',
-        signaling: ['stable','have-local-offer','have-remote-offer','have-local-pranswer','have-remote-pranswer','closed'].includes(item.peer.signalingState) ? item.peer.signalingState : 'other'
-      } : null
-    })),
-    peers: (window.__mirrorPeers || []).map(peer => ({
-      connection: ['new','connecting','connected','disconnected','failed','closed'].includes(peer.connectionState) ? peer.connectionState : 'other',
-      ice: ['new','checking','connected','completed','disconnected','failed','closed'].includes(peer.iceConnectionState) ? peer.iceConnectionState : 'other',
-      gathering: ['new','gathering','complete'].includes(peer.iceGatheringState) ? peer.iceGatheringState : 'other',
-      signaling: ['stable','have-local-offer','have-remote-offer','have-local-pranswer','have-remote-pranswer','closed'].includes(peer.signalingState) ? peer.signalingState : 'other'
-    })),
-    videos: [...document.querySelectorAll('video')].map(video => ({
-      feed: ['ui','wide','narrow','driver'].includes(video.dataset.feed) ? video.dataset.feed : 'other',
-      width: video.videoWidth, height: video.videoHeight,
-      readyState: video.readyState, frames: video.getVideoPlaybackQuality?.().totalVideoFrames ?? 0,
-      live: video.parentElement.classList.contains('live'),
-      track: video.srcObject?.getVideoTracks().map(item => ({
-        state: ['live','ended'].includes(item.readyState) ? item.readyState : 'other', muted: item.muted
-      })) ?? []
-    }))
-  }))()`);
+  return evaluate(`(async () => {
+    const safeFeed = value => ['ui','wide','narrow'].includes(value) ? value : 'other';
+    const safeState = value => ['new','connecting','connected','disconnected','failed','closed','complete','checking','gathering','completed','stable','have-local-offer','have-remote-offer','have-local-pranswer','have-remote-pranswer'].includes(value) || value === null ? value : 'other';
+    const safeMid = value => /^[0-9]{1,3}$/.test(value || '') ? value : 'other';
+    const safeCount = value => Number.isSafeInteger(value) && value >= 0 ? value : 0;
+    const videoSections = sdp => {
+      const sections = [];
+      let section = null;
+      for (const line of (sdp || '').split(/\\r?\\n/)) {
+        if (line.startsWith('m=')) {
+          const fields = line.slice(2).split(/\\s+/);
+          section = {kind: fields[0], mid: null, direction: null, msid: null};
+          sections.push(section);
+        } else if (section && line.startsWith('a=mid:')) section.mid = line.slice(6);
+        else if (section && line.startsWith('a=') && ['sendrecv','sendonly','recvonly','inactive'].includes(line.slice(2))) section.direction = line.slice(2);
+        else if (section && line.startsWith('a=msid:')) {
+          const match = /^a=msid:comma-mirror (ui|wide|narrow)$/.exec(line);
+          section.msid = match ? match[1] : 'other';
+        }
+      }
+      return sections.filter(item => item.kind === 'video').map(item => ({
+        mid: safeMid(item.mid), direction: item.direction || 'missing', msid: item.msid || 'missing'
+      }));
+    };
+    const peers = await Promise.all((window.__mirrorPeers || []).map(async peer => {
+      let inboundVideo = [];
+      try {
+        if (peer.getStats) {
+          const reports = await peer.getStats();
+          inboundVideo = [...reports.values()].filter(stat => stat.type === 'inbound-rtp' &&
+            (stat.kind === 'video' || stat.mediaType === 'video')).map(stat => {
+            const codec = reports.get(stat.codecId)?.mimeType;
+            return {
+              mid: safeMid(stat.mid),
+              codec: ['video/H264','video/VP8','video/VP9','video/AV1'].includes(codec) ? codec.slice(6) : 'other',
+              packetsReceived: safeCount(stat.packetsReceived), bytesReceived: safeCount(stat.bytesReceived),
+              framesReceived: safeCount(stat.framesReceived), framesDecoded: safeCount(stat.framesDecoded),
+              keyFramesDecoded: safeCount(stat.keyFramesDecoded)
+            };
+          });
+        }
+      } catch {}
+      const transceivers = peer.getTransceivers().map(rx => ({
+        mid: safeMid(rx.mid),
+        direction: ['sendrecv','sendonly','recvonly','inactive'].includes(rx.direction) ? rx.direction : 'other',
+        currentDirection: ['sendrecv','sendonly','recvonly','inactive',null].includes(rx.currentDirection) ? rx.currentDirection : 'other',
+        receiverKind: rx.receiver?.track?.kind === 'video' ? 'video' : 'other'
+      }));
+      return {
+        feed: safeFeed(peer.__mirrorRequestFeed), connection: safeState(peer.connectionState),
+        ice: safeState(peer.iceConnectionState), gathering: safeState(peer.iceGatheringState),
+        signaling: safeState(peer.signalingState), answerVideo: videoSections(peer.remoteDescription?.sdp),
+        transceivers, inboundVideo
+      };
+    }));
+    return {
+      offers: (window.__lanOffers || []).map(item => ({
+        status: Number.isInteger(item.status) ? item.status : 0, sameOrigin: item.sameOrigin === true,
+        feed: safeFeed(item.feeds?.[0]?.id),
+        profile: ['primary','secondary'].includes(item.feeds?.[0]?.profile) ? item.feeds[0].profile : 'other'
+      })),
+      trackEvents: (window.__mirrorTracks || []).map(event => ({
+        feed: safeFeed(event.feed), kind: event.kind === 'video' ? 'video' : 'other',
+        mid: safeMid(event.mid), expectedMid: safeMid(event.expectedMid),
+        expectedTransceiver: event.expectedTransceiver === true,
+        expectedReceiver: event.expectedReceiver === true,
+        receiverTrack: event.receiverTrack === true,
+        trackIdMatchesFeed: event.trackIdMatchesFeed === true
+      })),
+      peers,
+      videos: [...document.querySelectorAll('video')].map(video => ({
+        feed: ['ui','wide','narrow','driver'].includes(video.dataset.feed) ? video.dataset.feed : 'other',
+        width: safeCount(video.videoWidth), height: safeCount(video.videoHeight),
+        readyState: safeCount(video.readyState), frames: safeCount(video.getVideoPlaybackQuality?.().totalVideoFrames ?? 0),
+        live: video.parentElement.classList.contains('live'),
+        track: video.srcObject?.getVideoTracks().map(item => ({
+          state: ['live','ended'].includes(item.readyState) ? item.readyState : 'other', muted: item.muted === true
+        })) ?? []
+      }))
+    };
+  })()`);
 }
-
 async function testLANViewer() {
   lanPhase(lanMode === 'untrusted' ? 'navigate untrusted HTTPS origin' : 'navigate trusted HTTPS origin');
   const navigation = await command('Page.navigate', {url});
@@ -299,9 +351,15 @@ try {
       window.fetch = async (url, options) => {
         const response = await originalFetch(url, options);
         if (url === '/v1/offer') {
+          const request = JSON.parse(options.body);
+          const peer = window.__mirrorPeers.find(item =>
+            item.localDescription?.sdp === request.offer?.sdp) || null;
+          if (peer) {
+            const feed = request.feeds?.[0]?.id;
+            peer.__mirrorRequestFeed = ['ui','wide','narrow'].includes(feed) ? feed : 'other';
+          }
           window.__lanOffers.push({status: response.status, sameOrigin: options.mode === 'same-origin',
-            feeds: JSON.parse(options.body).feeds,
-            peer: window.__mirrorPeers[window.__mirrorPeers.length - 1] || null});
+            feeds: request.feeds, peer});
         }
         return response;
       };
@@ -321,7 +379,28 @@ try {
     window.RTCPeerConnection = new Proxy(Original, { construct(target, args) {
       const pc = Reflect.construct(target, args);
       window.__mirrorPeers.push(pc);
-      pc.addEventListener('track', event => window.__mirrorTracks.push({ id: event.track.id, mid: event.transceiver.mid }));
+      if (!${lan}) {
+        pc.addEventListener('track', event => window.__mirrorTracks.push({
+          id: event.track.id, mid: event.transceiver.mid
+        }));
+        return pc;
+      }
+      const addTransceiver = pc.addTransceiver.bind(pc);
+      pc.addTransceiver = (...values) => {
+        pc.__mirrorExpectedTransceiver = addTransceiver(...values);
+        return pc.__mirrorExpectedTransceiver;
+      };
+      pc.addEventListener('track', event => {
+        const expected = pc.__mirrorExpectedTransceiver;
+        window.__mirrorTracks.push({
+          feed: pc.__mirrorRequestFeed || 'other', kind: event.track.kind,
+          mid: event.transceiver?.mid || '', expectedMid: expected?.mid || '',
+          expectedTransceiver: event.transceiver === expected,
+          expectedReceiver: event.receiver === expected?.receiver,
+          receiverTrack: event.track === expected?.receiver?.track,
+          trackIdMatchesFeed: event.track.id === pc.__mirrorRequestFeed
+        });
+      });
       return pc;
     }});
   })()` });
