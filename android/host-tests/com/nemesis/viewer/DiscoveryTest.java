@@ -17,7 +17,25 @@ public final class DiscoveryTest {
         verifierAcceptsAtMostOneResponse();
         nonceIsCopiedAndMustHaveExactLength();
         selectsOnePrivateRouteOrRequiresManualAddress();
+        legacyCallerUsesOnlyLegacyHttpDiscoveryPort();
         System.out.println("DiscoveryTest: PASS");
+    }
+
+    private static void legacyCallerUsesOnlyLegacyHttpDiscoveryPort() throws Exception {
+        Discovery.NetworkRoute route = route("wlan0", "192.168.25.43", "192.168.25.255", 24);
+        InetAddress source = InetAddress.getByName("192.168.25.43");
+        byte[] legacy = response(NONCE, Discovery.LEGACY_HTTP_PORT);
+        Discovery.ResponseVerifier legacyVerifier = new Discovery.ResponseVerifier(
+                NONCE, route, Discovery.LEGACY_HTTP_PORT, Discovery.LEGACY_HTTP_PORT);
+        Discovery.Result result = legacyVerifier.accept(legacy, legacy.length, source);
+        check(result != null && result.port == 8765, "legacy JPEG result retains its advertised HTTP port");
+
+        byte[] secureOnly = response(NONCE, Discovery.SECURE_HTTPS_PORT);
+        check(new Discovery.ResponseVerifier(NONCE, route, Discovery.LEGACY_HTTP_PORT,
+                        Discovery.LEGACY_HTTP_PORT).accept(secureOnly, secureOnly.length, source) == null,
+                "legacy JPEG caller rejects secure WebRTC-only discovery port");
+        check(new Discovery.ResponseVerifier(NONCE, route).accept(legacy, legacy.length, source).port == 8769,
+                "secure product discovery ignores UDP port hint and retains fixed HTTPS port");
     }
 
     private static void acceptsOnlyPrivateFreshResponseAndUsesFixedHttpsPort() throws Exception {

@@ -691,7 +691,7 @@ public final class MainActivity extends Activity {
         updateConnectionStatus("Discovering viewer…");
         network.execute(() -> {
             Discovery.Result found = null;
-            try { found = Discovery.discover(); }
+            try { found = Discovery.discoverLegacy(); }
             catch (IOException ignored) { }
             final Discovery.Result result = found;
             main.post(() -> {
@@ -805,7 +805,7 @@ public final class MainActivity extends Activity {
             FrameResult result = fetchFrame(snapshot, target, path, role, etag, sequence, epoch);
             Discovery.Result replacement = null;
             if (result.kind == FrameResult.TRANSPORT && doDiscovery) {
-                try { replacement = Discovery.discover(); }
+                try { replacement = Discovery.discoverLegacy(); }
                 catch (IOException ignored) { }
             }
             final Discovery.Result found = replacement;

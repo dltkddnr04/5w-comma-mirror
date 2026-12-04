@@ -18,6 +18,8 @@ import java.util.List;
 /** Tokenless nonce-based UDP discovery. Call off the UI thread. */
 public final class Discovery {
     public static final int UDP_PORT = 8767;
+    /** Existing JPEG viewer's HTTP service port and legacy discovery contract. */
+    public static final int LEGACY_HTTP_PORT = 8765;
     /** HTTPS offer endpoint port; the unauthenticated UDP port hint never selects a port. */
     public static final int SECURE_HTTPS_PORT = 8769;
     public static final int DEFAULT_TIMEOUT_MS = 800;
@@ -33,7 +35,7 @@ public final class Discovery {
     public static final class Result {
         public final String host;
         public final int port;
-        private Result(String host) { this.host = host; this.port = SECURE_HTTPS_PORT; }
+        private Result(String host, int port) { this.host = host; this.port = port; }
     }
 
     /** Route chosen from one active interface; package-visible for host tests. */
@@ -69,18 +71,31 @@ public final class Discovery {
         private boolean accepted;
 
         private final NetworkRoute route;
+        private final int requiredAdvertisedPort;
+        private final int selectedPort;
 
         public ResponseVerifier(byte[] nonce, NetworkRoute route) {
+            this(nonce, route, 0, SECURE_HTTPS_PORT);
+        }
+
+        ResponseVerifier(byte[] nonce, NetworkRoute route, int requiredAdvertisedPort, int selectedPort) {
             if (nonce == null || nonce.length != NONCE_BYTES || route == null || !route.eligible()) {
                 throw new IllegalArgumentException("a 16-byte nonce and one valid private IPv4 route are required");
             }
+            if (requiredAdvertisedPort < 0 || requiredAdvertisedPort > 65535 ||
+                    selectedPort < 1 || selectedPort > 65535) {
+                throw new IllegalArgumentException("discovery port policy is invalid");
+            }
             this.nonce = nonce.clone();
             this.route = route;
+            this.requiredAdvertisedPort = requiredAdvertisedPort;
+            this.selectedPort = selectedPort;
         }
 
         public synchronized Result accept(byte[] data, int length, InetAddress source) {
             if (accepted) return null;
-            Result result = verify(data, length, nonce, source, route);
+            Result result = verify(data, length, nonce, source, route,
+                    requiredAdvertisedPort, selectedPort);
             if (result != null) accepted = true;
             return result;
         }
@@ -92,6 +107,19 @@ public final class Discovery {
     }
 
     public static Result discover(int timeoutMs) throws IOException {
+        return discover(timeoutMs, 0, SECURE_HTTPS_PORT);
+    }
+
+    /** Discover only a valid legacy JPEG sender advertising its HTTP port. */
+    public static Result discoverLegacy() throws IOException {
+        return discoverLegacy(DEFAULT_TIMEOUT_MS);
+    }
+
+    public static Result discoverLegacy(int timeoutMs) throws IOException {
+        return discover(timeoutMs, LEGACY_HTTP_PORT, LEGACY_HTTP_PORT);
+    }
+
+    private static Result discover(int timeoutMs, int requiredAdvertisedPort, int selectedPort) throws IOException {
         int boundedTimeout = Math.max(1, Math.min(DEFAULT_TIMEOUT_MS, timeoutMs));
         NetworkRoute route = selectPrivateRoute();
         byte[] nonce = new byte[NONCE_BYTES];
@@ -101,7 +129,7 @@ public final class Discovery {
         request[4] = VERSION;
         System.arraycopy(nonce, 0, request, 5, nonce.length);
 
-        ResponseVerifier verifier = new ResponseVerifier(nonce, route);
+        ResponseVerifier verifier = new ResponseVerifier(nonce, route, requiredAdvertisedPort, selectedPort);
         long deadline = System.nanoTime() + boundedTimeout * 1_000_000L;
         try (DatagramSocket socket = new DatagramSocket(null)) {
             socket.bind(new InetSocketAddress(route.local, 0));
@@ -159,17 +187,18 @@ public final class Discovery {
     }
 
     private static Result verify(byte[] data, int length, byte[] nonce, InetAddress source,
-                                 NetworkRoute route) {
+                                 NetworkRoute route, int requiredAdvertisedPort, int selectedPort) {
         if (length != RESPONSE_BYTES || !(source instanceof Inet4Address)
                 || !route.contains(source) || !isPrivateIpv4(source.getAddress())) return null;
         for (int i = 0; i < MAGIC.length; i++) if (data[i] != MAGIC[i]) return null;
         if ((data[4] & 0xff) != VERSION) return null;
         for (int i = 0; i < NONCE_BYTES; i++) if (data[5 + i] != nonce[i]) return null;
         int advertisedPort = ((data[21] & 0xff) << 8) | (data[22] & 0xff);
-        if (advertisedPort == 0) return null;
+        if (advertisedPort == 0 ||
+                (requiredAdvertisedPort != 0 && advertisedPort != requiredAdvertisedPort)) return null;
         // The response is unauthenticated discovery metadata. Its port may refer
         // to a legacy endpoint, so it must never redirect the HTTPS offer client.
-        return new Result(source.getHostAddress());
+        return new Result(source.getHostAddress(), selectedPort);
     }
 
     private static boolean isPrivateIpv4(byte[] address) {

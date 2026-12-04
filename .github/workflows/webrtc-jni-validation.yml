@@ -55,7 +55,12 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends cmake ninja-build build-essential perl ffmpeg zip
-          sdkmanager --install 'platforms;android-35' 'build-tools;35.0.0' 'ndk;25.2.9519653'
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4, cmdline-tools 22.0
+        with:
+          packages: |
+            platforms;android-35
+            build-tools;35.0.0
+            ndk;25.2.9519653
       - name: Build, audit and stage unsigned diagnostic
         run: |
           bash scripts/ci_build_webrtc_jni_validation.sh "$ABI" \
@@ -92,16 +97,29 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends ffmpeg unzip
           ffmpeg -hide_banner -encoders | grep -E '^[[:space:]]*[A-Z.]{6}[[:space:]]+libx264([[:space:]]|$)'
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4, cmdline-tools 22.0
+        with:
+          packages: |
+            platforms;android-35
+            build-tools;35.0.0
       - name: Fetch pinned official Android 19 compile API
         run: |
           set -euo pipefail
-          archive="$RUNNER_TEMP/platform-19_r04.zip"
+          encoded="$RUNNER_TEMP/android-19.jar.base64"
+          android_jar="$RUNNER_TEMP/android-19.jar"
           curl --fail --location --retry 3 --connect-timeout 10 --max-time 90 \
-            https://dl.google.com/android/repository/platform-19_r04.zip -o "$archive"
-          echo '2ff20d89e68f2f5390981342e009db5a2d456aaa  '"$archive" | sha1sum --check --status
+            'https://android.googlesource.com/platform/prebuilts/sdk/+/refs/tags/android-14.0.0_r1/19/public/android.jar?format=TEXT' \
+            -o "$encoded"
+          base64 --decode "$encoded" > "$android_jar"
+          echo '4032a201eeb1d0430c7d9f1075151dd280427de5ca9e36f734f464ab605cb690  '"$android_jar" | sha256sum --check --status
           mkdir -p "$RUNNER_TEMP/platform19"
-          unzip -q "$archive" -d "$RUNNER_TEMP/platform19"
+          mkdir -p "$RUNNER_TEMP/platform19/android-19"
+          install -m 0644 "$android_jar" "$RUNNER_TEMP/platform19/android-19/android.jar"
           test -s "$RUNNER_TEMP/platform19/android-19/android.jar"
+      - name: Legacy JPEG discovery contract
+        run: sh android/host-tests/run-discovery-test.sh
+      - name: CI repair regression contracts
+        run: python3 -m unittest tests.test_webrtc_ci_repairs -v
       - name: Require lifecycle and decoded H.264 pixel evidence
         run: |
           set -euo pipefail
@@ -155,10 +173,11 @@ jobs:
         with:
           distribution: temurin
           java-version: '17.0.17+10'
-      - name: Install pinned Android build tools
-        run: |
-          set -euo pipefail
-          sdkmanager --install 'platforms;android-35' 'build-tools;35.0.0'
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4, cmdline-tools 22.0
+        with:
+          packages: |
+            platforms;android-35
+            build-tools;35.0.0
       - name: Verify source evidence and build isolated unsigned product APK
         run: |
           set -euo pipefail
