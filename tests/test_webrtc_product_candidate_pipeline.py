@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
+from scripts import intake_webrtc_product_candidate as intake
 from scripts import preflight_webrtc_manager_package as preflight
 from scripts import stage_webrtc_product_candidate as staging
 
@@ -106,6 +107,19 @@ class ProductCandidatePipelineTests(unittest.TestCase):
             self.assertEqual(sbom["relationships"][1]["spdxElementId"], "SPDXRef-ProductCandidate")
             self.assertTrue((output / "licenses/NOTICE.txt").is_file())
             self.assertIn("CommaMirror-product-unsigned.apk", (output / "SHA256SUMS").read_text())
+            # Use the real staging output as the intake fixture so the ABI layout,
+            # checksum and matching metadata cannot silently drift apart.
+            found = intake.inventory(output, args.abi)
+            self.assertIn("lib/x86/libcomma_receiver.so", found)
+            self.assertNotIn("libcomma_receiver.so", found)
+            intake.verify_checksums(output, found)
+            apk_hash = intake.digest(output / intake.APK_NAME)
+            intake_args = staging.argparse.Namespace(
+                source_sha=COMMIT, abi=args.abi, version=args.version,
+                version_code=args.version_code,
+            )
+            intake.verify_status(output, intake_args, apk_hash)
+            intake.verify_sbom(output, COMMIT, apk_hash, args.abi)
             with patch.object(preflight.subprocess, "check_output",
                               side_effect=preflight.subprocess.CalledProcessError(1, ["apksigner"])):
                 with self.assertRaises(preflight.subprocess.CalledProcessError):

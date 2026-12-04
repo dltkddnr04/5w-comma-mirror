@@ -125,7 +125,9 @@ def stage(args):
     output = args.output
     output.mkdir(parents=True)
     shutil.copyfile(args.apk, output / "CommaMirror-product-unsigned.apk")
-    shutil.copyfile(native, output / native.name)
+    abi_dir = output / "lib" / args.abi
+    abi_dir.mkdir(parents=True)
+    shutil.copyfile(native, abi_dir / native.name)
     shutil.copyfile(report, output / report.name)
     (output / "apk-badging.txt").write_text(badging + "\n", encoding="utf-8")
     shutil.copytree(source / "licenses", output / "licenses")
