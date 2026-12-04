@@ -97,21 +97,37 @@ jobs:
         shell: bash
         run: |
           export CHROME_BIN="$(command -v google-chrome)"
-          echo "Starting isolated browser and TLS fixture"
+          phases="$RUNNER_TEMP/lan-browser-phases.log"
+          echo 'LAN_BROWSER_PHASE start trusted main smoke' > "$phases"
           timeout --signal=TERM --kill-after=10s 210s bash webrtc/lan-browser-smoke.sh \
-            2>&1 | tee "$RUNNER_TEMP/lan-browser-phases.log"
+            2>&1 | tee -a "$phases"
       - name: Record synthetic LAN browser phases
         if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
           phases="$RUNNER_TEMP/lan-browser-phases.log"
-          if [ -f "$phases" ]; then
-            {
-              echo '### Private HTTPS browser smoke'
-              echo '```text'
+          receipt="$RUNNER_TEMP/lan-browser-receipt.txt"
+          {
+            printf 'commit=%s\nrun=%s\nattempt=%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            if [ -s "$phases" ]; then
               grep -E '^LAN_BROWSER_PHASE [a-zA-Z0-9 -]+$|^LAN_BROWSER_(UNTRUSTED_CERT_REJECTED|RTP_PIXELS_AUTH_PASS)$' "$phases" || true
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
+            else
+              echo 'No browser phase was written'
+            fi
+          } > "$receipt"
+          {
+            echo '### Private HTTPS browser smoke'
+            echo '```text'
+            cat "$receipt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload sanitized LAN browser receipt
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lan-browser-phase-receipt
+          path: ${{ runner.temp }}/lan-browser-receipt.txt
+          if-no-files-found: error
+          retention-days: 3
       - uses: android-actions/setup-android@v3
         with:
           packages: 'platforms;android-35 build-tools;35.0.0'

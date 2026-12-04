@@ -22,6 +22,7 @@ mkdir -p "$stage/isolation-home" "$stage/fixture/comma" "$stage/fixture/zoompilo
 cp scripts/webrtc_browser_smoke.js "$stage/fixture/smoke.mjs"
 cp comma/media_contract.py comma/media_ipc_v3.py "$stage/fixture/comma/"
 cp zoompilot/ffmpeg_backend.py webrtc/lan_browser_fixture.py "$stage/fixture/zoompilot/"
+echo "LAN_BROWSER_PHASE create disposable TLS identity"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
     -subj /CN=comma-lan-browser-fixture-root -addext basicConstraints=critical,CA:TRUE \
     -keyout "$stage/root.key" -out "$stage/root.pem" 2>/dev/null
@@ -103,7 +104,7 @@ as_browser() (
     exec nsenter -t "$browser_ns_pid" -n -- \
         setpriv --reuid="$uid" --regid="$gid" --clear-groups env HOME="$user_home" "$@"
 )
-echo "LAN_BROWSER_PHASE wait for HTTPS readiness across veth"
+echo "LAN_BROWSER_PHASE start sender and wait for HTTPS readiness"
 as_user ./sender --lan-config lan.json &
 sender_pid=$!
 ready=0
@@ -116,9 +117,9 @@ for ((i=0;i<100;i++)); do
     sleep 0.1
 done
 [[ "$ready" == 1 ]] || { echo "TLS fixture unavailable" >&2; exit 1; }
-echo "LAN_BROWSER_PHASE reject the untrusted certificate"
+echo "LAN_BROWSER_PHASE launch Chrome for untrusted certificate check"
 as_browser CHROME_BIN="$chrome" COMMA_LAN_BROWSER_SMOKE=untrusted "$node" "$stage/fixture/smoke.mjs" https://192.168.240.2:8769/
-echo "LAN_BROWSER_PHASE trust only the disposable fixture CA"
+echo "LAN_BROWSER_PHASE enroll disposable CA in isolated browser profile"
 for nss in "$user_home/.pki/nssdb" "$user_home/.local/share/pki/nssdb"; do
     as_user mkdir -p "$nss"
     as_user certutil -N -d "sql:$nss" --empty-password
@@ -126,7 +127,7 @@ for nss in "$user_home/.pki/nssdb" "$user_home/.local/share/pki/nssdb"; do
 done
 as_user PYTHONPATH="$stage/fixture" PYTHONDONTWRITEBYTECODE=1 python3 "$stage/fixture/zoompilot/lan_browser_fixture.py" "$stage" &
 fixture_pid=$!
-echo "LAN_BROWSER_PHASE play authenticated streams and recover a stale feed"
+echo "LAN_BROWSER_PHASE launch Chrome for trusted media playback"
 as_browser CHROME_BIN="$chrome" COMMA_LAN_BROWSER_SMOKE=trusted COMMA_LAN_FIXTURE_DIR="$stage" \
     "$node" "$stage/fixture/smoke.mjs" https://192.168.240.2:8769/
 NAMESPACE

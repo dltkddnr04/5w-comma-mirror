@@ -79,6 +79,37 @@ class WebRtcCiRepairTests(unittest.TestCase):
         self.assertIn("COMMA_LAN_BROWSER_SMOKE=untrusted", harness)
         self.assertIn("COMMA_LAN_BROWSER_SMOKE=trusted", harness)
 
+    def test_private_browser_smoke_records_non_sensitive_subphases_in_job_summary(self):
+        harness = (ROOT / "webrtc/lan-browser-smoke.sh").read_text(encoding="utf-8")
+        browser = (ROOT / "scripts/webrtc_browser_smoke.js").read_text(encoding="utf-8")
+        workflow = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+        setup_phases = (
+            "lanPhase('wait for Chrome DevTools endpoint')",
+            "lanPhase('read Chrome page target')",
+            "lanPhase('enable Chrome DevTools commands')",
+            "lanPhase('install browser observation hooks')",
+        )
+        for phase in setup_phases:
+            self.assertIn(phase, browser)
+        test_phases = (
+            "? 'navigate untrusted HTTPS origin' : 'navigate trusted HTTPS origin'",
+            "console.log('LAN_BROWSER_PHASE submit invalid credential')",
+            "LAN_BROWSER_PHASE submit valid credential and receive primary pixels",
+            "LAN_BROWSER_PHASE subscribe to public thumbnail feeds",
+            "LAN_BROWSER_PHASE blank stale feed",
+            "LAN_BROWSER_PHASE recover fresh feed",
+            "LAN_BROWSER_PHASE disconnect and clear viewer state",
+        )
+        positions = [browser.index(phase) for phase in test_phases]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("LAN_BROWSER_PHASE create disposable TLS identity", harness)
+        self.assertIn("LAN_BROWSER_PHASE start sender and wait for HTTPS readiness", harness)
+        self.assertIn("grep -E '^LAN_BROWSER_PHASE [a-zA-Z0-9 -]+$", workflow)
+        self.assertIn("name: lan-browser-phase-receipt", workflow)
+        self.assertIn("path: ${{ runner.temp }}/lan-browser-receipt.txt", workflow)
+        self.assertNotIn("path: ${{ runner.temp }}/lan-browser-phases.log", workflow)
+        self.assertNotRegex(browser + harness, r"(?i)LAN_BROWSER_PHASE .*?(?:token|192[.]168[.])")
+
     def test_lan_smoke_routes_discovery_over_a_separate_client_veth(self):
         harness = (ROOT / "webrtc/lan-smoke.sh").read_text(encoding="utf-8")
         move = harness.index('ip link set smoke1 netns "$client_ns_pid"')

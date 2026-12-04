@@ -21,6 +21,9 @@ if (new Set(expected).size !== expected.length || expected.some(id => !['ui', 'w
   console.error('Expected feeds must be distinct members of ui,wide,narrow');
   process.exit(2);
 }
+function lanPhase(name) {
+  if (lan) console.log(`LAN_BROWSER_PHASE ${name}`);
+}
 function isPresenting(result) {
   return Boolean(result) && expected.every(id => result.videos.some(video =>
     video.feed === id && video.width > 0 && video.height > 0 && video.frames > 0 &&
@@ -101,6 +104,7 @@ async function evaluate(expression) {
 }
 
 async function testLANViewer() {
+  lanPhase(lanMode === 'untrusted' ? 'navigate untrusted HTTPS origin' : 'navigate trusted HTTPS origin');
   const navigation = await command('Page.navigate', {url});
   if (lanMode === 'untrusted') {
     if (navigation.errorText !== 'net::ERR_CERT_AUTHORITY_INVALID') {
@@ -126,6 +130,7 @@ async function testLANViewer() {
   if (!await evaluate('window.isSecureContext && window.__mirrorPeers.length === 0')) {
     throw new Error('viewer started a session before credential input');
   }
+  console.log('LAN_BROWSER_PHASE submit invalid credential');
   await connect('b');
   await until("document.querySelector('#status')?.textContent.startsWith('Access rejected')",
     'wrong bearer did not reach terminal rejection');
@@ -134,11 +139,14 @@ async function testLANViewer() {
       && !document.querySelector('#access-code').value && ![...document.querySelectorAll('video')].some(v => v.srcObject)`)) {
     throw new Error('wrong bearer retried or made media visible');
   }
+  console.log('LAN_BROWSER_PHASE submit valid credential and receive primary pixels');
   await connect('a');
   await until("window.__lanColor('ui',0)", 'UI thumbnail playback missing');
+  console.log('LAN_BROWSER_PHASE subscribe to public thumbnail feeds');
   await evaluate("document.querySelector('#previews').click()");
   await until("window.__lanColor('ui',0) && window.__lanColor('wide',1) && window.__lanColor('narrow',2)",
     'public secondary feeds did not decode');
+  lanPhase('switch primary and preserve independent feed');
   await evaluate(`window.__narrowTrack = document.querySelector('[data-feed=narrow]').srcObject.getVideoTracks()[0];
     document.querySelector('[data-feed=wide]').parentElement.click()`);
   await until(`document.querySelector('#stage [data-feed=wide]') && window.__lanColor('wide',1)
@@ -149,12 +157,14 @@ async function testLANViewer() {
   if (!files || !path.isAbsolute(files)) throw new Error('fixture directory missing');
   await fs.writeFile(path.join(files, 'pause-wide'), '', {flag: 'wx'});
   try {
+    console.log('LAN_BROWSER_PHASE blank stale feed');
     await until(`!window.__lanColor('wide',1) && window.__lanColor('ui',0) && window.__lanColor('narrow',2)
       && document.querySelector('#status').textContent.includes('waiting for fresh frames')`,
     'stale wide was not covered independently');
   } finally {
     await fs.unlink(path.join(files, 'pause-wide'));
   }
+  console.log('LAN_BROWSER_PHASE recover fresh feed');
   await until("window.__lanColor('wide',1) && window.__lanColor('narrow',2)", 'wide fresh-frame recovery failed');
   if (!await evaluate(`window.__lanOffers.every(x => x.sameOrigin && x.feeds.length === 1
       && ['ui','wide','narrow'].includes(x.feeds[0].id) && ['primary','secondary'].includes(x.feeds[0].profile))
@@ -163,6 +173,7 @@ async function testLANViewer() {
       && !document.querySelector('[data-feed=driver]')`)) {
     throw new Error('LAN session or feed policy mismatch');
   }
+  console.log('LAN_BROWSER_PHASE disconnect and clear viewer state');
   await evaluate("document.querySelector('#disconnect').click()");
   if (!await evaluate(`window.__mirrorPeers.every(p => p.connectionState === 'closed')
       && ![...document.querySelectorAll('video')].some(v => v.srcObject)
@@ -205,7 +216,9 @@ async function testLoopback() {
 }
 
 try {
+  lanPhase('wait for Chrome DevTools endpoint');
   const endpoint = await waitForDebugger();
+  lanPhase('read Chrome page target');
   const port = new URL(endpoint).port;
   const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`, {
     signal: AbortSignal.timeout(CDP_TIMEOUT_MS),
@@ -221,6 +234,7 @@ try {
       reject(new Error('Chrome DevTools socket could not open'));
     }, { once: true });
   });
+  lanPhase('enable Chrome DevTools commands');
   ws.addEventListener('close', () => failPending(new Error('Chrome DevTools socket closed')));
   ws.addEventListener('message', event => {
     const message = JSON.parse(event.data);
@@ -233,6 +247,7 @@ try {
   });
   await command('Page.enable');
   await command('Runtime.enable');
+  lanPhase('install browser observation hooks');
   await command('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
     window.__mirrorTracks = [];
     window.__mirrorPeers = [];
