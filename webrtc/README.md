@@ -167,7 +167,12 @@ with the new sender. The JPEG protocol and ports remain available to the
 legacy viewer independently.
 
 Run `bash webrtc/lan-smoke.sh --discovery` on a disposable Linux runner with
-network namespace support. It checks v1 rejection on the v2 port and directed
-v2 broadcast/nonce/HTTPS-port response before the normal authenticated LAN
-smoke. The Android host tests separately exercise multi-route selection,
+network namespace support. It configures both veth broadcast addresses and
+puts the client in its own namespace. The route checks must show `smoke1` as
+the broadcast egress and `smoke0` as the route back to the client. It checks
+v1 rejection on the v2 port and requires the scoped v2 reply to arrive on
+the client veth with its nonce, sender address and HTTPS port intact.
+The same client then checks authenticated H.264, with the fixture publisher
+still confined to sender loopback. Look for `LAN_DIRECTED_DISCOVERY_PASS`,
+`LAN_AUTHENTICATED_H264_PASS`, and `LAN_LOOPBACK_PUBLISHER_PASS`. The Android host tests separately exercise multi-route selection,
 same-route retry, cancellation and malformed responses.

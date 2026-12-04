@@ -69,6 +69,22 @@ class WebRtcCiRepairTests(unittest.TestCase):
         self.assertIn("run: bash lan-smoke.sh --discovery", release)
         self.assertNotIn("continue-on-error: true", release)
 
+    def test_lan_smoke_routes_discovery_over_a_separate_client_veth(self):
+        harness = (ROOT / "webrtc/lan-smoke.sh").read_text(encoding="utf-8")
+        move = harness.index('ip link set smoke1 netns "$client_ns_pid"')
+        server_address = harness.index("ip addr add 192.168.240.2/24 brd + dev smoke0")
+        client_address = harness.index("ip addr add 192.168.240.3/24 brd + dev smoke1")
+        self.assertLess(move, server_address)
+        self.assertLess(move, client_address)
+        self.assertIn("broadcast 192.168.240.255 from 192.168.240.3 dev smoke1", harness)
+        self.assertIn("192.168.240.3 from 192.168.240.2 dev smoke0", harness)
+        self.assertIn('grep -Fx LAN_LOOPBACK_PUBLISHER_PASS publisher.log', harness)
+        wire = (ROOT / "webrtc/cmd/mirror-integration/lan_smoke_test.go").read_text(encoding="utf-8")
+        self.assertIn("info.IfIndex != iface.Index", wire)
+        self.assertIn("!info.Dst.Equal(clientIP)", wire)
+        self.assertIn("legacy version was answered", wire)
+        self.assertIn("LAN_DIRECTED_DISCOVERY_PASS", wire)
+
     def test_legacy_jpeg_and_secure_product_discovery_have_separate_contracts(self):
         discovery = (ROOT / "android/app/src/main/java/com/nemesis/viewer/Discovery.java").read_text(encoding="utf-8")
         legacy_app = (ROOT / "android/app/src/main/java/com/nemesis/viewer/MainActivity.java").read_text(encoding="utf-8")

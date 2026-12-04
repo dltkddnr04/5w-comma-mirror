@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -12,7 +13,7 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -29,19 +30,9 @@ func TestLANCommandSmoke(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, dir+"/sender", "--lan-config", dir+"/lan.json")
-	var logs bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &logs, &logs
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
+	if _, err := net.InterfaceByName("smoke0"); err == nil {
+		t.Fatal("client unexpectedly shares the sender interface")
 	}
-	t.Cleanup(func() {
-		cancel()
-		_ = cmd.Wait()
-		if t.Failed() {
-			t.Log(logs.String())
-		}
-	})
 	cert, err := os.ReadFile(dir + "/cert.pem")
 	if err != nil {
 		t.Fatal(err)
@@ -145,34 +136,95 @@ func TestLANCommandSmoke(t *testing.T) {
 	if err := peer.SetRemoteDescription(answer.Answer); err != nil {
 		t.Fatal(err)
 	}
-	publisher, err := dialLoopback(ctx)
+	if err := fixtureMark(dir, "publish.request"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case track := <-received:
+		if track != webrtc.MimeTypeH264+"/ui" {
+			t.Fatalf("unexpected track %s", track)
+		}
+	case <-ctx.Done():
+		t.Fatal("no synthetic H.264 IDR received")
+	}
+	if err := fixtureMark(dir, "publish.complete"); err != nil {
+		t.Fatal(err)
+	}
+	fmt.Println("LAN_AUTHENTICATED_H264_PASS")
+}
+
+func fixtureMark(dir, name string) error {
+	file, err := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	return file.Close()
+}
+
+func fixtureMarked(dir, name string) (bool, error) {
+	_, err := os.Stat(filepath.Join(dir, name))
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// Run only in the sender namespace. There is no LAN-facing publisher fixture.
+func TestLANCommandPublisher(t *testing.T) {
+	dir := os.Getenv("COMMA_LAN_SMOKE_DIR")
+	if dir == "" || os.Getenv("COMMA_LAN_PUBLISHER_SMOKE") != "1" {
+		t.Skip("publisher role is started by the isolated LAN smoke harness")
+	}
+	if _, err := net.InterfaceByName("smoke0"); err != nil {
+		t.Fatalf("publisher is outside the sender namespace: %v", err)
+	}
+	if _, err := net.InterfaceByName("smoke1"); err == nil {
+		t.Fatal("publisher unexpectedly shares the client interface")
+	}
+	deadline := time.Now().Add(25 * time.Second)
+	for {
+		ready, err := fixtureMarked(dir, "publish.request")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ready {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("client did not request the synthetic fixture")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	publisher, err := net.DialTimeout("tcp4", "127.0.0.1:8768", time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer publisher.Close()
-	for sequence := uint64(1); ; sequence++ {
+	origin := time.Now()
+	for sequence := uint64(1); time.Now().Before(deadline); sequence++ {
+		done, err := fixtureMarked(dir, "publish.complete")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if done {
+			fmt.Println("LAN_LOOPBACK_PUBLISHER_PASS")
+			return
+		}
 		record := cmipRecord(0, 1, 0, 0, "lan-smoke")
 		binary.BigEndian.PutUint64(record[12:20], sequence)
-		binary.BigEndian.PutUint64(record[20:28], uint64(time.Second)+sequence*uint64(50*time.Millisecond))
+		binary.BigEndian.PutUint64(record[20:28], uint64(time.Second+time.Since(origin)))
 		_ = publisher.SetWriteDeadline(time.Now().Add(time.Second))
 		if _, err := publisher.Write(record); err != nil {
 			t.Fatal(err)
 		}
-		select {
-		case track := <-received:
-			if track != webrtc.MimeTypeH264+"/ui" {
-				t.Fatalf("unexpected track %s", track)
-			}
-			return
-		case <-time.After(50 * time.Millisecond):
-		case <-ctx.Done():
-			t.Fatal("no synthetic H.264 IDR received")
-		}
+		time.Sleep(50 * time.Millisecond)
 	}
+	t.Fatal("client did not acknowledge the synthetic H.264 fixture")
 }
 
 // Reuse the real --lan-config sender and the scoped veth from lan-smoke.sh.
-// The packet's interface and source address are both explicit.
+// The socket is bound to the client address, and the isolated routing
+// table directs the broadcast out the client veth.
 func checkHTTPSDiscovery(t *testing.T, ctx context.Context, clientIP net.IP) {
 	t.Helper()
 	iface, err := net.InterfaceByName("smoke1")
@@ -194,12 +246,17 @@ func checkHTTPSDiscovery(t *testing.T, ctx context.Context, clientIP net.IP) {
 	}
 	defer packet.Close()
 	udp := ipv4.NewPacketConn(packet)
-	control := &ipv4.ControlMessage{IfIndex: iface.Index, Src: clientIP}
+	if err := udp.SetControlMessage(ipv4.FlagInterface|ipv4.FlagDst, true); err != nil {
+		t.Fatal(err)
+	}
 	destination := &net.UDPAddr{IP: net.IPv4(192, 168, 240, 255), Port: 8770}
 	request := make([]byte, 21)
 	copy(request, []byte{'C', '5', 'W', 'D', 1})
+	if _, err := rand.Read(request[5:]); err != nil {
+		t.Fatal(err)
+	}
 	// A legacy packet on the HTTPS discovery port must not get a reply.
-	if _, err := udp.WriteTo(request, control, destination); err != nil {
+	if _, err := udp.WriteTo(request, nil, destination); err != nil {
 		t.Fatal(err)
 	}
 	buffer := make([]byte, 24)
@@ -209,30 +266,30 @@ func checkHTTPSDiscovery(t *testing.T, ctx context.Context, clientIP net.IP) {
 	} else if timeout, ok := err.(net.Error); !ok || !timeout.Timeout() {
 		t.Fatalf("unexpected negative discovery result: %v", err)
 	}
+	fmt.Println("LAN_DISCOVERY_V1_REJECTED")
 	request[4] = 2
 	var failure error
 	for attempt := 0; attempt < 3; attempt++ {
-		binary.BigEndian.PutUint64(request[13:], uint64(attempt+1))
-		if _, err := udp.WriteTo(request, control, destination); err != nil {
+		if _, err := rand.Read(request[5:]); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := udp.WriteTo(request, nil, destination); err != nil {
 			t.Fatal(err)
 		}
 		_ = packet.SetReadDeadline(time.Now().Add(800 * time.Millisecond))
-		n, source, err := packet.ReadFrom(buffer)
+		n, info, source, err := udp.ReadFrom(buffer)
 		if err != nil {
 			failure = err
 			continue
 		}
 		addr, ok := source.(*net.UDPAddr)
 		if n != 23 || !ok || addr.Port != 8770 || !addr.IP.Equal(net.IPv4(192, 168, 240, 2)) ||
-			!bytes.Equal(request, buffer[:21]) || binary.BigEndian.Uint16(buffer[21:23]) != 8769 {
-			t.Fatalf("unexpected HTTPS discovery response from %v", source)
+			!bytes.Equal(request, buffer[:21]) || binary.BigEndian.Uint16(buffer[21:23]) != 8769 ||
+			info == nil || info.IfIndex != iface.Index || !info.Dst.Equal(clientIP) {
+			t.Fatalf("unexpected HTTPS discovery response from %v with interface metadata %v", source, info)
 		}
-		fmt.Println("LAN_DIRECTED_DISCOVERY_PASS")
+		fmt.Printf("LAN_DIRECTED_DISCOVERY_PASS from=%s on=%s to=%s\n", source, iface.Name, info.Dst)
 		return
 	}
 	t.Fatalf("HTTPS discovery did not respond on scoped veth: %v", failure)
-}
-
-func dialLoopback(ctx context.Context) (net.Conn, error) {
-	return (&net.Dialer{}).DialContext(ctx, "tcp4", "127.0.0.1:8768")
 }
