@@ -100,10 +100,11 @@ func (s *readinessState) recordError(err error) {
 }
 
 type cmipPublisher struct {
-	broker *webrtcmirror.Broker
-	state  *readinessState
-	mu     sync.Mutex
-	active net.Conn
+	broker      *webrtcmirror.Broker
+	state       *readinessState
+	performance *localPerformance
+	mu          sync.Mutex
+	active      net.Conn
 }
 
 func (p *cmipPublisher) serve(ctx context.Context, listener net.Listener) error {
@@ -167,6 +168,7 @@ func (p *cmipPublisher) processConnection(conn net.Conn) {
 			p.state.recordError(errors.New("CMIP Driver feed is disabled in mirror integration"))
 			return
 		}
+		p.performance.observe(envelope)
 		if err = p.broker.PublishEnvelope(envelope); err != nil {
 			p.state.recordError(fmt.Errorf("CMIP record rejected: %w", err))
 			return
@@ -225,10 +227,23 @@ func main() {
 	httpAddress := flag.String("http-listen", "127.0.0.1:8767", "numeric loopback HTTP viewer/signaling address")
 	publisherAddress := flag.String("publisher-listen", "127.0.0.1:8768", "numeric loopback TCP address for CMIP v3 publisher records")
 	lanConfigPath := flag.String("lan-config", "", "explicit JSON config enabling authenticated private-LAN HTTPS offers")
+	performancePath := flag.String("local-performance-log", "", "new private metadata log for loopback runs only")
 	flag.Parse()
+	if *performancePath != "" && *lanConfigPath != "" {
+		log.Fatal("performance tracing is unavailable with LAN signaling")
+	}
 	if !numericLoopbackAddress(*httpAddress) || !numericLoopbackAddress(*publisherAddress) {
 		log.Fatal("both listener addresses must be numeric loopback addresses")
 	}
+	performance, err := openLocalPerformance(*performancePath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer func() {
+		if performance.flush() != nil {
+			log.Print("local performance trace could not be written")
+		}
+	}()
 	httpListener, err := net.Listen("tcp", *httpAddress)
 	if err != nil {
 		log.Fatal(err)
@@ -280,7 +295,7 @@ func main() {
 		}
 	}
 	state := &readinessState{ready: true, httpAddress: httpListener.Addr().String(), publisherAddress: publisherListener.Addr().String()}
-	publisher := &cmipPublisher{broker: broker, state: state}
+	publisher := &cmipPublisher{broker: broker, state: state, performance: performance}
 	httpServer := &http.Server{
 		Handler:           integrationHandler(server, broker, state),
 		ReadHeaderTimeout: 3 * time.Second,

@@ -1,4 +1,7 @@
 from collections import deque
+import json
+from pathlib import Path
+import tempfile
 from dataclasses import replace
 import shutil
 import subprocess
@@ -9,7 +12,7 @@ from unittest.mock import patch
 from comma.media_contract import ClockDomain, PRIMARY
 from comma.media_ipc_v3 import EncodedEnvelope
 from zoompilot.feed_coordinator import FeedCoordinator, MediaInput, RawLayout, SourceFormat
-from zoompilot.feed_dispatcher import (FeedDispatcher, SyntheticRoadClient, SyntheticUiReader,
+from zoompilot.feed_dispatcher import (FeedDispatcher, LocalFrameTrace, SyntheticRoadClient, SyntheticUiReader,
                                        pack_nv12, secondary_size)
 from zoompilot.road_source import VisionIpcRoadSource
 from zoompilot.ffmpeg_backend import FFmpegBackendError, _EncodedOutput
@@ -71,9 +74,11 @@ class FakePersistentSession:
     instances = []
     fail_width = None
 
-    def __init__(self, *, width, height, fps, encoder, ffmpeg, synthetic_test, pixel_format, output_size):
+    def __init__(self, *, width, height, fps, encoder, ffmpeg, synthetic_test, pixel_format, output_size,
+                 completion_clock=None):
         self.width, self.fps = width, fps
         self.output_size = output_size
+        self.completion_clock = completion_clock
         self.pixels = None
         self.is_reaped = True
         self.outputs = deque()
@@ -89,7 +94,8 @@ class FakePersistentSession:
     def submit(self, rgba, *, sequence, captured_at_ns, epoch):
         self.pixels = rgba
         self.outputs.append(_EncodedOutput(sequence, captured_at_ns, epoch,
-                                           "idr", b"synthetic-sps-pps", b"synthetic-idr"))
+                                           "idr", b"synthetic-sps-pps", b"synthetic-idr",
+                                           self.completion_clock() if self.completion_clock else None))
         return True
 
     def read_latest(self):
@@ -193,6 +199,35 @@ class FeedDispatcherTests(unittest.TestCase):
             self.assertIsNone(FakePersistentSession.instances[-1].output_size)
             self.assertNotEqual(publisher.records[-1].epoch, record.epoch)
             dispatcher.close()
+
+    def test_observations_keep_profile_and_reset_epoch_without_logging_stale_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            trace = LocalFrameTrace(Path(directory), synthetic=True)
+            coordinator = FakeCoordinator({"ui": [raw_ui(4), raw_ui(1)]})
+            dispatcher = FeedDispatcher(coordinator, FakePublisher(), encoder="libx264",
+                                        synthetic_test=True, performance=trace)
+            with patch("zoompilot.feed_dispatcher.PersistentH264Session", FakePersistentSession):
+                dispatcher.reconcile(demand("ui"))
+                dispatcher.dispatch_once()
+                dispatcher.dispatch_once()  # Reset source sequence and drop old output.
+                dispatcher.dispatch_once()
+                dispatcher.reconcile({"feeds": [{"id": "ui", "profile": "secondary", "subscribers": 1}]})
+                coordinator.samples["ui"].append(raw_ui(2))
+                dispatcher.dispatch_once()
+                dispatcher.dispatch_once()
+                dispatcher.close()
+            trace.flush(0)
+            records = Path(directory, "dispatcher.jsonl").read_text().splitlines()
+            events = [json.loads(row) for row in records[1:]]
+            self.assertEqual([(e["stage"], e["profile"], e["sequence"]) for e in events], [
+                ("capture_admitted", "primary", 4), ("capture_admitted", "primary", 1),
+                ("encoded_for_dispatch", "primary", 1), ("capture_admitted", "secondary", 2),
+                ("encoded_for_dispatch", "secondary", 2),
+            ])
+            self.assertEqual(events[1]["epoch"], events[2]["epoch"])
+            self.assertEqual(events[3]["epoch"], events[4]["epoch"])
+            self.assertEqual(len({e["epoch"] for e in events}), 3)
+            self.assertNotIn("synthetic-idr", "".join(records))
 
     def test_retiring_encoder_blocks_only_its_own_replacement(self):
         coordinator = FakeCoordinator({"ui": [raw_ui(4)], "wide": []})

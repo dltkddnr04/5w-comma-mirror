@@ -17,7 +17,7 @@ import subprocess
 import threading
 import time
 import zlib
-from typing import Iterable
+from typing import Callable, Iterable
 
 from comma.media_contract import MAX_IPC_PAYLOAD, PRIMARY, QualityProfile
 from comma.media_ipc_v3 import EncodedEnvelope
@@ -377,6 +377,7 @@ class _EncodedOutput:
     kind: str
     config: bytes
     payload: bytes
+    completed_at_ns: int | None = None
 
 
 MAX_PACKET_BYTES = MAX_AU_BYTES + MAX_CONFIG_BYTES
@@ -428,7 +429,8 @@ class PersistentH264Session:
 
     def __init__(self, *, width: int, height: int, fps: int, encoder: str,
                  ffmpeg: str = "ffmpeg", synthetic_test: bool = False,
-                 pixel_format: str = "rgba", output_size: tuple[int, int] | None = None) -> None:
+                 pixel_format: str = "rgba", output_size: tuple[int, int] | None = None,
+                 completion_clock: Callable[[], int] | None = None) -> None:
         _validate_encoder(encoder, synthetic_test)
         if not 2 <= width <= MAX_WIDTH or not 2 <= height <= MAX_HEIGHT or width % 2 or height % 2:
             raise ValueError("persistent H.264 dimensions must be even and bounded")
@@ -437,6 +439,7 @@ class PersistentH264Session:
         self.width, self.height, self.fps = width, height, fps
         self.encoder, self.ffmpeg = encoder, ffmpeg
         self.synthetic_test = synthetic_test
+        self._completion_clock = completion_clock
         self.command = make_ffmpeg_command(width=width, height=height, fps=fps,
                                            encoder=encoder, ffmpeg=ffmpeg,
                                            synthetic_test=synthetic_test, persistent=True,
@@ -650,7 +653,8 @@ class PersistentH264Session:
         if not payload or len(payload) > MAX_AU_BYTES or len(self._config) > MAX_CONFIG_BYTES:
             raise FFmpegBackendError("persistent encoder access unit exceeds bounds")
         output = _EncodedOutput(source.sequence, source.captured_at_ns, source.epoch,
-                                "idr" if is_idr else "p", self._config, payload)
+                                "idr" if is_idr else "p", self._config, payload,
+                                self._completion_clock() if self._completion_clock is not None else None)
         self.frames_encoded += 1
         self._offer_output(output)
 

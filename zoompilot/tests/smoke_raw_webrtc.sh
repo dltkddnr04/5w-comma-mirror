@@ -23,9 +23,13 @@ for port in 18767 18768; do
   fi
 done
 url=http://127.0.0.1:18767/
+set --
+if [[ "${COMMA_RAW_WEBRTC_MEASURE:-0}" == "1" ]]; then
+  set -- --local-performance-dir "$stage/observations"
+fi
 PYTHONDONTWRITEBYTECODE=1 python3 -m zoompilot.feed_dispatcher --synthetic --encoder libx264 \
   --http-listen 127.0.0.1:18767 --publisher-listen 127.0.0.1:18768 \
-  --go-binary "$stage/mirror-integration" >"$stage/sender.log" 2>&1 &
+  --go-binary "$stage/mirror-integration" "$@" >"$stage/sender.log" 2>&1 &
 sender_pid=$!
 ready=0
 for ((i=0;i<100;i++)); do
@@ -63,3 +67,11 @@ assert min(counts) > 1000, counts
 print("RAW_WEBRTC_PIXELS_PASS", counts)
 print(json.dumps(video, indent=2))
 PY
+
+if [[ "${COMMA_RAW_WEBRTC_MEASURE:-0}" == "1" ]]; then
+  kill "$sender_pid"
+  wait "$sender_pid"
+  sender_pid=
+  python3 scripts/summarize_local_pipeline.py --directory "$stage/observations" \
+    --expect ui/primary --expect wide/secondary --expect narrow/secondary
+fi

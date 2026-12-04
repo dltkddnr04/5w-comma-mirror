@@ -210,6 +210,44 @@ class CMIPPublisher:
             connection.close()
 
 
+class LocalFrameTrace:
+    """Bounded metadata for one explicit local experiment. Flush after teardown."""
+
+    MAX_EVENTS = 4096
+
+    def __init__(self, directory: Path, synthetic: bool):
+        self.directory = directory
+        self.synthetic = synthetic
+        self.events = []
+        self.dropped = 0
+
+    def source_clock(self, clock):
+        if self.synthetic or clock == ClockDomain.MONOTONIC_NS:
+            return time.monotonic_ns
+        return lambda: time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+
+    def record(self, stage, feed, profile, epoch, sequence, captured_at_ns, clock, observed_ns):
+        if len(self.events) >= self.MAX_EVENTS:
+            self.dropped += 1
+            return
+        observed_clock = ("fixture.sender.monotonic_ns" if self.synthetic else "sender." + clock.value)
+        self.events.append({
+            "stage": stage, "feed": feed, "profile": profile.name, "epoch": epoch,
+            "sequence": sequence, "captured_ns": captured_at_ns, "source_clock": clock.value,
+            "observed_ns": observed_ns, "observed_clock": observed_clock,
+        })
+
+    def flush(self, exit_code):
+        path = self.directory / "dispatcher.jsonl"
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            header = {"kind": "local-frame-trace", "schema": 1, "participant": "dispatcher",
+                      "synthetic": self.synthetic, "event_count": len(self.events),
+                      "dropped": self.dropped, "exit_code": exit_code}
+            for row in (header, *self.events):
+                stream.write(json.dumps(row, separators=(",", ":")) + "\n")
+
+
 class MirrorIntegrationProcess:
     """Own the Go WebRTC process and its loopback publisher."""
 
@@ -222,6 +260,7 @@ class MirrorIntegrationProcess:
         publisher_listen: str = DEFAULT_PUBLISHER_LISTEN,
         ready_timeout_seconds: float = 30.0,
         lan_config: Path | None = None,
+        performance_log: Path | None = None,
         popen=subprocess.Popen,
     ) -> None:
         self.http_address = _split_loopback_address(http_listen)
@@ -230,6 +269,7 @@ class MirrorIntegrationProcess:
         self.workdir = Path(workdir)
         self.ready_timeout_seconds = ready_timeout_seconds
         self.lan_config = lan_config
+        self.performance_log = performance_log
         self._popen = popen
         self.process: subprocess.Popen | None = None
         self.publisher_address: tuple[str, int] | None = None
@@ -244,6 +284,7 @@ class MirrorIntegrationProcess:
             _format_address(self.http_address),
             "--publisher-listen",
             _format_address(self.requested_publisher_address),
+            *(["--local-performance-log", str(self.performance_log)] if self.performance_log is not None else []),
             *(["--lan-config", str(self.lan_config)] if self.lan_config is not None else []),
         ]
 
@@ -354,13 +395,15 @@ class FeedDispatcher:
     """Demand-reconciled latest-only dispatch from FeedCoordinator to CMIP."""
 
     def __init__(self, coordinator: FeedCoordinator, publisher: CMIPPublisher, *, encoder: str,
-                 ffmpeg: str = "ffmpeg", synthetic_test: bool = False, road_encoded: bool = False) -> None:
+                 ffmpeg: str = "ffmpeg", synthetic_test: bool = False, road_encoded: bool = False,
+                 performance: LocalFrameTrace | None = None) -> None:
         self.coordinator = coordinator
         self.publisher = publisher
         self.encoder = encoder
         self.ffmpeg = ffmpeg
         self.synthetic_test = synthetic_test
         self.road_encoded = road_encoded
+        self.performance = performance
         self.active: dict[str, _ActiveFeed] = {}
         self.last_errors: dict[str, str] = {}
         self._retry_after: dict[str, float] = {}
@@ -481,6 +524,9 @@ class FeedDispatcher:
                     sequence=output.sequence, captured_at_ns=output.captured_at_ns,
                     config=output.config, payload=output.payload,
                 ).encode()
+                if self.performance is not None and output.completed_at_ns is not None:
+                    self.performance.record("encoded_for_dispatch", feed_id, profile, output.epoch,
+                                            output.sequence, output.captured_at_ns, clock, output.completed_at_ns)
                 if not self.publisher.publish(record):
                     self.last_errors[feed_id] = "publisher_disconnected"
                     self._retire_after_fault(feed_id)
@@ -526,6 +572,8 @@ class FeedDispatcher:
                             else:
                                 raise ValueError("raw format does not belong to this feed")
                         if session is None:
+                            timing = ({"completion_clock": self.performance.source_clock(sample.clock_domain)}
+                                      if self.performance is not None else {})
                             session = PersistentH264Session(
                                 width=width, height=height, fps=profile.fps,
                                 pixel_format=raw_format.value,
@@ -533,14 +581,19 @@ class FeedDispatcher:
                                              if raw_format == SourceFormat.NV12 and profile == SECONDARY else None),
                                 encoder=self.encoder, ffmpeg=self.ffmpeg,
                                 synthetic_test=self.synthetic_test,
+                                **timing,
                             )
                             state.encoders[profile] = session
                             state.epochs[profile] = uuid.uuid4().hex
                             session.start()
-                        session.submit(
+                        admitted = session.submit(
                             pixels, sequence=sample.sequence,
                             captured_at_ns=sample.captured_at_ns, epoch=state.epochs[profile],
                         )
+                        if self.performance is not None and admitted:
+                            self.performance.record("capture_admitted", feed_id, profile, state.epochs[profile],
+                                                    sample.sequence, sample.captured_at_ns,
+                                                    sample.clock_domain, sample.captured_at_ns)
                     except (FFmpegBackendError, OSError, ValueError) as exc:
                         self.last_errors[feed_id] = _error_name(exc)
                         self._close_encoder(feed_id, state, profile)
@@ -718,7 +771,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--ready-timeout", type=float, default=30.0)
     parser.add_argument("--poll-interval", type=float, default=POLL_INTERVAL_SECONDS)
     parser.add_argument("--demand-poll-interval", type=float, default=DEMAND_POLL_SECONDS)
+    parser.add_argument("--local-performance-dir", type=Path,
+                        help="new private directory for bounded loopback RAW timing traces")
     args = parser.parse_args(argv)
+    if args.local_performance_dir is not None and (
+            args.lan_config is not None or args.road_source != "nv12" or args.probe_only or args.probe_encode
+            or Path(args.go_binary).name == "go"):
+        parser.error("performance traces require the prebuilt bridge and a local RAW sender without LAN signaling")
     if args.synthetic and args.encoder != SYNTHETIC_ENCODER:
         parser.error("--synthetic requires explicit --encoder libx264")
     if args.synthetic and args.road_source != "nv12":
@@ -742,7 +801,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def _run_generation(args, stop, enrollment):
+def _run_generation(args, stop, enrollment, performance=None):
     if stop.is_set():
         return 0
     integration = MirrorIntegrationProcess(
@@ -752,6 +811,7 @@ def _run_generation(args, stop, enrollment):
         publisher_listen=args.publisher_listen,
         ready_timeout_seconds=args.ready_timeout,
         lan_config=enrollment.config if enrollment is not None else None,
+        performance_log=performance.directory / "bridge.jsonl" if performance is not None else None,
     )
     publisher = None
     dispatcher = None
@@ -777,7 +837,8 @@ def _run_generation(args, stop, enrollment):
         if not publisher.connect():
             raise DispatchError("Go CMIP listener refused loopback connection")
         dispatcher = FeedDispatcher(coordinator, publisher, encoder=args.encoder, ffmpeg=args.ffmpeg,
-                                    synthetic_test=args.synthetic, road_encoded=road_encoded)
+                                    synthetic_test=args.synthetic, road_encoded=road_encoded,
+                                    performance=performance)
         print("feed dispatcher ready; awaiting local viewer demand", file=sys.stderr)
         next_demand_poll = next_network_check = 0.0
         while not stop.is_set():
@@ -852,6 +913,24 @@ def main(argv: list[str] | None = None) -> int:
         if args.probe_only:
             print(f"FFmpeg backend ready: {args.encoder}")
             return 0
+        if args.local_performance_dir is not None:
+            try:
+                directory = args.local_performance_dir.resolve()
+                directory.mkdir(mode=0o700)
+            except OSError:
+                report("cannot create a new private performance directory")
+                return 2
+            performance = LocalFrameTrace(directory, args.synthetic)
+            status = 2
+            try:
+                status = _run_generation(args, stop, None, performance)
+            finally:
+                try:
+                    performance.flush(status)
+                except OSError:
+                    report("local performance trace could not be written")
+                    status = 2
+            return status
         if enrollment is None:
             return _run_generation(args, stop, None)
         return supervise_lan(enrollment.address_status, lambda: _run_generation(args, stop, enrollment),
