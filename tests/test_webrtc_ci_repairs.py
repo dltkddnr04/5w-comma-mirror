@@ -69,6 +69,16 @@ class WebRtcCiRepairTests(unittest.TestCase):
         self.assertIn("run: bash lan-smoke.sh --discovery", release)
         self.assertNotIn("continue-on-error: true", release)
 
+    def test_browser_fixture_has_privileged_deadline_but_runs_chrome_unprivileged(self):
+        harness = (ROOT / "webrtc/lan-browser-smoke.sh").read_text(encoding="utf-8")
+        self.assertIn("sudo -n timeout --signal=TERM --kill-after=12s 165s unshare --net --mount", harness)
+        self.assertIn('setpriv --reuid="$uid" --regid="$gid" --clear-groups env HOME="$user_home"', harness)
+        self.assertIn('mount --bind "$stage/isolation-home" "$user_home"', harness)
+        self.assertNotIn("sudo -n -u", harness)
+        self.assertNotIn("--no-sandbox", harness)
+        self.assertIn("COMMA_LAN_BROWSER_SMOKE=untrusted", harness)
+        self.assertIn("COMMA_LAN_BROWSER_SMOKE=trusted", harness)
+
     def test_lan_smoke_routes_discovery_over_a_separate_client_veth(self):
         harness = (ROOT / "webrtc/lan-smoke.sh").read_text(encoding="utf-8")
         move = harness.index('ip link set smoke1 netns "$client_ns_pid"')

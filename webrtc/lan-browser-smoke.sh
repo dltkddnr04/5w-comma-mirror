@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 chrome="${CHROME_BIN:-$(command -v google-chrome || command -v chromium || true)}"
 node="$(command -v node)"
 [[ -x "$chrome" ]] || { echo "Chrome with H.264 and the standard sandbox is required" >&2; exit 2; }
-for bin in ip unshare nsenter sudo certutil openssl curl ffmpeg python3; do command -v "$bin" >/dev/null; done
+for bin in ip unshare nsenter setpriv sudo timeout certutil openssl curl ffmpeg python3; do command -v "$bin" >/dev/null; done
 stage="$(mktemp -d /tmp/comma-lan-browser-smoke.XXXXXX)"
 trap 'rm -rf -- "$stage"' EXIT
 umask 077
@@ -32,9 +32,13 @@ openssl x509 -req -in "$stage/leaf.csr" -CA "$stage/root.pem" -CAkey "$stage/roo
     -CAcreateserial -days 1 -extfile "$stage/x509.ext" -out "$stage/cert.pem" 2>/dev/null
 printf '{"bind":"192.168.240.2:8769","scope":"192.168.240.0/24","interface":"smoke0","certificate":"cert.pem","private_key":"key.pem","token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","browser_viewer":true}\n' > "$stage/lan.json"
 echo "LAN_BROWSER_PHASE configure isolated network and test CA home"
-sudo -n unshare --net --mount bash -s -- "$stage" "$chrome" "$node" "$(id -u)" "$HOME" <<'NAMESPACE'
+# The watchdog must share the namespace supervisor's privileges, or it
+# cannot guarantee termination of a stalled root-owned setup process.
+sudo -n timeout --signal=TERM --kill-after=12s 165s unshare --net --mount bash -s -- \
+    "$stage" "$chrome" "$node" "$(id -u)" "$(id -g)" "$HOME" <<'NAMESPACE'
 set -euo pipefail
-stage=$1 chrome=$2 node=$3 uid=$4 user_home=$5
+stage=$1 chrome=$2 node=$3 uid=$4 gid=$5 user_home=$6
+[[ "$uid" =~ ^[1-9][0-9]*$ && "$gid" =~ ^[0-9]+$ ]]
 [[ "$user_home" == /* && "$user_home" != / && -d "$user_home" ]]
 for item in "$stage" "$chrome" "$node"; do
     [[ "$item" != "$user_home/"* ]] || { echo "Fixture stage and tools must be outside the runner home mount" >&2; exit 2; }
@@ -46,16 +50,38 @@ ip link set lo up
 ip link add smoke0 type veth peer name smoke1
 ip addr add 192.168.240.2/24 dev smoke0
 ip link set smoke0 up
-as_user() (exec sudo -n -u "#$uid" -H -- env "$@")
+as_user() (
+    exec setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs \
+        env HOME="$user_home" "$@"
+)
 sender_pid=
 fixture_pid=
 browser_ns_pid=
 cleanup() {
+    trap - EXIT
+    echo "LAN_BROWSER_PHASE reap fixture processes"
     for pid in "$fixture_pid" "$sender_pid" "$browser_ns_pid"; do
-        if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+        if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; fi
+    done
+    local round running
+    for ((round=0;round<20;round++)); do
+        running=0
+        for pid in "$fixture_pid" "$sender_pid" "$browser_ns_pid"; do
+            if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then running=1; fi
+        done
+        [[ "$running" == 1 ]] || break
+        sleep 0.1
+    done
+    for pid in "$fixture_pid" "$sender_pid" "$browser_ns_pid"; do
+        if [[ -n "$pid" ]]; then
+            kill -KILL "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+        fi
     done
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 unshare --net sleep 200 &
 browser_ns_pid=$!
 sender_ns="$(readlink /proc/self/ns/net)"
@@ -70,7 +96,13 @@ ip link set smoke1 netns "$browser_ns_pid"
 nsenter -t "$browser_ns_pid" -n -- ip link set lo up
 nsenter -t "$browser_ns_pid" -n -- ip addr add 192.168.240.3/24 dev smoke1
 nsenter -t "$browser_ns_pid" -n -- ip link set smoke1 up
-as_browser() (exec nsenter -t "$browser_ns_pid" -n -- sudo -n -u "#$uid" -H -- env "$@")
+as_browser() (
+    # Restore the unprivileged runner identity without a nested sudo/PAM
+    # session. Chrome keeps its standard sandbox, including its normal
+    # ability to select the sandbox backend supported by the runner.
+    exec nsenter -t "$browser_ns_pid" -n -- \
+        setpriv --reuid="$uid" --regid="$gid" --clear-groups env HOME="$user_home" "$@"
+)
 echo "LAN_BROWSER_PHASE wait for HTTPS readiness across veth"
 as_user ./sender --lan-config lan.json &
 sender_pid=$!

@@ -94,10 +94,24 @@ jobs:
       - name: Verify private HTTPS browser video on trusted main
         timeout-minutes: 5
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
         run: |
           export CHROME_BIN="$(command -v google-chrome)"
           echo "Starting isolated browser and TLS fixture"
-          timeout --signal=TERM --kill-after=10s 210s bash webrtc/lan-browser-smoke.sh
+          timeout --signal=TERM --kill-after=10s 210s bash webrtc/lan-browser-smoke.sh \
+            2>&1 | tee "$RUNNER_TEMP/lan-browser-phases.log"
+      - name: Record synthetic LAN browser phases
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          phases="$RUNNER_TEMP/lan-browser-phases.log"
+          if [ -f "$phases" ]; then
+            {
+              echo '### Private HTTPS browser smoke'
+              echo '```text'
+              grep -E '^LAN_BROWSER_PHASE [a-zA-Z0-9 -]+$|^LAN_BROWSER_(UNTRUSTED_CERT_REJECTED|RTP_PIXELS_AUTH_PASS)$' "$phases" || true
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
       - uses: android-actions/setup-android@v3
         with:
           packages: 'platforms;android-35 build-tools;35.0.0'
