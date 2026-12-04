@@ -9,12 +9,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from collections import deque
+from io import BufferedReader
 import os
 import queue
 import re
 import subprocess
 import threading
 import time
+import zlib
 from typing import Iterable
 
 from comma.media_contract import MAX_IPC_PAYLOAD, PRIMARY, QualityProfile
@@ -141,23 +143,43 @@ def probe_backend(
     available = encoder in names
     if not available:
         raise FFmpegBackendError(f"requested FFmpeg encoder is unavailable: {encoder}")
-    if persistent and "h264_metadata" not in list_bitstream_filters(ffmpeg, timeout_seconds):
-        raise FFmpegBackendError("persistent H.264 output requires FFmpeg h264_metadata AUD insertion")
+    if persistent and not {"h264_metadata", "h264_mp4toannexb"}.issubset(
+            list_bitstream_filters(ffmpeg, timeout_seconds)):
+        raise FFmpegBackendError("persistent H.264 output requires FFmpeg Annex-B and AUD filters")
     result = BackendProbe(ffmpeg, encoder, True, names)
     if run_synthetic_frame:
         frame = bytes((0, 0, 0, 255)) * (64 * 64)
-        encode_rgba_record(
-            frame,
-            width=64,
-            height=64,
-            sequence=1,
-            captured_at_ns=1,
-            epoch="ffmpeg-probe",
-            encoder=encoder,
-            ffmpeg=ffmpeg,
-            synthetic_test=synthetic_test,
-            timeout_seconds=min(timeout_seconds, 3.0),
-        )
+        if persistent:
+            session = PersistentH264Session(width=64, height=64, fps=5, encoder=encoder,
+                                            ffmpeg=ffmpeg, synthetic_test=synthetic_test)
+            try:
+                session.start()
+                session.submit(frame, sequence=1, captured_at_ns=time.monotonic_ns(), epoch="ffmpeg-probe")
+                deadline = time.monotonic() + timeout_seconds
+                while time.monotonic() < deadline:
+                    output = session.read_latest()
+                    if output is not None and output.kind == "idr":
+                        break
+                    time.sleep(0.01)
+                else:
+                    raise FFmpegBackendError("persistent FFmpeg single-frame probe timed out")
+            finally:
+                session.close()
+                if not session._reaped.wait(1.6) or not session.reaped:
+                    raise FFmpegBackendError("persistent FFmpeg probe did not release its process")
+        else:
+            encode_rgba_record(
+                frame,
+                width=64,
+                height=64,
+                sequence=1,
+                captured_at_ns=1,
+                epoch="ffmpeg-probe",
+                encoder=encoder,
+                ffmpeg=ffmpeg,
+                synthetic_test=synthetic_test,
+                timeout_seconds=min(timeout_seconds, 3.0),
+            )
         result = BackendProbe(ffmpeg, encoder, True, names, synthetic_frame_ok=True)
     return result
 
@@ -229,7 +251,7 @@ def make_ffmpeg_command(
         command += ["-profile:v", "baseline", "-level:v", "3.1"]
         if persistent:
             command += ["-tune", "zerolatency", "-preset", "ultrafast",
-                        "-x264-params", f"aud=1:repeat-headers=1:keyint={fps}:min-keyint={fps}:scenecut=0"]
+                        "-x264-params", f"aud=0:repeat-headers=1:keyint={fps}:min-keyint={fps}:scenecut=0"]
         else:
             command += ["-x264-params", "repeat-headers=1:keyint=1:min-keyint=1:scenecut=0"]
     elif persistent:
@@ -237,8 +259,13 @@ def make_ffmpeg_command(
         # support and actual keyframe/config behavior remain a target gate.
         command += ["-force_key_frames", f"expr:gte(n,n_forced*{fps})"]
     if persistent:
-        command += ["-bsf:v", "h264_metadata=aud=insert"]
-    command += ["-f", "h264", "pipe:1"]
+        # Global BSFs run before tee. Both slaves receive the same Annex-B
+        # packet. Write its length and checksum first to avoid pipe deadlock.
+        command += ["-bsf:v", "h264_mp4toannexb,h264_metadata=aud=insert",
+                    "-map", "0:v:0", "-f", "tee",
+                    "[f=framecrc:flush_packets=1]pipe:{metadata_fd}|[f=h264:flush_packets=1]pipe:1"]
+    else:
+        command += ["-f", "h264", "pipe:1"]
     return command
 
 
@@ -352,69 +379,40 @@ class _EncodedOutput:
     payload: bytes
 
 
-class AnnexBAccessUnitParser:
-    """Bounded AUD-framed Annex-B parser for FFmpeg's persistent output pipe."""
+MAX_PACKET_BYTES = MAX_AU_BYTES + MAX_CONFIG_BYTES
+MAX_FRAMECRC_LINE = 1024
 
-    def __init__(self, max_bytes: int = MAX_CONFIG_BYTES + MAX_AU_BYTES + 4096) -> None:
-        self.max_bytes = max_bytes
-        self._buffer = bytearray()
-        self._current = None
-        self._prefix = b""
 
-    @staticmethod
-    def _starts(data: bytes) -> list[tuple[int, int, int]]:
-        starts = []
-        offset = 0
-        while offset + 3 <= len(data):
-            if data[offset:offset + 4] == b"\x00\x00\x00\x01":
-                prefix = 4
-            elif data[offset:offset + 3] == b"\x00\x00\x01":
-                prefix = 3
-            else:
-                offset += 1
-                continue
-            nal_offset = offset + prefix
-            if nal_offset < len(data):
-                starts.append((offset, prefix, data[nal_offset] & 0x1F))
-            offset = nal_offset
-        return starts
-
-    def feed(self, data: bytes) -> list[bytes]:
-        if not isinstance(data, bytes):
-            raise TypeError("Annex-B input must be owned bytes")
-        self._buffer.extend(data)
-        if len(self._buffer) > self.max_bytes:
-            raise FFmpegBackendError("persistent encoder access-unit buffer exceeds bound")
-        starts = self._starts(self._buffer)
-        aud_positions = [start for start, _, kind in starts if kind == 9]
-        if self._current is None and aud_positions:
-            self._current = aud_positions[0]
-            self._prefix = bytes(self._buffer[:self._current])
-        complete = []
-        if self._current is None:
-            return complete
-        later = [position for position in aud_positions if position > self._current]
-        for next_start in later:
-            unit = self._prefix + bytes(self._buffer[self._current:next_start])
-            if unit:
-                complete.append(unit)
-            self._prefix = b""
-            self._current = next_start
-        if later:
-            del self._buffer[:self._current]
-            self._current = 0
-        return complete
-
-    def flush(self) -> list[bytes]:
-        if self._current is None:
-            if self._buffer:
-                raise FFmpegBackendError("persistent encoder output ended before an AUD")
-            return []
-        unit = self._prefix + bytes(self._buffer[self._current:])
-        self._buffer.clear()
-        self._current = None
-        self._prefix = b""
-        return [unit] if unit else []
+def _read_framed_packet(headers, payload, expected_sequence: int, fps: int) -> bytes:
+    """Read one tee packet using its framecrc record, not a pipe read boundary."""
+    timebase = f"#tb 0: 1/{fps}".encode()
+    correct_timebase = expected_sequence > 0
+    for _ in range(16):
+        line = headers.readline(MAX_FRAMECRC_LINE + 1)
+        if not line or not line.endswith(b"\n") or len(line) > MAX_FRAMECRC_LINE:
+            raise FFmpegBackendError("persistent encoder packet metadata missing or oversized")
+        if not line.startswith(b"#"):
+            break
+        if expected_sequence != 0:
+            raise FFmpegBackendError("unexpected persistent encoder packet metadata header")
+        if line.startswith(b"#tb "):
+            correct_timebase = line.strip() == timebase
+    else:
+        raise FFmpegBackendError("too many persistent encoder metadata headers")
+    fields = line.split(b",", 6)
+    try:
+        stream, dts, pts, _duration, size = map(int, fields[:5])
+        checksum = int(fields[5].strip(), 16)
+    except (IndexError, ValueError) as exc:
+        raise FFmpegBackendError("invalid persistent encoder packet metadata") from exc
+    if (not correct_timebase or stream != 0 or dts != expected_sequence
+            or pts != expected_sequence or not 0 < size <= MAX_PACKET_BYTES
+            or not 0 <= checksum <= 0xffffffff):
+        raise FFmpegBackendError("persistent encoder packet order, timebase or size invalid")
+    unit = payload.read(size)
+    if len(unit) != size or zlib.adler32(unit, 0) != checksum:
+        raise FFmpegBackendError("persistent encoder packet length or checksum mismatch")
+    return unit
 
 
 class PersistentH264Session:
@@ -447,6 +445,7 @@ class PersistentH264Session:
         if self.frame_bytes > MAX_RAW_BYTES:
             raise ValueError("encoder frame exceeds the byte bound")
         self._process = None
+        self._packet_metadata = None
         self._input: queue.Queue[_RawInput] = queue.Queue(maxsize=1)
         self._output: queue.Queue[_EncodedOutput] = queue.Queue(maxsize=1)
         self._pending = deque()
@@ -478,13 +477,19 @@ class PersistentH264Session:
             raise FFmpegBackendError("persistent encoder session is closed")
         if self._process is not None:
             return
+        read_fd, write_fd = os.pipe()
+        self._packet_metadata = os.fdopen(read_fd, "rb")
         try:
+            command = self.command[:-1] + [self.command[-1].format(metadata_fd=write_fd)]
             self._process = subprocess.Popen(
-                self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, bufsize=0, close_fds=True,
+                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, bufsize=0, pass_fds=(write_fd,),
             )
         except OSError as exc:
+            self._packet_metadata.close()
             raise FFmpegBackendError("persistent FFmpeg encoder could not start") from exc
+        finally:
+            os.close(write_fd)
         self._started_at = time.monotonic()
         self._threads = [
             threading.Thread(target=self._write_loop, name="comma-h264-input", daemon=True),
@@ -596,26 +601,16 @@ class PersistentH264Session:
 
     def _read_loop(self) -> None:
         assert self._process is not None and self._process.stdout is not None
-        parser = AnnexBAccessUnitParser()
-        descriptor = self._process.stdout.fileno()
+        assert self._packet_metadata is not None
+        # FileIO.read(n) can return fewer bytes while a packet is being
+        # written. BufferedReader.read(n) combines short reads until n or EOF.
+        sequence = 0
         try:
-            while not self._stop.is_set():
-                try:
-                    chunk = os.read(descriptor, 64 * 1024)
-                except OSError:
-                    if self._stop.is_set():
-                        break
-                    raise
-                if not chunk:
-                    break
-                for unit in parser.feed(chunk):
+            with BufferedReader(self._process.stdout) as payload:
+                while not self._stop.is_set():
+                    unit = _read_framed_packet(self._packet_metadata, payload, sequence, self.fps)
                     self._consume_access_unit(unit)
-            if not self._stop.is_set():
-                for unit in parser.flush():
-                    self._consume_access_unit(unit)
-                code = self._process.poll()
-                if code not in (0, None):
-                    self._set_failure("persistent FFmpeg encoder exited unexpectedly")
+                    sequence += 1
         except (OSError, FFmpegBackendError, ValueError) as exc:
             if not self._stop.is_set():
                 message = str(exc) if isinstance(exc, FFmpegBackendError) else "persistent FFmpeg output failed"
@@ -626,8 +621,8 @@ class PersistentH264Session:
             return
         nals = _annex_b_units(unit)
         frame_types = {kind for kind, _ in nals}
-        if not frame_types.intersection({1, 5}):
-            return
+        if not frame_types.intersection({1, 5}) or sum(kind == 9 for kind, _ in nals) != 1:
+            raise FFmpegBackendError("encoder packet is not one Annex-B picture")
         is_idr = 5 in frame_types
         config_types = frame_types.intersection({7, 8})
         old_config = self._config
@@ -727,7 +722,7 @@ class PersistentH264Session:
                         process.wait(timeout=0.5)
                     except subprocess.TimeoutExpired:
                         return
-                for stream in (process.stdin, process.stdout):
+                for stream in (process.stdin, process.stdout, self._packet_metadata):
                     if stream is not None:
                         try:
                             stream.close()

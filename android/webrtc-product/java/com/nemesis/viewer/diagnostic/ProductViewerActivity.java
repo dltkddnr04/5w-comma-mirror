@@ -181,10 +181,6 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         super.onDestroy();
     }
 
-    final void setLiveThumbnailsForTest(boolean enabled) {
-        setLiveThumbnails(enabled);
-    }
-
     // Per Activity opt-in until simultaneous decoding is qualified on Gen5W.
     private void setLiveThumbnails(boolean enabled) {
         if (Looper.myLooper() != Looper.getMainLooper()) throw new IllegalStateException("UI thread required");

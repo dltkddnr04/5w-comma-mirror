@@ -49,6 +49,7 @@ public final class ProductUiInstrumentation extends Instrumentation {
             onMain(() -> {
                 require("Enroll sender".equals(state()) && field("textureView") == null);
                 require(!activityLabel("Driver unavailable").isEnabled());
+                require(activityLabel("Try multiview").isEnabled() && thumbnails().isEmpty());
                 dumpDiagnostics("first-launch");
                 return null;
             });
@@ -131,7 +132,8 @@ public final class ProductUiInstrumentation extends Instrumentation {
             if (simultaneousMode) {
                 phase = "simultaneous thumbnail enable";
                 onMain(() -> {
-                    ((ProductViewerActivity) activity).setLiveThumbnailsForTest(true);
+                    require(activityLabel("Try multiview").performClick());
+                    require(activityLabel("Single view").isEnabled());
                     return null;
                 });
                 await(this::simultaneousRgb, 20000);
@@ -160,6 +162,23 @@ public final class ProductUiInstrumentation extends Instrumentation {
                 phase = "independent wide recovery";
                 signal("lan-resume-wide");
                 await(this::simultaneousRgb, 20000);
+
+                phase = "single view button releases secondary decoders";
+                onMain(() -> {
+                    require(activityLabel("Single view").performClick());
+                    require(activityLabel("Try multiview").isEnabled() && thumbnails().isEmpty());
+                    return null;
+                });
+                await(() -> "wide".equals(selected()) && showingColor(1)
+                        && leasedFeeds().equals(java.util.Collections.singleton("wide")), 15000);
+
+                phase = "multiview button reinitializes both secondary decoders";
+                onMain(() -> {
+                    require(activityLabel("Try multiview").performClick());
+                    require(activityLabel("Single view").isEnabled());
+                    return null;
+                });
+                await(() -> "wide".equals(selected()) && simultaneousRgb(), 20000);
 
                 phase = "focus loss clears every decoder";
                 signal("lan-background");
@@ -300,14 +319,18 @@ public final class ProductUiInstrumentation extends Instrumentation {
             TextureView view = thumbnailView(feed);
             if (thumbnail == null || !textureColor(view, colorChannel(feed)) || tileCovered(feed)) return false;
         }
+        java.util.Set<?> leased = leasedFeeds();
+        return leased.size() == 3 && leased.contains("ui") && leased.contains("wide")
+                && leased.contains("narrow") && !leased.contains("driver");
+    }
+
+    private java.util.Set<?> leasedFeeds() throws Exception {
         Field leasesField = ProductViewerActivity.class.getDeclaredField("DECODER_LEASES");
         leasesField.setAccessible(true);
         Object leases = leasesField.get(null);
         Field held = leases.getClass().getDeclaredField("held");
         held.setAccessible(true);
-        java.util.Set<String> leased = (java.util.Set<String>) held.get(leases);
-        return leased.size() == 3 && leased.contains("ui") && leased.contains("wide")
-                && leased.contains("narrow") && !leased.contains("driver");
+        return (java.util.Set<?>) held.get(leases);
     }
 
     private int colorChannel(String feed) {
@@ -416,12 +439,7 @@ public final class ProductUiInstrumentation extends Instrumentation {
     private boolean allDecodersDetached() throws Exception {
         if (field("textureView") != null || field("target") != null || field("session") != null
                 || !thumbnails().isEmpty()) return false;
-        Field leasesField = ProductViewerActivity.class.getDeclaredField("DECODER_LEASES");
-        leasesField.setAccessible(true);
-        Object leases = leasesField.get(null);
-        Field held = leases.getClass().getDeclaredField("held");
-        held.setAccessible(true);
-        return ((java.util.Set<?>) held.get(leases)).isEmpty();
+        return leasedFeeds().isEmpty();
     }
 
     private boolean decodedPixels() throws Exception {

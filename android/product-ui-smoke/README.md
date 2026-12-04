@@ -38,7 +38,8 @@ To run the additional, isolated opt-in simultaneous-thumbnail acceptance on a
 disposable API 19 x86 emulator, pass `--simultaneous-thumbnails` to
 `run-android.py`. It checks actual pixels on the primary and both secondary
 TextureViews, switching while the other tiles remain live, a per-feed pause and
-recovery, and Activity background/foreground cleanup. The host only handles
+recovery, the shipping **Single view** and **Try multiview** buttons,
+lease release and reinitialization, and Activity background/foreground cleanup. The host only handles
 fixed instrumentation signals and HOME/foreground actions. A dedicated
 `ANDROID_PRODUCT_UI_SIMULTANEOUS_THREE_SURFACES_PASS` marker plus the standard
 instrumentation success code is required. Failure to open three decoders is a

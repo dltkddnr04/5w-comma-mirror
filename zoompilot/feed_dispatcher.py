@@ -430,10 +430,7 @@ class FeedDispatcher:
                 if output is None:
                     continue
                 clock = state.raw_signature[-1]
-                # The Annex-B reader needs the next AUD to delimit an AU.
-                output_budget_ns = DEFAULT_MAX_FRAME_AGE_NS + 1_000_000_000 // profile.fps
-                if (output.epoch != state.epochs[profile]
-                        or not self._fresh(output.captured_at_ns, clock, output_budget_ns)):
+                if output.epoch != state.epochs[profile] or not self._fresh(output.captured_at_ns, clock):
                     self._close_encoder(feed_id, state, profile)
                     self.last_errors[feed_id] = "stale_encoder_output"
                     continue

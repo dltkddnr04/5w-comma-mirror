@@ -265,7 +265,7 @@ def run(args, stage, *, product_ui=False, three_feeds=False, simultaneous_thumbn
             command_line += [package + "/" + runner]
             instrumentation = subprocess.Popen(command_line, stdout=log, stderr=log)
             cleanup.callback(terminate, instrumentation)
-            deadline = time.monotonic() + (150 if simultaneous_thumbnails else (110 if product_ui else 85))
+            deadline = time.monotonic() + (190 if simultaneous_thumbnails else (110 if product_ui else 85))
             signaled = set()
             controls = ("pause", "resume", "pause-ui", "resume-ui", "pause-wide", "resume-wide",
                         "pause-narrow", "resume-narrow", "background", "foreground")

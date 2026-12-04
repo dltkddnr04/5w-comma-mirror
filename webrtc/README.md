@@ -35,8 +35,10 @@ local subscriber demand with source leases and forwards encoded access units.
 For raw ZoomPilot UI and road demand, the dispatcher runs one persistent FFmpeg
 process per admitted feed/profile. The global cap of three includes processes
 being reaped. Its
-one-frame latest-input slot and one-AU output slot are bounded; FFmpeg's AUD
-framing maps encoded access units back to source sequence/timestamp metadata.
+one-frame latest-input slot and one-AU output slot are bounded. FFmpeg tee
+writes packet length, order and Adler-32 metadata to a separate pipe before
+writing the matching Annex-B packet. The sender verifies both before mapping
+the packet to the original source sequence and timestamp.
 The process requests periodic IDRs and disables B-frame reordering. If the
 encoded output slot overruns, the subscriber is held until a fresh IDR with
 cached SPS/PPS restores its decoder chain. Demand removal, source epoch reset,
@@ -53,10 +55,10 @@ path. It requires a stream that is already running.
 
 Run `bash zoompilot/tests/smoke_raw_webrtc.sh` from the repository root to
 exercise the same coordinator, encoder and CMIP paths with synthetic raw
-input. The smoke checks three decoded browser colors and dimensions. Annex-B
-framing waits for the next AUD, which adds up to a frame interval during
-regular capture. This design does not demonstrate a 100 ms end-to-end budget
-for the 5 FPS profile. The Android candidate starts in single view. Its
+input. The smoke checks three decoded browser colors and dimensions. A separate
+5 FPS test decodes frames emitted before the next raw input is sent. This removes
+the parser's extra frame interval. The 100 ms end-to-end target requires device
+measurement. The Android candidate starts in single view. Its
 **Try multiview** button enables the public thumbnails for the current Activity.
 
 To build the host integration bundle:

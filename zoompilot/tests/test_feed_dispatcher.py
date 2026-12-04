@@ -258,7 +258,8 @@ class FeedDispatcherTests(unittest.TestCase):
             deadline = time.monotonic() + 4
             while time.monotonic() < deadline:
                 dispatcher.dispatch_once()
-                if sum(unit.feed_id == "narrow" for unit in publisher.records) >= 6:
+                if all(sum(unit.feed_id == feed for unit in publisher.records) >= 6
+                       for feed in ("ui", "wide", "narrow")):
                     break
                 time.sleep(0.008)
             sessions = [session for state in dispatcher.active.values() for session in state.encoders.values()]

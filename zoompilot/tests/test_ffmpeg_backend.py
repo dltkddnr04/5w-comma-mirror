@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from io import BytesIO
+import zlib
+
 import subprocess
 import sys
 import shutil
@@ -14,6 +17,7 @@ from zoompilot.ffmpeg_backend import (
     PRODUCT_ENCODER,
     SYNTHETIC_ENCODER,
     _EncodedOutput,
+    _read_framed_packet,
     encode_rgba_record,
     list_encoders,
     list_bitstream_filters,
@@ -73,9 +77,57 @@ class FFmpegBackendTests(unittest.TestCase):
     def test_persistent_probe_requires_aud_filter(self) -> None:
         with patch("zoompilot.ffmpeg_backend.list_encoders", return_value=frozenset({SYNTHETIC_ENCODER})), \
                 patch("zoompilot.ffmpeg_backend.list_bitstream_filters", return_value=frozenset()):
-            with self.assertRaisesRegex(FFmpegBackendError, "AUD insertion"):
+            with self.assertRaisesRegex(FFmpegBackendError, "AUD filters"):
                 probe_backend(encoder=SYNTHETIC_ENCODER, synthetic_test=True, persistent=True)
         self.assertIn("h264_metadata", list_bitstream_filters())
+
+    def test_framed_packet_rejects_missing_bytes_corruption_and_wrong_order(self):
+        header = b"#tb 0: 1/5\n"
+        data = b"h264"
+        row = f"0,0,0,1,{len(data)},{zlib.adler32(data, 0):#x}\n".encode()
+        self.assertEqual(_read_framed_packet(BytesIO(header + row), BytesIO(data), 0, 5), data)
+        for metadata, body in ((header + row, b"h263"), (header + row, b"h26"),
+                               (header + row.replace(b",0,0,", b",1,0,"), data),
+                               (header + row.replace(b",4,", b",2000000,"), data),
+                               (header.replace(b"1/5", b"1/20") + row, data),
+                               (header + b"x" * 1025, data)):
+            with self.subTest(metadata=metadata[:48]):
+                with self.assertRaises(FFmpegBackendError):
+                    _read_framed_packet(BytesIO(metadata), BytesIO(body), 0, 5)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg must be installed")
+    def test_five_fps_delivers_every_picture_before_next_submission(self):
+        session = PersistentH264Session(width=64, height=64, fps=5,
+                                        encoder=SYNTHETIC_ENCODER, synthetic_test=True)
+        outputs = []
+        try:
+            session.start()
+            pid = session.pid
+            for seq in range(1, 9):
+                captured = time.monotonic_ns()
+                rgba = bytes((seq * 24, 15, 80, 255)) * (64 * 64)
+                session.submit(rgba, sequence=seq, captured_at_ns=captured, epoch="serial-5fps")
+                deadline = time.monotonic() + 1.0
+                output = None
+                while output is None and time.monotonic() < deadline:
+                    output = session.read_latest()
+                    if output is None:
+                        time.sleep(0.005)
+                self.assertIsNotNone(output, f"picture {seq} was held until a later input")
+                self.assertEqual((output.sequence, output.captured_at_ns, session.pid), (seq, captured, pid))
+                outputs.append(output)
+        finally:
+            session.close()
+            self.assertTrue(session._reaped.wait(2))
+        self.assertEqual([o.kind for o in outputs], ["idr", "p", "p", "p", "p", "idr", "p", "p"])
+        annexb = b"".join((o.config if o.kind == "idr" else b"") + o.payload for o in outputs)
+        pixels = subprocess.run(
+            ["ffmpeg", "-v", "error", "-f", "h264", "-i", "pipe:0", "-f", "rawvideo",
+             "-pix_fmt", "rgb24", "pipe:1"],
+            input=annexb, capture_output=True, check=True, timeout=5).stdout
+        size = 64 * 64 * 3
+        self.assertEqual(len(pixels), len(outputs) * size)
+        self.assertGreater(pixels[-size], pixels[0] + 100)
 
     def test_persistent_session_encodes_idr_and_interframes_in_one_process(self) -> None:
         ffmpeg = shutil.which("ffmpeg")
