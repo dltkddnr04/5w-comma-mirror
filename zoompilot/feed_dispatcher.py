@@ -1,7 +1,7 @@
 """Supervise the local WebRTC bridge and dispatch demanded ZoomPilot feeds.
 
-The normal path reads the owned raw UI IPC and already-published Cereal road
-H.264 topics. It never opens V4L2 camera input or starts a road encoder.
+The normal path reads owned raw UI IPC and read-only VisionIPC road frames.
+Explicit passive mode uses already-published Cereal H.264 instead.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ import argparse
 from dataclasses import dataclass, replace
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -25,19 +26,21 @@ from comma.media_ipc_v3 import EncodedEnvelope
 from zoompilot.feed_coordinator import BackendUnavailable, FeedCoordinator, MediaInput, SourceFormat
 from zoompilot.ffmpeg_backend import (
     FFmpegBackendError,
+    MAX_WIDTH, MAX_HEIGHT, MAX_RAW_BYTES,
+    PersistentH264Session,
     PRODUCT_ENCODER,
     SYNTHETIC_ENCODER,
-    encode_rgba_record,
     probe_backend,
 )
-from zoompilot.road_source import H264CerealSource
+from zoompilot.road_source import DEFAULT_MAX_FRAME_AGE_NS, H264CerealSource, VisionIpcRoadSource
 from zoompilot.ui_source import UnixFrameReceiver
 
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_UI_SOCKET = "/data/5w-comma-mirror/ui.sock"
+MAX_ENCODER_PROCESSES = 3
 MAX_CMIP_RECORD_BYTES = 8 * 1024 * 1024
-POLL_INTERVAL_SECONDS = 0.05
+POLL_INTERVAL_SECONDS = 0.01
 DEMAND_POLL_SECONDS = 0.20
 DEFAULT_HTTP_LISTEN = "127.0.0.1:8767"
 DEFAULT_PUBLISHER_LISTEN = "127.0.0.1:8768"
@@ -73,8 +76,8 @@ class SyntheticUiReader:
             return None
         self._next_at = now + self.period
         self.sequence += 1
-        color = (self.sequence * 29) % 220
-        rgba = bytes((color, 80, 160, 255)) * (self.width * self.height)
+        color = 180 + (self.sequence * 29) % 60
+        rgba = bytes((color, 24, 32, 255)) * (self.width * self.height)
         return CapturedFrame(
             feed_id="ui",
             sequence=self.sequence,
@@ -84,6 +87,71 @@ class SyntheticUiReader:
             height=self.height,
             payload=rgba,
         )
+
+
+class SyntheticRoadClient:
+    """VisionIPC-shaped input with padded rows and a genuine gap before UV."""
+
+    @staticmethod
+    def available_streams(name, block=False):
+        return {"wide", "narrow"}
+
+    def __init__(self, name, stream, conflate):
+        from types import SimpleNamespace
+        width, height, stride = 320, 240, 336
+        y, u, v = (145, 54, 34) if stream == "wide" else (41, 240, 110)
+        luma = (bytes([y]) * width + bytes(stride - width)) * height
+        uv_offset = len(luma) + 32
+        chroma = (bytes([u, v]) * (width // 2) + bytes(stride - width)) * (height // 2)
+        self.buffer = SimpleNamespace(width=width, height=height, stride=stride,
+                                      uv_offset=uv_offset, data=luma + bytes(32) + chroma)
+        self.frame_id = 0
+        self.valid = True
+        self.next_ns = 0
+
+    def connect(self, blocking=False):
+        return True
+
+    def recv(self, timeout_ms=0):
+        now = time.monotonic_ns()
+        if now < self.next_ns:
+            return None
+        self.next_ns = now + 50_000_000
+        self.frame_id += 1
+        self.timestamp_eof = now
+        self.timestamp_sof = now - 1
+        return self.buffer
+
+
+def pack_nv12(sample: MediaInput) -> tuple[bytes, int, int]:
+    """Copy only the visible luma and interleaved chroma rows."""
+    width, height = sample.width, sample.height
+    stride, uv = sample.layout.stride, sample.layout.uv_offset
+    if (not 2 <= width <= MAX_WIDTH or not 2 <= height <= MAX_HEIGHT
+            or width % 2 or height % 2 or stride is None or uv is None
+            or not width <= stride or not stride * height <= uv
+            or not uv + stride * (height // 2) <= len(sample.payload) <= MAX_RAW_BYTES
+            or sample.layout.orientation != "upstream_native"):
+        raise ValueError("invalid raw NV12 plane layout")
+    x, y, w, h = sample.layout.visible_crop or (0, 0, width, height)
+    if (any(type(n) is not int or n % 2 for n in (x, y, w, h))
+            or min(x, y) < 0 or min(w, h) < 2 or x + w > width or y + h > height):
+        raise ValueError("invalid NV12 visible crop")
+    if (x, y, w, h) == (0, 0, width, height) and stride == width and uv == width * height:
+        return sample.payload[:width * height * 3 // 2], w, h
+    source = memoryview(sample.payload)
+    return b"".join(
+        source[base + row * stride + x:base + row * stride + x + w]
+        for base, start, count in ((0, y, h), (uv, y // 2, h // 2))
+        for row in range(start, start + count)
+    ), w, h
+
+
+def secondary_size(width: int, height: int) -> tuple[int, int]:
+    # Prefer exact display aspect with square pixels for older decoders.
+    factor = math.gcd(width, height) // 2
+    scale = max(1, round(factor / 3))
+    return width * scale // factor, height * scale // factor
 
 
 class CMIPPublisher:
@@ -229,12 +297,15 @@ class MirrorIntegrationProcess:
 @dataclass
 class _ActiveFeed:
     lease: object
-    lease_profile: object
     profiles: dict
     last_sent: dict
+    last_submitted: dict
     ready_profiles: set
-    ui_epoch: str
-    last_ui_sequence: int | None = None
+    encoders: dict
+    epochs: dict
+    profile_retry: dict
+    raw_signature: tuple | None = None
+    last_raw_sequence: int | None = None
     last_source_epoch: str | None = None
 
 
@@ -242,103 +313,203 @@ class FeedDispatcher:
     """Demand-reconciled latest-only dispatch from FeedCoordinator to CMIP."""
 
     def __init__(self, coordinator: FeedCoordinator, publisher: CMIPPublisher, *, encoder: str,
-                 ffmpeg: str = "ffmpeg", synthetic_test: bool = False) -> None:
+                 ffmpeg: str = "ffmpeg", synthetic_test: bool = False, road_encoded: bool = False) -> None:
         self.coordinator = coordinator
         self.publisher = publisher
         self.encoder = encoder
         self.ffmpeg = ffmpeg
         self.synthetic_test = synthetic_test
+        self.road_encoded = road_encoded
         self.active: dict[str, _ActiveFeed] = {}
         self.last_errors: dict[str, str] = {}
+        self._retry_after: dict[str, float] = {}
+        self._retry_count: dict[str, int] = {}
+        self._retiring_encoders: dict[tuple[str, object], PersistentH264Session] = {}
 
     def reconcile(self, demand: dict) -> None:
         desired = _parse_demand(demand)
         for feed_id in ("ui", "wide", "narrow"):
             profiles = desired.get(feed_id, {})
-            if feed_id in ("wide", "narrow"):
+            if self.road_encoded and feed_id in ("wide", "narrow"):
                 # Passive H.264 has reference frames. No separate 5 FPS
                 # source is available, so do not synthesize one by dropping.
                 profiles = {profile: count for profile, count in profiles.items()
                             if profile == PRIMARY}
             if not profiles:
                 self._release(feed_id)
+                self._retry_after.pop(feed_id, None)
+                self._retry_count.pop(feed_id, None)
                 continue
             lease_profile = PRIMARY if PRIMARY in profiles else SECONDARY
             current = self.active.get(feed_id)
-            if current is not None and current.lease_profile != lease_profile:
-                self._release(feed_id)
-                current = None
             if current is not None:
                 removed = set(current.profiles) - set(profiles)
                 added = set(profiles) - set(current.profiles)
                 for profile in removed:
+                    self._close_encoder(feed_id, current, profile)
                     current.ready_profiles.discard(profile)
                     current.last_sent.pop(profile, None)
+                    current.last_submitted.pop(profile, None)
+                    current.profile_retry.pop(profile, None)
                 for profile in added:
                     current.ready_profiles.discard(profile)
                     current.last_sent.pop(profile, None)
+                    current.last_submitted.pop(profile, None)
+                    current.profile_retry.pop(profile, None)
                 current.profiles = profiles
             else:
+                if time.monotonic() < self._retry_after.get(feed_id, 0.0):
+                    continue
                 try:
                     lease = self.coordinator.acquire(feed_id, lease_profile)
                 except (BackendUnavailable, OSError, RuntimeError) as exc:
                     self.last_errors[feed_id] = _error_name(exc)
+                    self._schedule_retry(feed_id)
                     continue
                 self.active[feed_id] = _ActiveFeed(
                     lease=lease,
-                    lease_profile=lease_profile,
                     profiles=profiles,
                     last_sent={},
+                    last_submitted={},
                     ready_profiles=set(),
-                    ui_epoch=uuid.uuid4().hex,
+                    epochs={},
+                    profile_retry={},
+                    encoders={},
                 )
                 self.last_errors.pop(feed_id, None)
+                self._retry_after.pop(feed_id, None)
 
     def dispatch_once(self) -> int:
+        for key, session in tuple(self._retiring_encoders.items()):
+            if session.reaped:
+                del self._retiring_encoders[key]
         published = 0
         for feed_id, state in tuple(self.active.items()):
+            feed_failed = False
             try:
                 sample = self.coordinator.read(state.lease)
             except (BackendUnavailable, OSError, RuntimeError) as exc:
                 self.last_errors[feed_id] = _error_name(exc)
-                self._release(feed_id)
+                self._retire_after_fault(feed_id)
+                continue
+            source_epoch = sample.source_epoch if sample is not None else None
+            pixels = None
+            if sample is not None:
+                if sample.layout.pixel_format in (SourceFormat.RGBA, SourceFormat.NV12):
+                    if not self._fresh(sample.captured_at_ns, sample.clock_domain):
+                        sample = None
+                    else:
+                        raw_format = sample.layout.pixel_format
+                        signature = (raw_format, sample.width, sample.height, sample.layout,
+                                     source_epoch, sample.clock_domain)
+                        reset = (signature != state.raw_signature or
+                                 (state.last_raw_sequence is not None and
+                                  sample.sequence < state.last_raw_sequence))
+                        if reset:
+                            for profile in tuple(state.encoders):
+                                self._close_encoder(feed_id, state, profile)
+                            state.last_submitted.clear()
+                            state.raw_signature = signature
+                            state.last_raw_sequence = None
+                        if sample.sequence == state.last_raw_sequence:
+                            sample = None
+                        else:
+                            state.last_raw_sequence = sample.sequence
+                elif source_epoch != state.last_source_epoch:
+                    state.ready_profiles.clear()
+                    state.last_sent.clear()
+                    state.last_source_epoch = source_epoch
+            for profile, session in tuple(state.encoders.items()):
+                try:
+                    output = session.read_latest()
+                except FFmpegBackendError as exc:
+                    self.last_errors[feed_id] = _error_name(exc)
+                    self._close_encoder(feed_id, state, profile)
+                    state.profile_retry[profile] = time.monotonic() + 0.5
+                    continue
+                if output is None:
+                    continue
+                clock = state.raw_signature[-1]
+                # The Annex-B reader needs the next AUD to delimit an AU.
+                output_budget_ns = DEFAULT_MAX_FRAME_AGE_NS + 1_000_000_000 // profile.fps
+                if (output.epoch != state.epochs[profile]
+                        or not self._fresh(output.captured_at_ns, clock, output_budget_ns)):
+                    self._close_encoder(feed_id, state, profile)
+                    self.last_errors[feed_id] = "stale_encoder_output"
+                    continue
+                record = EncodedEnvelope(
+                    feed_id=feed_id, profile=profile, kind=output.kind,
+                    clock_domain=clock.value, epoch=output.epoch,
+                    sequence=output.sequence, captured_at_ns=output.captured_at_ns,
+                    config=output.config, payload=output.payload,
+                ).encode()
+                if not self.publisher.publish(record):
+                    self.last_errors[feed_id] = "publisher_disconnected"
+                    self._retire_after_fault(feed_id)
+                    feed_failed = True
+                    break
+                state.last_sent[profile] = time.monotonic()
+                if output.kind == "idr":
+                    state.ready_profiles.add(profile)
+                self.last_errors.pop(feed_id, None)
+                self._retry_count.pop(feed_id, None)
+                published += 1
+            if feed_failed:
                 continue
             if sample is None:
                 continue
-            source_epoch = sample.source_epoch
-            if feed_id == "ui":
-                if state.last_ui_sequence is not None and sample.sequence <= state.last_ui_sequence:
-                    state.ui_epoch = uuid.uuid4().hex
-                    state.ready_profiles.clear()
-                    state.last_sent.clear()
-                state.last_ui_sequence = sample.sequence
-                source_epoch = state.ui_epoch
-            elif source_epoch != state.last_source_epoch:
-                state.ready_profiles.clear()
-                state.last_sent.clear()
-                state.last_source_epoch = source_epoch
             for profile in tuple(state.profiles):
                 now = time.monotonic()
-                if (sample.layout.pixel_format == SourceFormat.RGBA and
-                        now - state.last_sent.get(profile, 0.0) < 1.0 / profile.fps):
-                    continue
-                if sample.layout.pixel_format == SourceFormat.RGBA:
-                    if feed_id != "ui" or self.encoder is None:
+                if sample.layout.pixel_format in (SourceFormat.RGBA, SourceFormat.NV12):
+                    if now - state.last_submitted.get(profile, -math.inf) < 1.0 / profile.fps:
+                        continue
+                    if now < state.profile_retry.get(profile, 0.0):
+                        continue
+                    if self.encoder is None:
                         self.last_errors[feed_id] = "raw_source_encoder_unavailable"
                         continue
-                    record = encode_rgba_record(
-                        sample.payload,
-                        width=sample.width,
-                        height=sample.height,
-                        sequence=sample.sequence,
-                        captured_at_ns=sample.captured_at_ns,
-                        epoch=source_epoch,
-                        encoder=self.encoder,
-                        ffmpeg=self.ffmpeg,
-                        synthetic_test=self.synthetic_test,
-                        profile=profile,
-                    )
-                    state.ready_profiles.add(profile)
+                    session = state.encoders.get(profile)
+                    try:
+                        if session is None:
+                            retire_key = (feed_id, profile)
+                            if retire_key in self._retiring_encoders:
+                                self.last_errors[feed_id] = "encoder_retiring"
+                                continue
+                            count = len(self._retiring_encoders) + sum(
+                                len(active.encoders) for active in self.active.values())
+                            if count >= MAX_ENCODER_PROCESSES:
+                                self.last_errors[feed_id] = "encoder_capacity_exhausted"
+                                continue
+                        if pixels is None:
+                            if raw_format == SourceFormat.NV12 and feed_id in ("wide", "narrow"):
+                                pixels, width, height = pack_nv12(sample)
+                            elif raw_format == SourceFormat.RGBA and feed_id == "ui":
+                                pixels, width, height = sample.payload, sample.width, sample.height
+                            else:
+                                raise ValueError("raw format does not belong to this feed")
+                        if session is None:
+                            session = PersistentH264Session(
+                                width=width, height=height, fps=profile.fps,
+                                pixel_format=raw_format.value,
+                                output_size=(secondary_size(width, height)
+                                             if raw_format == SourceFormat.NV12 and profile == SECONDARY else None),
+                                encoder=self.encoder, ffmpeg=self.ffmpeg,
+                                synthetic_test=self.synthetic_test,
+                            )
+                            state.encoders[profile] = session
+                            state.epochs[profile] = uuid.uuid4().hex
+                            session.start()
+                        session.submit(
+                            pixels, sequence=sample.sequence,
+                            captured_at_ns=sample.captured_at_ns, epoch=state.epochs[profile],
+                        )
+                    except (FFmpegBackendError, OSError, ValueError) as exc:
+                        self.last_errors[feed_id] = _error_name(exc)
+                        self._close_encoder(feed_id, state, profile)
+                        state.profile_retry[profile] = now + 0.5
+                        continue
+                    state.last_submitted[profile] = now
+                    continue
                 elif sample.layout.pixel_format == SourceFormat.H264:
                     if not source_epoch or sample.clock_domain not in (ClockDomain.MONOTONIC_NS, ClockDomain.BOOTTIME_NS):
                         self.last_errors[feed_id] = "encoded_source_metadata_invalid"
@@ -364,27 +535,65 @@ class FeedDispatcher:
                 if self.publisher.publish(record):
                     state.last_sent[profile] = now
                     self.last_errors.pop(feed_id, None)
+                    self._retry_count.pop(feed_id, None)
                     published += 1
                 else:
                     state.ready_profiles.clear()
                     self.last_errors[feed_id] = "publisher_disconnected"
-                    self._release(feed_id)
+                    self._retire_after_fault(feed_id)
                     break
         return published
+
+    def _fresh(self, captured_ns: int, clock: ClockDomain,
+               max_age_ns: int = DEFAULT_MAX_FRAME_AGE_NS) -> bool:
+        if clock == ClockDomain.MONOTONIC_NS or self.synthetic_test:
+            now = time.monotonic_ns()
+        elif clock == ClockDomain.BOOTTIME_NS and hasattr(time, "CLOCK_BOOTTIME"):
+            now = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+        else:
+            return False
+        return 0 <= now - captured_ns <= max_age_ns
 
     def _release(self, feed_id: str) -> None:
         state = self.active.pop(feed_id, None)
         if state is None:
             return
         state.ready_profiles.clear()
+        for profile in tuple(state.encoders):
+            self._close_encoder(feed_id, state, profile)
         try:
             self.coordinator.release(state.lease)
         except Exception as exc:
             self.last_errors[feed_id] = _error_name(exc)
 
+    def _close_encoder(self, feed_id: str, state: _ActiveFeed, profile) -> None:
+        state.epochs.pop(profile, None)
+        session = state.encoders.pop(profile, None)
+        if session is not None:
+            session.close()
+            if not session.reaped:
+                self._retiring_encoders[(feed_id, profile)] = session
+
+    def _schedule_retry(self, feed_id: str) -> None:
+        count = min(4, self._retry_count.get(feed_id, 0) + 1)
+        self._retry_count[feed_id] = count
+        self._retry_after[feed_id] = time.monotonic() + min(8.0, 0.5 * (2 ** (count - 1)))
+
+    def _retire_after_fault(self, feed_id: str) -> None:
+        self._release(feed_id)
+        self._schedule_retry(feed_id)
+
     def close(self) -> None:
         for feed_id in tuple(self.active):
             self._release(feed_id)
+
+    def wait_for_encoder_shutdown(self, timeout_seconds: float = 1.6) -> bool:
+        deadline = time.monotonic() + timeout_seconds
+        while any(not session.reaped for session in self._retiring_encoders.values()):
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
+        return True
 
 
 def _parse_demand(value: dict) -> dict[str, dict]:
@@ -460,10 +669,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--encoder", default=PRODUCT_ENCODER)
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--lan-config", type=Path, help="explicit private-LAN HTTPS configuration")
-    parser.add_argument("--synthetic", action="store_true", help="explicit UI fixture mode; never reads source devices")
+    parser.add_argument("--road-source", choices=("nv12", "passive-h264"), default="nv12")
+    parser.add_argument("--synthetic", action="store_true", help="explicit raw three-feed fixture mode; never reads source devices")
     parser.add_argument("--synthetic-width", type=int, default=320)
     parser.add_argument("--synthetic-height", type=int, default=240)
-    parser.add_argument("--synthetic-fps", type=int, default=5)
+    parser.add_argument("--synthetic-fps", type=int, default=20)
     parser.add_argument("--probe-only", action="store_true", help="probe encoder and exit")
     parser.add_argument("--probe-encode", action="store_true", help="probe one synthetic encoded frame (no camera input)")
     parser.add_argument("--ready-timeout", type=float, default=30.0)
@@ -472,6 +682,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.synthetic and args.encoder != SYNTHETIC_ENCODER:
         parser.error("--synthetic requires explicit --encoder libx264")
+    if args.synthetic and args.road_source != "nv12":
+        parser.error("--synthetic requires the raw NV12 road source")
     if args.lan_config is not None and args.synthetic:
         parser.error("synthetic dispatcher cannot open LAN signaling")
     if not args.synthetic and args.encoder != PRODUCT_ENCODER:
@@ -495,6 +707,7 @@ def main(argv: list[str] | None = None) -> int:
             encoder=args.encoder,
             synthetic_test=synthetic_test,
             run_synthetic_frame=synthetic_test or args.probe_encode or not args.probe_only,
+            persistent=not args.probe_encode,
         )
     except FFmpegBackendError as exc:
         print(f"feed dispatcher unavailable: {exc}", file=sys.stderr)
@@ -521,8 +734,20 @@ def main(argv: list[str] | None = None) -> int:
         SyntheticUiReader(args.synthetic_width, args.synthetic_height, args.synthetic_fps)
         if args.synthetic else UnixFrameReceiver(args.ui_socket)
     )
-    road_reader = None if args.synthetic else H264CerealSource()
-    coordinator = FeedCoordinator(ui_reader=ui_reader, road_h264=road_reader, road_source_kind="h264")
+    road_encoded = args.road_source == "passive-h264"
+    try:
+        road_raw = (None if road_encoded else VisionIpcRoadSource(
+            client_factory=SyntheticRoadClient, stream_types={"wide": "wide", "narrow": "narrow"},
+            boottime_ns=time.monotonic_ns,
+        ) if args.synthetic else VisionIpcRoadSource())
+        coordinator = FeedCoordinator(ui_reader=ui_reader,
+                                      road_h264=H264CerealSource() if road_encoded else None,
+                                      road_nv12=road_raw,
+                                      road_source_kind="h264" if road_encoded else "nv12")
+    except (RuntimeError, OSError) as exc:
+        integration.stop()
+        print(f"feed dispatcher unavailable: {_error_name(exc)}", file=sys.stderr)
+        return 2
     publisher = CMIPPublisher(publisher_address)
     if not publisher.connect():
         integration.stop()
@@ -530,7 +755,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     dispatcher = FeedDispatcher(
         coordinator, publisher, encoder=args.encoder,
-        ffmpeg=args.ffmpeg, synthetic_test=synthetic_test,
+        ffmpeg=args.ffmpeg, synthetic_test=synthetic_test, road_encoded=road_encoded,
     )
     stop = threading.Event()
     previous_term = signal.signal(signal.SIGTERM, lambda *_: stop.set())
@@ -556,6 +781,8 @@ def main(argv: list[str] | None = None) -> int:
         dispatcher.close()
         publisher.close()
         integration.stop()
+        if not dispatcher.wait_for_encoder_shutdown():
+            print("encoder shutdown exceeded its reap deadline", file=sys.stderr)
         signal.signal(signal.SIGTERM, previous_term)
 
 

@@ -49,7 +49,8 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
     private static final ThumbnailPlan.Leases DECODER_LEASES = new ThumbnailPlan.Leases();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable retryLease = this::reconcile;
-    private boolean thumbnailsForTest;
+    private boolean liveThumbnails;
+    private Button multiviewButton;
     private boolean destroyed;
     private FrameLayout video;
     private TextureView textureView;
@@ -93,6 +94,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         status.setPadding(dp(8), dp(8), dp(8), dp(8));
         status.setText("Enroll sender");
         controls.addView(status);
+        multiviewButton = button(controls, "Try multiview", () -> setLiveThumbnails(!liveThumbnails));
         refreshFeedTiles();
         video = new FrameLayout(this);
         video.addOnLayoutChangeListener((view, left, top, right, bottom,
@@ -179,11 +181,16 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         super.onDestroy();
     }
 
-    // Same-package instrumentation opt-in. No intent extra or persisted setting.
     final void setLiveThumbnailsForTest(boolean enabled) {
+        setLiveThumbnails(enabled);
+    }
+
+    // Per Activity opt-in until simultaneous decoding is qualified on Gen5W.
+    private void setLiveThumbnails(boolean enabled) {
         if (Looper.myLooper() != Looper.getMainLooper()) throw new IllegalStateException("UI thread required");
-        if (thumbnailsForTest == enabled) return;
-        thumbnailsForTest = enabled;
+        if (liveThumbnails == enabled) return;
+        liveThumbnails = enabled;
+        multiviewButton.setText(enabled ? "Single view" : "Try multiview");
         detachVideo();
         reconcile();
     }
@@ -209,7 +216,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
             video.addView(cover, new FrameLayout.LayoutParams(-1, -1));
         }
         if (textureView.isAvailable()) startPrimary(textureView.getSurfaceTexture());
-        if (target == null || !thumbnailsForTest || !thumbnailStartup.admitsThumbnails()) return;
+        if (target == null || !liveThumbnails || !thumbnailStartup.admitsThumbnails()) return;
         for (String feed : ThumbnailPlan.subscriptions(selected, true, true)) {
             if (feed.equals(selected) || thumbnails.containsKey(feed)) continue;
             long now = SystemClock.uptimeMillis();
@@ -292,7 +299,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
 
     private void startPrimary(SurfaceTexture available) {
         if (target != null || available == null) return;
-        if (!DECODER_LEASES.acquire(selected, thumbnailsForTest)) {
+        if (!DECODER_LEASES.acquire(selected, liveThumbnails)) {
             waitForLease();
             return;
         }
@@ -308,7 +315,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         }));
         SurfaceDecoder.Target current = target;
         ProductConnection enrolled = config;
-        if (thumbnailsForTest) thumbnailStartup.primaryStarted(SystemClock.uptimeMillis());
+        if (liveThumbnails) thumbnailStartup.primaryStarted(SystemClock.uptimeMillis());
         session = new ViewerSession(timer, feed -> DiagnosticPeer.routed(
                 enrolled.endpoint, enrolled.bearer, enrolled.trust, feed, current::open), new ViewerSession.Listener() {
             @Override public void onFrame(String feed, byte[] marker) { }
@@ -319,7 +326,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
                     switch (state) {
                         case "receiving":
                             status.setText("Connected");
-                            if (thumbnailsForTest) {
+                            if (liveThumbnails) {
                                 thumbnailStartup.primaryReady();
                                 reconcile();
                             }
@@ -327,7 +334,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
                         case "trust_failed":
                         case "authentication_failed":
                             status.setText("trust_failed".equals(state) ? "Certificate rejected" : "Credential rejected");
-                            if (thumbnailsForTest) {
+                            if (liveThumbnails) {
                                 thumbnailStartup.primaryRejected();
                                 reconcile();
                             }

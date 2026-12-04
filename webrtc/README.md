@@ -32,6 +32,33 @@ receiver are required for a product candidate. See
 The integration publisher is built separately from `annexb-dev`. It accepts
 only CMIP records at its loopback publisher socket. The supervisor coordinates
 local subscriber demand with source leases and forwards encoded access units.
+For raw ZoomPilot UI and road demand, the dispatcher runs one persistent FFmpeg
+process per admitted feed/profile. The global cap of three includes processes
+being reaped. Its
+one-frame latest-input slot and one-AU output slot are bounded; FFmpeg's AUD
+framing maps encoded access units back to source sequence/timestamp metadata.
+The process requests periodic IDRs and disables B-frame reordering. If the
+encoded output slot overruns, the subscriber is held until a fresh IDR with
+cached SPS/PPS restores its decoder chain. Demand removal, source epoch reset,
+staleness, and shutdown retire that process. Production remains explicitly
+`h264_v4l2m2m`; there is no software-encoder fallback. Synthetic checks opt in
+to `libx264` and do not establish V4L2 availability or device performance.
+Wide and Narrow use read-only VisionIPC NV12 by default. The sender packs
+visible luma and UV rows using the source stride and UV offset. Road primary
+requests 20 FPS at source size and secondary requests 5 FPS at roughly one
+third of each dimension. The nearest smaller even dimensions retain the
+exact source ratio. If none exist, secondary retains the source size at 5 FPS.
+Use `--road-source passive-h264` to select the independent primary-only Cereal
+path. It requires a stream that is already running.
+
+Run `bash zoompilot/tests/smoke_raw_webrtc.sh` from the repository root to
+exercise the same coordinator, encoder and CMIP paths with synthetic raw
+input. The smoke checks three decoded browser colors and dimensions. Annex-B
+framing waits for the next AUD, which adds up to a frame interval during
+regular capture. This design does not demonstrate a 100 ms end-to-end budget
+for the 5 FPS profile. The Android candidate starts in single view. Its
+**Try multiview** button enables the public thumbnails for the current Activity.
+
 To build the host integration bundle:
 
 ```sh

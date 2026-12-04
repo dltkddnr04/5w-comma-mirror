@@ -8,8 +8,13 @@ into a synthetic test path.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from collections import deque
+import os
+import queue
 import re
 import subprocess
+import threading
+import time
 from typing import Iterable
 
 from comma.media_contract import MAX_IPC_PAYLOAD, PRIMARY, QualityProfile
@@ -95,12 +100,35 @@ def list_encoders(ffmpeg: str = "ffmpeg", timeout_seconds: float = 2.0) -> froze
     return parse_encoder_listing(output)
 
 
+def list_bitstream_filters(ffmpeg: str = "ffmpeg", timeout_seconds: float = 2.0) -> frozenset[str]:
+    """Probe bounded FFmpeg bitstream-filter capabilities without opening inputs."""
+    _validate_timeout(timeout_seconds)
+    try:
+        result = subprocess.run(
+            [ffmpeg, "-hide_banner", "-bsfs"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
+            timeout=timeout_seconds,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise FFmpegBackendError("FFmpeg bitstream-filter probe timed out") from exc
+    except OSError as exc:
+        raise FFmpegBackendError("FFmpeg executable is unavailable") from exc
+    output = result.stdout or b""
+    if len(output) > MAX_PROBE_OUTPUT_BYTES:
+        raise FFmpegBackendError("FFmpeg bitstream-filter listing exceeds output bound")
+    if result.returncode != 0:
+        raise FFmpegBackendError("FFmpeg bitstream-filter probe failed")
+    text = output.decode("utf-8", errors="replace") if isinstance(output, bytes) else output
+    return frozenset(line.strip() for line in text.splitlines() if line.strip() and not line.startswith("Bitstream filters:"))
+
+
 def probe_backend(
     *,
     ffmpeg: str = "ffmpeg",
     encoder: str = PRODUCT_ENCODER,
     synthetic_test: bool = False,
     run_synthetic_frame: bool = False,
+    persistent: bool = False,
     timeout_seconds: float = 2.0,
 ) -> BackendProbe:
     """Check the requested encoder and optionally encode one synthetic frame.
@@ -113,6 +141,8 @@ def probe_backend(
     available = encoder in names
     if not available:
         raise FFmpegBackendError(f"requested FFmpeg encoder is unavailable: {encoder}")
+    if persistent and "h264_metadata" not in list_bitstream_filters(ffmpeg, timeout_seconds):
+        raise FFmpegBackendError("persistent H.264 output requires FFmpeg h264_metadata AUD insertion")
     result = BackendProbe(ffmpeg, encoder, True, names)
     if run_synthetic_frame:
         frame = bytes((0, 0, 0, 255)) * (64 * 64)
@@ -164,9 +194,12 @@ def make_ffmpeg_command(
     encoder: str,
     ffmpeg: str = "ffmpeg",
     synthetic_test: bool = False,
-    fps: int = 1,
+    fps: int = 20,
+    persistent: bool = False,
+    pixel_format: str = "rgba",
+    output_size: tuple[int, int] | None = None,
 ) -> list[str]:
-    """Build a one-frame raw-RGBA to Annex-B command without shell parsing."""
+    """Build a bounded raw-video to Annex-B command without shell parsing."""
     _validate_encoder(encoder, synthetic_test)
     if not (1 <= width <= MAX_WIDTH and 1 <= height <= MAX_HEIGHT):
         raise ValueError("frame dimensions exceed supported bounds")
@@ -174,15 +207,37 @@ def make_ffmpeg_command(
         raise ValueError("H.264 yuv420p dimensions must be even")
     if not 1 <= fps <= 60:
         raise ValueError("FPS must be between 1 and 60")
-    command = [
-        ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "rawvideo",
-        "-pixel_format", "rgba", "-video_size", f"{width}x{height}",
-        "-framerate", str(fps), "-i", "pipe:0", "-frames:v", "1", "-an",
-        "-vf", "format=yuv420p", "-c:v", encoder, "-g", "1", "-keyint_min", "1",
-    ]
+    if pixel_format not in ("rgba", "nv12"):
+        raise ValueError("unsupported encoder input format")
+    filters = []
+    if output_size is not None:
+        out_width, out_height = output_size
+        if not (2 <= out_width <= width and 2 <= out_height <= height
+                and out_width % 2 == out_height % 2 == 0):
+            raise ValueError("invalid H.264 output dimensions")
+        filters.append(f"scale={out_width}:{out_height}:flags=fast_bilinear")
+    filters.append("format=nv12" if encoder == PRODUCT_ENCODER else "format=yuv420p")
+    command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-filter_threads", "1", "-f", "rawvideo",
+               "-pixel_format", pixel_format, "-video_size", f"{width}x{height}",
+               "-framerate", str(fps), "-i", "pipe:0", "-an", "-vf", ",".join(filters),
+               "-c:v", encoder]
+    if persistent:
+        command += ["-bf", "0", "-g", str(fps), "-keyint_min", str(fps)]
+    else:
+        command += ["-frames:v", "1", "-g", "1", "-keyint_min", "1"]
     if encoder == SYNTHETIC_ENCODER:
-        command += ["-profile:v", "baseline", "-level:v", "3.1",
-                    "-x264-params", "repeat-headers=1:keyint=1:min-keyint=1:scenecut=0"]
+        command += ["-profile:v", "baseline", "-level:v", "3.1"]
+        if persistent:
+            command += ["-tune", "zerolatency", "-preset", "ultrafast",
+                        "-x264-params", f"aud=1:repeat-headers=1:keyint={fps}:min-keyint={fps}:scenecut=0"]
+        else:
+            command += ["-x264-params", "repeat-headers=1:keyint=1:min-keyint=1:scenecut=0"]
+    elif persistent:
+        # Generic encoder options request periodic random-access frames. Device
+        # support and actual keyframe/config behavior remain a target gate.
+        command += ["-force_key_frames", f"expr:gte(n,n_forced*{fps})"]
+    if persistent:
+        command += ["-bsf:v", "h264_metadata=aud=insert"]
     command += ["-f", "h264", "pipe:1"]
     return command
 
@@ -277,3 +332,416 @@ def run_synthetic_probe(
         synthetic_test=synthetic_test,
         timeout_seconds=timeout_seconds,
     )
+
+
+@dataclass(frozen=True)
+class _RawInput:
+    rgba: bytes
+    sequence: int
+    captured_at_ns: int
+    epoch: str
+
+
+@dataclass(frozen=True)
+class _EncodedOutput:
+    sequence: int
+    captured_at_ns: int
+    epoch: str
+    kind: str
+    config: bytes
+    payload: bytes
+
+
+class AnnexBAccessUnitParser:
+    """Bounded AUD-framed Annex-B parser for FFmpeg's persistent output pipe."""
+
+    def __init__(self, max_bytes: int = MAX_CONFIG_BYTES + MAX_AU_BYTES + 4096) -> None:
+        self.max_bytes = max_bytes
+        self._buffer = bytearray()
+        self._current = None
+        self._prefix = b""
+
+    @staticmethod
+    def _starts(data: bytes) -> list[tuple[int, int, int]]:
+        starts = []
+        offset = 0
+        while offset + 3 <= len(data):
+            if data[offset:offset + 4] == b"\x00\x00\x00\x01":
+                prefix = 4
+            elif data[offset:offset + 3] == b"\x00\x00\x01":
+                prefix = 3
+            else:
+                offset += 1
+                continue
+            nal_offset = offset + prefix
+            if nal_offset < len(data):
+                starts.append((offset, prefix, data[nal_offset] & 0x1F))
+            offset = nal_offset
+        return starts
+
+    def feed(self, data: bytes) -> list[bytes]:
+        if not isinstance(data, bytes):
+            raise TypeError("Annex-B input must be owned bytes")
+        self._buffer.extend(data)
+        if len(self._buffer) > self.max_bytes:
+            raise FFmpegBackendError("persistent encoder access-unit buffer exceeds bound")
+        starts = self._starts(self._buffer)
+        aud_positions = [start for start, _, kind in starts if kind == 9]
+        if self._current is None and aud_positions:
+            self._current = aud_positions[0]
+            self._prefix = bytes(self._buffer[:self._current])
+        complete = []
+        if self._current is None:
+            return complete
+        later = [position for position in aud_positions if position > self._current]
+        for next_start in later:
+            unit = self._prefix + bytes(self._buffer[self._current:next_start])
+            if unit:
+                complete.append(unit)
+            self._prefix = b""
+            self._current = next_start
+        if later:
+            del self._buffer[:self._current]
+            self._current = 0
+        return complete
+
+    def flush(self) -> list[bytes]:
+        if self._current is None:
+            if self._buffer:
+                raise FFmpegBackendError("persistent encoder output ended before an AUD")
+            return []
+        unit = self._prefix + bytes(self._buffer[self._current:])
+        self._buffer.clear()
+        self._current = None
+        self._prefix = b""
+        return [unit] if unit else []
+
+
+class PersistentH264Session:
+    """One demand-owned FFmpeg process with bounded latest input/output queues.
+
+    The caller submits only owned, tightly packed raw frames off the renderer thread. FFmpeg
+    owns the continuous codec reference chain; output overflow invalidates the
+    subscriber decoder chain until a complete SPS/PPS plus IDR arrives.
+    """
+
+    MAX_IN_FLIGHT = 2
+    MAX_OUTPUT_STALL_SECONDS = 2.0
+
+    def __init__(self, *, width: int, height: int, fps: int, encoder: str,
+                 ffmpeg: str = "ffmpeg", synthetic_test: bool = False,
+                 pixel_format: str = "rgba", output_size: tuple[int, int] | None = None) -> None:
+        _validate_encoder(encoder, synthetic_test)
+        if not 2 <= width <= MAX_WIDTH or not 2 <= height <= MAX_HEIGHT or width % 2 or height % 2:
+            raise ValueError("persistent H.264 dimensions must be even and bounded")
+        if not 1 <= fps <= 60:
+            raise ValueError("persistent H.264 FPS must be between 1 and 60")
+        self.width, self.height, self.fps = width, height, fps
+        self.encoder, self.ffmpeg = encoder, ffmpeg
+        self.synthetic_test = synthetic_test
+        self.command = make_ffmpeg_command(width=width, height=height, fps=fps,
+                                           encoder=encoder, ffmpeg=ffmpeg,
+                                           synthetic_test=synthetic_test, persistent=True,
+                                           pixel_format=pixel_format, output_size=output_size)
+        self.frame_bytes = width * height * 4 if pixel_format == "rgba" else width * height * 3 // 2
+        if self.frame_bytes > MAX_RAW_BYTES:
+            raise ValueError("encoder frame exceeds the byte bound")
+        self._process = None
+        self._input: queue.Queue[_RawInput] = queue.Queue(maxsize=1)
+        self._output: queue.Queue[_EncodedOutput] = queue.Queue(maxsize=1)
+        self._pending = deque()
+        self._pending_lock = threading.Lock()
+        self._in_flight = threading.BoundedSemaphore(self.MAX_IN_FLIGHT)
+        self._output_lock = threading.Lock()
+        self._stop = threading.Event()
+        self._failure: str | None = None
+        self._closed = False
+        self._decoder_ready = False
+        self._config_parts: dict[int, bytes] = {}
+        self._config = b""
+        self._source_epoch: str | None = None
+        self._started_at: float | None = None
+        self._last_input_at: float | None = None
+        self._last_output_at: float | None = None
+        self.output_overflows = 0
+        self.frames_encoded = 0
+        self._threads: list[threading.Thread] = []
+        self._reaped = threading.Event()
+        self._reaper: threading.Thread | None = None
+
+    @property
+    def pid(self) -> int | None:
+        return self._process.pid if self._process is not None else None
+
+    def start(self) -> None:
+        if self._closed:
+            raise FFmpegBackendError("persistent encoder session is closed")
+        if self._process is not None:
+            return
+        try:
+            self._process = subprocess.Popen(
+                self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, bufsize=0, close_fds=True,
+            )
+        except OSError as exc:
+            raise FFmpegBackendError("persistent FFmpeg encoder could not start") from exc
+        self._started_at = time.monotonic()
+        self._threads = [
+            threading.Thread(target=self._write_loop, name="comma-h264-input", daemon=True),
+            threading.Thread(target=self._read_loop, name="comma-h264-output", daemon=True),
+        ]
+        for thread in self._threads:
+            thread.start()
+
+    def submit(self, pixels: bytes, *, sequence: int, captured_at_ns: int, epoch: str) -> bool:
+        if self._closed:
+            raise FFmpegBackendError("persistent encoder session is closed")
+        self._raise_failure()
+        if not isinstance(pixels, bytes) or len(pixels) != self.frame_bytes:
+            raise ValueError("raw input size does not match persistent session dimensions")
+        if not 0 <= sequence <= 0xffffffffffffffff:
+            raise ValueError("persistent encoder input exceeds bounds")
+        if not 0 < captured_at_ns <= 0xffffffffffffffff or not isinstance(epoch, str) or not epoch:
+            raise ValueError("persistent encoder source metadata is invalid")
+        if len(epoch.encode("utf-8")) > 128:
+            raise ValueError("persistent encoder epoch exceeds bound")
+        if self._source_epoch is None:
+            self._source_epoch = epoch
+        elif self._source_epoch != epoch:
+            raise FFmpegBackendError("source epoch changed; retire and recreate encoder session")
+        frame = _RawInput(pixels, sequence, captured_at_ns, epoch)
+        if self._last_input_at is None:
+            self._last_input_at = time.monotonic()
+        try:
+            self._input.put_nowait(frame)
+        except queue.Full:
+            try:
+                self._input.get_nowait()
+            except queue.Empty:
+                pass
+            self._input.put_nowait(frame)
+        return True
+
+    def read_latest(self) -> _EncodedOutput | None:
+        self.check_progress()
+        self._raise_failure()
+        with self._output_lock:
+            if self._closed:
+                return None
+            try:
+                return self._output.get_nowait()
+            except queue.Empty:
+                return None
+
+    def check_progress(self) -> None:
+        if self._closed or self._failure is not None:
+            return
+        reference = self._last_output_at
+        if reference is None and self._last_input_at is not None:
+            reference = self._last_input_at
+        if reference is None:
+            return
+        if time.monotonic() - reference > self.MAX_OUTPUT_STALL_SECONDS:
+            self._set_failure("persistent FFmpeg encoder output stalled")
+
+    def _raise_failure(self) -> None:
+        if self._failure is not None:
+            raise FFmpegBackendError(self._failure)
+
+    def _set_failure(self, message: str) -> None:
+        if self._failure is None and not self._closed:
+            self._failure = message
+            self._stop.set()
+            process = self._process
+            if process is not None and process.poll() is None:
+                try:
+                    process.terminate()
+                except OSError:
+                    pass
+
+    def _write_loop(self) -> None:
+        assert self._process is not None and self._process.stdin is not None
+        stream = self._process.stdin
+        while not self._stop.is_set():
+            try:
+                frame = self._input.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            acquired = False
+            while not self._stop.is_set():
+                acquired = self._in_flight.acquire(timeout=0.05)
+                if acquired:
+                    break
+            if self._stop.is_set():
+                if acquired:
+                    self._in_flight.release()
+                return
+            with self._pending_lock:
+                self._pending.append(frame)
+            try:
+                view = memoryview(frame.rgba)
+                while view and not self._stop.is_set():
+                    written = stream.write(view)
+                    if not written:
+                        raise BrokenPipeError("encoder input pipe made no progress")
+                    view = view[written:]
+            except (OSError, ValueError) as exc:
+                with self._pending_lock:
+                    if self._pending and self._pending[-1] is frame:
+                        self._pending.pop()
+                        self._in_flight.release()
+                if not self._stop.is_set():
+                    self._set_failure("persistent FFmpeg input pipe failed")
+                return
+
+    def _read_loop(self) -> None:
+        assert self._process is not None and self._process.stdout is not None
+        parser = AnnexBAccessUnitParser()
+        descriptor = self._process.stdout.fileno()
+        try:
+            while not self._stop.is_set():
+                try:
+                    chunk = os.read(descriptor, 64 * 1024)
+                except OSError:
+                    if self._stop.is_set():
+                        break
+                    raise
+                if not chunk:
+                    break
+                for unit in parser.feed(chunk):
+                    self._consume_access_unit(unit)
+            if not self._stop.is_set():
+                for unit in parser.flush():
+                    self._consume_access_unit(unit)
+                code = self._process.poll()
+                if code not in (0, None):
+                    self._set_failure("persistent FFmpeg encoder exited unexpectedly")
+        except (OSError, FFmpegBackendError, ValueError) as exc:
+            if not self._stop.is_set():
+                message = str(exc) if isinstance(exc, FFmpegBackendError) else "persistent FFmpeg output failed"
+                self._set_failure(message)
+
+    def _consume_access_unit(self, unit: bytes) -> None:
+        if self._closed or self._stop.is_set():
+            return
+        nals = _annex_b_units(unit)
+        frame_types = {kind for kind, _ in nals}
+        if not frame_types.intersection({1, 5}):
+            return
+        is_idr = 5 in frame_types
+        config_types = frame_types.intersection({7, 8})
+        old_config = self._config
+        if config_types:
+            if config_types != {7, 8}:
+                self._config_parts.clear()
+                self._config = b""
+            else:
+                self._config_parts = {kind: nal for kind, nal in nals if kind in (7, 8)}
+                self._config = self._config_parts[7] + self._config_parts[8]
+        if self._config != old_config:
+            with self._output_lock:
+                self._decoder_ready = False
+                self._clear_output_locked()
+        with self._pending_lock:
+            if not self._pending:
+                raise FFmpegBackendError("encoder emitted a frame without source metadata")
+            source = self._pending.popleft()
+        self._in_flight.release()
+        if not self._config:
+            if is_idr:
+                raise FFmpegBackendError("encoder IDR is missing SPS/PPS configuration")
+            return
+        payload = b"".join(nal for kind, nal in nals if kind not in (7, 8))
+        if not payload or len(payload) > MAX_AU_BYTES or len(self._config) > MAX_CONFIG_BYTES:
+            raise FFmpegBackendError("persistent encoder access unit exceeds bounds")
+        output = _EncodedOutput(source.sequence, source.captured_at_ns, source.epoch,
+                                "idr" if is_idr else "p", self._config, payload)
+        self.frames_encoded += 1
+        self._offer_output(output)
+
+    def _offer_output(self, output: _EncodedOutput) -> None:
+        if self._closed or self._stop.is_set():
+            return
+        self._last_output_at = time.monotonic()
+        is_idr = output.kind == "idr"
+        with self._output_lock:
+            if self._closed or self._stop.is_set():
+                return
+            if not self._decoder_ready and not is_idr:
+                return
+            if self._output.full():
+                self._clear_output_locked()
+                self.output_overflows += 1
+                self._decoder_ready = False
+                if not is_idr:
+                    return
+            if is_idr:
+                self._decoder_ready = True
+            self._output.put_nowait(output)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._stop.set()
+        process = self._process
+        if process is None:
+            self._reaped.set()
+        else:
+            # Termination is non-blocking; pipe closure, wait and worker joins
+            # belong to a reaper so one slow encoder cannot stall other feeds.
+            if process.poll() is None:
+                try:
+                    process.terminate()
+                except OSError:
+                    pass
+            self._reaper = threading.Thread(target=self._reap_process, name="comma-h264-reaper", daemon=True)
+            self._reaper.start()
+        with self._output_lock:
+            self._decoder_ready = False
+            self._clear_output_locked()
+        while True:
+            try:
+                self._input.get_nowait()
+            except queue.Empty:
+                break
+
+    @property
+    def reaped(self) -> bool:
+        return (self._reaped.is_set()
+                and (self._process is None or self._process.poll() is not None)
+                and not any(thread.is_alive() for thread in self._threads))
+
+    def _reap_process(self) -> None:
+        process = self._process
+        try:
+            if process is not None:
+                try:
+                    process.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        process.kill()
+                    except OSError:
+                        pass
+                    try:
+                        process.wait(timeout=0.5)
+                    except subprocess.TimeoutExpired:
+                        return
+                for stream in (process.stdin, process.stdout):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+            for thread in self._threads:
+                if thread is not threading.current_thread():
+                    thread.join(timeout=0.25)
+        finally:
+            self._reaped.set()
+
+    def _clear_output_locked(self) -> None:
+        while True:
+            try:
+                self._output.get_nowait()
+            except queue.Empty:
+                return

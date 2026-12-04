@@ -1,16 +1,22 @@
 from __future__ import annotations
 
 import subprocess
+import sys
+import shutil
+import time
 import unittest
 from unittest.mock import patch
 
 from comma.media_ipc_v3 import EncodedEnvelope
 from zoompilot.ffmpeg_backend import (
     FFmpegBackendError,
+    PersistentH264Session,
     PRODUCT_ENCODER,
     SYNTHETIC_ENCODER,
+    _EncodedOutput,
     encode_rgba_record,
     list_encoders,
+    list_bitstream_filters,
     make_ffmpeg_command,
     parse_encoder_listing,
     probe_backend,
@@ -63,6 +69,119 @@ class FFmpegBackendTests(unittest.TestCase):
         with patch("zoompilot.ffmpeg_backend.subprocess.run", side_effect=subprocess.TimeoutExpired("ffmpeg", 1)):
             with self.assertRaisesRegex(FFmpegBackendError, "timed out"):
                 list_encoders(timeout_seconds=1)
+
+    def test_persistent_probe_requires_aud_filter(self) -> None:
+        with patch("zoompilot.ffmpeg_backend.list_encoders", return_value=frozenset({SYNTHETIC_ENCODER})), \
+                patch("zoompilot.ffmpeg_backend.list_bitstream_filters", return_value=frozenset()):
+            with self.assertRaisesRegex(FFmpegBackendError, "AUD insertion"):
+                probe_backend(encoder=SYNTHETIC_ENCODER, synthetic_test=True, persistent=True)
+        self.assertIn("h264_metadata", list_bitstream_filters())
+
+    def test_persistent_session_encodes_idr_and_interframes_in_one_process(self) -> None:
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg is None:
+            self.skipTest("FFmpeg unavailable; Linux host acceptance installs it")
+        try:
+            probe_backend(ffmpeg=ffmpeg, encoder=SYNTHETIC_ENCODER,
+                          synthetic_test=True, persistent=True)
+        except FFmpegBackendError as error:
+            self.skipTest(f"local FFmpeg lacks required synthetic persistent capability: {error}")
+        session = PersistentH264Session(width=64, height=64, fps=20,
+                                        encoder=SYNTHETIC_ENCODER,
+                                        ffmpeg=ffmpeg, synthetic_test=True)
+        session.start()
+        pid = session.pid
+        observed = []
+        try:
+            for sequence in range(1, 25):
+                channel = sequence % 220
+                frame = bytes((channel, 80, 160, 255)) * (64 * 64)
+                session.submit(frame, sequence=sequence,
+                               captured_at_ns=time.monotonic_ns(), epoch="continuous-ui")
+                time.sleep(0.05)
+                output = session.read_latest()
+                if output is not None:
+                    observed.append(output)
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                output = session.read_latest()
+                if output is not None:
+                    observed.append(output)
+                if session.frames_encoded >= 22:
+                    break
+                time.sleep(0.01)
+            self.assertIsNotNone(pid)
+            self.assertEqual(session.pid, pid, "all frames must share one persistent encoder process")
+            self.assertGreaterEqual(session.frames_encoded, 22)
+            self.assertTrue(any(item.kind == "idr" for item in observed))
+            self.assertTrue(any(item.kind == "p" for item in observed))
+            self.assertTrue(all(item.epoch == "continuous-ui" and item.config for item in observed))
+            bitstream = b"".join(item.config + item.payload for item in observed)
+            decoded = subprocess.run(
+                [ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "h264", "-i", "pipe:0",
+                 "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"],
+                input=bitstream, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                check=False, timeout=5,
+            )
+            self.assertEqual(decoded.returncode, 0, decoded.stderr.decode(errors="replace"))
+            decoded_frame_bytes = 64 * 64 * 3
+            self.assertGreaterEqual(len(decoded.stdout) // decoded_frame_bytes, 20)
+            first_pixels = {decoded.stdout[index:index + 3] for index in range(0, len(decoded.stdout), decoded_frame_bytes)}
+            self.assertGreater(len(first_pixels), 1, "decoded synthetic frames should retain changing source pixels")
+            with self.assertRaisesRegex(FFmpegBackendError, "epoch changed"):
+                session.submit(bytes(64 * 64 * 4), sequence=25,
+                               captured_at_ns=time.monotonic_ns(), epoch="new-ui-session")
+        finally:
+            session.close()
+        self.assertTrue(session._reaped.wait(2.0), "asynchronous close must reap the FFmpeg process")
+        self.assertIsNotNone(session._process.poll(), "close must reap the FFmpeg process")
+
+    def test_bounded_output_overflow_recovers_only_at_a_new_idr(self) -> None:
+        session = PersistentH264Session(width=64, height=64, fps=20,
+                                        encoder=SYNTHETIC_ENCODER, synthetic_test=True)
+        def output(sequence, kind):
+            return _EncodedOutput(sequence, sequence + 100, "epoch", kind, b"cfg", b"au")
+
+        session._offer_output(output(1, "idr"))
+        session._offer_output(output(2, "p"))
+        self.assertIsNone(session.read_latest(), "overflow must clear the queued decoder chain")
+        session._offer_output(output(3, "p"))
+        self.assertIsNone(session.read_latest(), "dependent frames stay blocked before IDR")
+        session._offer_output(output(4, "idr"))
+        recovered = session.read_latest()
+        self.assertIsNotNone(recovered)
+        self.assertEqual((recovered.sequence, recovered.kind), (4, "idr"))
+        session._offer_output(output(5, "p"))
+        self.assertEqual(session.read_latest().sequence, 5)
+        self.assertEqual(session.output_overflows, 1)
+        session.close()
+        session._offer_output(output(6, "idr"))
+        self.assertIsNone(session.read_latest(), "late encoder output after close must be discarded")
+
+    def test_hung_child_reap_returns_without_waiting_in_caller(self) -> None:
+        session = PersistentH264Session(width=64, height=64, fps=20,
+                                        encoder=SYNTHETIC_ENCODER, synthetic_test=True)
+        child = subprocess.Popen(
+            [sys.executable, "-u", "-c",
+             "import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); print('ready'); time.sleep(10)"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        )
+        try:
+            self.assertEqual(child.stdout.readline(), b"ready\n")
+            session._process = child
+            start = time.monotonic()
+            session.close()
+            self.assertLess(time.monotonic() - start, 0.2)
+            self.assertFalse(session.reaped, "ignored SIGTERM must keep the process slot occupied")
+            self.assertTrue(session._reaped.wait(2.0))
+            self.assertTrue(session.reaped)
+            self.assertEqual(child.returncode, -9)
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=2)
+            child.stdin.close()
+            child.stdout.close()
 
     def test_libx264_command_requires_explicit_test_flag(self) -> None:
         with self.assertRaises(FFmpegBackendError):
