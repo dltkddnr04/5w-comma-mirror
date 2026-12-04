@@ -103,6 +103,37 @@ async function evaluate(expression) {
   return response.result.value;
 }
 
+async function lanPlaybackSnapshot() {
+  return evaluate(`(() => ({
+    offers: (window.__lanOffers || []).map(item => ({
+      status: item.status, sameOrigin: item.sameOrigin,
+      feed: (() => { const id = item.feeds?.[0]?.id; return ['ui','wide','narrow'].includes(id) ? id : 'other'; })(),
+      profile: (() => { const value = item.feeds?.[0]?.profile; return ['primary','secondary'].includes(value) ? value : 'other'; })(),
+      peer: item.peer ? {
+        connection: ['new','connecting','connected','disconnected','failed','closed'].includes(item.peer.connectionState) ? item.peer.connectionState : 'other',
+        ice: ['new','checking','connected','completed','disconnected','failed','closed'].includes(item.peer.iceConnectionState) ? item.peer.iceConnectionState : 'other',
+        gathering: ['new','gathering','complete'].includes(item.peer.iceGatheringState) ? item.peer.iceGatheringState : 'other',
+        signaling: ['stable','have-local-offer','have-remote-offer','have-local-pranswer','have-remote-pranswer','closed'].includes(item.peer.signalingState) ? item.peer.signalingState : 'other'
+      } : null
+    })),
+    peers: (window.__mirrorPeers || []).map(peer => ({
+      connection: ['new','connecting','connected','disconnected','failed','closed'].includes(peer.connectionState) ? peer.connectionState : 'other',
+      ice: ['new','checking','connected','completed','disconnected','failed','closed'].includes(peer.iceConnectionState) ? peer.iceConnectionState : 'other',
+      gathering: ['new','gathering','complete'].includes(peer.iceGatheringState) ? peer.iceGatheringState : 'other',
+      signaling: ['stable','have-local-offer','have-remote-offer','have-local-pranswer','have-remote-pranswer','closed'].includes(peer.signalingState) ? peer.signalingState : 'other'
+    })),
+    videos: [...document.querySelectorAll('video')].map(video => ({
+      feed: ['ui','wide','narrow','driver'].includes(video.dataset.feed) ? video.dataset.feed : 'other',
+      width: video.videoWidth, height: video.videoHeight,
+      readyState: video.readyState, frames: video.getVideoPlaybackQuality?.().totalVideoFrames ?? 0,
+      live: video.parentElement.classList.contains('live'),
+      track: video.srcObject?.getVideoTracks().map(item => ({
+        state: ['live','ended'].includes(item.readyState) ? item.readyState : 'other', muted: item.muted
+      })) ?? []
+    }))
+  }))()`);
+}
+
 async function testLANViewer() {
   lanPhase(lanMode === 'untrusted' ? 'navigate untrusted HTTPS origin' : 'navigate trusted HTTPS origin');
   const navigation = await command('Page.navigate', {url});
@@ -141,7 +172,18 @@ async function testLANViewer() {
   }
   console.log('LAN_BROWSER_PHASE submit valid credential and receive primary pixels');
   await connect('a');
-  await until("window.__lanColor('ui',0)", 'UI thumbnail playback missing');
+  try {
+    await until(`window.__lanOffers.some(item => item.status === 200 && item.sameOrigin
+        && item.feeds?.[0]?.id === 'ui' && item.feeds?.[0]?.profile === 'primary')`,
+      'authenticated UI offer was not accepted');
+    console.log('LAN_BROWSER_PHASE authenticated UI offer accepted');
+    await until("window.__lanColor('ui',0)", 'UI thumbnail playback missing');
+  } catch (error) {
+    let snapshot;
+    try { snapshot = await lanPlaybackSnapshot(); } catch { snapshot = {available: false}; }
+    console.log(`LAN_BROWSER_DIAGNOSTIC ui_playback ${JSON.stringify(snapshot)}`);
+    throw error;
+  }
   console.log('LAN_BROWSER_PHASE subscribe to public thumbnail feeds');
   await evaluate("document.querySelector('#previews').click()");
   await until("window.__lanColor('ui',0) && window.__lanColor('wide',1) && window.__lanColor('narrow',2)",
@@ -258,7 +300,8 @@ try {
         const response = await originalFetch(url, options);
         if (url === '/v1/offer') {
           window.__lanOffers.push({status: response.status, sameOrigin: options.mode === 'same-origin',
-            feeds: JSON.parse(options.body).feeds});
+            feeds: JSON.parse(options.body).feeds,
+            peer: window.__mirrorPeers[window.__mirrorPeers.length - 1] || null});
         }
         return response;
       };

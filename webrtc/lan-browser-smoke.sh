@@ -23,6 +23,7 @@ cp scripts/webrtc_browser_smoke.js "$stage/fixture/smoke.mjs"
 cp comma/media_contract.py comma/media_ipc_v3.py "$stage/fixture/comma/"
 cp zoompilot/ffmpeg_backend.py webrtc/lan_browser_fixture.py "$stage/fixture/zoompilot/"
 cp scripts/enroll_lan_browser_ca.sh "$stage/enroll_lan_browser_ca.sh"
+cp webrtc/lan-browser-processes.sh "$stage/lan-browser-processes.sh"
 echo "LAN_BROWSER_PHASE create disposable TLS identity"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
     -subj /CN=comma-lan-browser-fixture-root -addext basicConstraints=critical,CA:TRUE \
@@ -49,6 +50,7 @@ done
 mount --make-rprivate /
 mount --bind "$stage/isolation-home" "$user_home"
 cd "$stage"
+source "$stage/lan-browser-processes.sh"
 ip link set lo up
 ip link add smoke0 type veth peer name smoke1
 ip addr add 192.168.240.2/24 dev smoke0
@@ -61,32 +63,19 @@ as_user() (
 sender_pid=
 fixture_pid=
 browser_ns_pid=
+browser_test_pid=
 cleanup() {
     trap - EXIT
     echo "LAN_BROWSER_PHASE reap fixture processes"
-    for pid in "$fixture_pid" "$sender_pid" "$browser_ns_pid"; do
-        if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; fi
-    done
-    local round running
-    for ((round=0;round<20;round++)); do
-        running=0
-        for pid in "$fixture_pid" "$sender_pid" "$browser_ns_pid"; do
-            if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then running=1; fi
-        done
-        [[ "$running" == 1 ]] || break
-        sleep 0.1
-    done
-    for pid in "$fixture_pid" "$sender_pid" "$browser_ns_pid"; do
-        if [[ -n "$pid" ]]; then
-            kill -KILL "$pid" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
-        fi
+    local pid
+    for pid in "$browser_test_pid" "$fixture_pid" "$sender_pid" "$browser_ns_pid"; do
+        if [[ -n "$pid" ]]; then lan_reap_group "$pid"; fi
     done
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-unshare --net sleep 200 &
+lan_session_exec unshare --net sleep 200 &
 browser_ns_pid=$!
 sender_ns="$(readlink /proc/self/ns/net)"
 browser_ns=
@@ -109,8 +98,19 @@ as_browser() (
             env HOME="$user_home" XDG_CONFIG_HOME="$user_home/.config" \
             XDG_DATA_HOME="$user_home/.local/share" "$@" </dev/null
 )
+as_browser_background() {
+    local mode=$1 fixture_dir=$2
+    shift 2
+    exec nsenter -t "$browser_ns_pid" -n -- \
+        setpriv --reuid="$uid" --regid="$gid" --clear-groups \
+        env HOME="$user_home" XDG_CONFIG_HOME="$user_home/.config" \
+            XDG_DATA_HOME="$user_home/.local/share" \
+            python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' \
+            env CHROME_BIN="$chrome" COMMA_LAN_BROWSER_SMOKE="$mode" \
+                COMMA_LAN_FIXTURE_DIR="$fixture_dir" "$@" </dev/null
+}
 echo "LAN_BROWSER_PHASE start sender and wait for HTTPS readiness"
-as_user ./sender --lan-config lan.json &
+as_user_background "$uid" "$gid" "$user_home" ./sender --lan-config lan.json &
 sender_pid=$!
 ready=0
 for ((i=0;i<100;i++)); do
@@ -123,12 +123,54 @@ for ((i=0;i<100;i++)); do
 done
 [[ "$ready" == 1 ]] || { echo "TLS fixture unavailable" >&2; exit 1; }
 echo "LAN_BROWSER_PHASE launch Chrome for untrusted certificate check"
-as_browser CHROME_BIN="$chrome" COMMA_LAN_BROWSER_SMOKE=untrusted "$node" "$stage/fixture/smoke.mjs" https://192.168.240.2:8769/
+as_browser_background untrusted "" "$node" "$stage/fixture/smoke.mjs" \
+    https://192.168.240.2:8769/ &
+browser_test_pid=$!
+if wait "$browser_test_pid"; then
+    lan_reap_group "$browser_test_pid"
+    browser_test_pid=
+else
+    smoke_status=$?
+    lan_reap_group "$browser_test_pid"
+    browser_test_pid=
+    exit "$smoke_status"
+fi
 echo "LAN_BROWSER_PHASE enroll disposable CA in isolated browser profile"
 bash "$stage/enroll_lan_browser_ca.sh" "$stage/isolation-home" "$stage" "$stage/root.pem" "$uid" "$gid"
-as_user PYTHONPATH="$stage/fixture" PYTHONDONTWRITEBYTECODE=1 python3 "$stage/fixture/zoompilot/lan_browser_fixture.py" "$stage" &
+as_user_background "$uid" "$gid" "$user_home" env PYTHONPATH="$stage/fixture" \
+    PYTHONDONTWRITEBYTECODE=1 python3 "$stage/fixture/zoompilot/lan_browser_fixture.py" "$stage" &
 fixture_pid=$!
 echo "LAN_BROWSER_PHASE launch Chrome for trusted media playback"
-as_browser CHROME_BIN="$chrome" COMMA_LAN_BROWSER_SMOKE=trusted COMMA_LAN_FIXTURE_DIR="$stage" \
-    "$node" "$stage/fixture/smoke.mjs" https://192.168.240.2:8769/
+as_browser_background trusted "$stage" "$node" "$stage/fixture/smoke.mjs" \
+    https://192.168.240.2:8769/ &
+browser_test_pid=$!
+if wait "$browser_test_pid"; then
+    lan_reap_group "$browser_test_pid"
+    browser_test_pid=
+    :
+else
+    smoke_status=$?
+    lan_reap_group "$browser_test_pid"
+    browser_test_pid=
+    echo "LAN_BROWSER_PHASE collect sanitized sender readiness after browser failure"
+    if as_user curl -q --noproxy '*' --fail --silent --show-error --max-time 2 \
+        http://127.0.0.1:8767/local/v1/readiness |
+        python3 -c 'import json,sys
+try:
+ d=json.load(sys.stdin)
+ ready=type(d.get("ready")) is bool
+ connected=type(d.get("publisher_connected")) is bool
+ frames=d.get("frames_published")
+ age=d.get("last_frame_age_ms")
+ if not ready or not connected or type(frames) is not int or (age is not None and type(age) is not int): raise ValueError()
+ print("LAN_BROWSER_DIAGNOSTIC sender_readiness ready=%s publisher_connected=%s frames_published=%d last_frame_age_ms=%s error_present=%s" % (str(d["ready"]).lower(), str(d["publisher_connected"]).lower(), frames, age if age is not None else "missing", str(bool(d.get("last_error"))).lower()))
+except Exception:
+ print("LAN_BROWSER_DIAGNOSTIC sender_readiness unavailable")
+ sys.exit(1)'; then
+        :
+    else
+        echo "LAN_BROWSER_DIAGNOSTIC sender_readiness unavailable"
+    fi
+    exit "$smoke_status"
+fi
 NAMESPACE

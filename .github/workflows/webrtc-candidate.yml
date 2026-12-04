@@ -109,7 +109,7 @@ jobs:
           {
             printf 'commit=%s\nrun=%s\nattempt=%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
             if [ -s "$phases" ]; then
-              grep -E '^LAN_BROWSER_PHASE [a-zA-Z0-9 -]+$|^LAN_BROWSER_(UNTRUSTED_CERT_REJECTED|RTP_PIXELS_AUTH_PASS)$|^LAN_BROWSER_NSS_FAILURE [a-z_]+ ([a-z_]+|timeout|exit_[0-9]+)$' "$phases" || true
+              grep -E '^LAN_BROWSER_PHASE [a-zA-Z0-9 -]+$|^LAN_BROWSER_(UNTRUSTED_CERT_REJECTED|RTP_PIXELS_AUTH_PASS)$|^LAN_BROWSER_NSS_FAILURE [a-z_]+ ([a-z_]+|timeout|exit_[0-9]+)$|^LAN_BROWSER_DIAGNOSTIC ui_playback [][a-zA-Z0-9",:{}_-]+$|^LAN_BROWSER_DIAGNOSTIC sender_readiness (unavailable|ready=(true|false) publisher_connected=(true|false) frames_published=[0-9]+ last_frame_age_ms=(missing|-?[0-9]+) error_present=(true|false))$' "$phases" || true
             else
               echo 'No browser phase was written'
             fi

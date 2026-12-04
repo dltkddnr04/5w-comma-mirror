@@ -78,8 +78,8 @@ class WebRtcCiRepairTests(unittest.TestCase):
         self.assertIn('mount --bind "$stage/isolation-home" "$user_home"', harness)
         self.assertNotIn("sudo -n -u", harness)
         self.assertNotIn("--no-sandbox", harness)
-        self.assertIn("COMMA_LAN_BROWSER_SMOKE=untrusted", harness)
-        self.assertIn("COMMA_LAN_BROWSER_SMOKE=trusted", harness)
+        self.assertIn("as_browser_background untrusted", harness)
+        self.assertIn("as_browser_background trusted", harness)
 
     def test_nss_enrollment_helper_survives_home_bind_mount_and_uses_physical_stage_path(self):
         harness = (ROOT / "webrtc/lan-browser-smoke.sh").read_text(encoding="utf-8")
@@ -114,6 +114,7 @@ class WebRtcCiRepairTests(unittest.TestCase):
             "? 'navigate untrusted HTTPS origin' : 'navigate trusted HTTPS origin'",
             "console.log('LAN_BROWSER_PHASE submit invalid credential')",
             "LAN_BROWSER_PHASE submit valid credential and receive primary pixels",
+            "LAN_BROWSER_PHASE authenticated UI offer accepted",
             "LAN_BROWSER_PHASE subscribe to public thumbnail feeds",
             "LAN_BROWSER_PHASE blank stale feed",
             "LAN_BROWSER_PHASE recover fresh feed",
@@ -123,6 +124,22 @@ class WebRtcCiRepairTests(unittest.TestCase):
         self.assertEqual(positions, sorted(positions))
         self.assertIn("LAN_BROWSER_PHASE create disposable TLS identity", harness)
         self.assertIn("LAN_BROWSER_PHASE start sender and wait for HTTPS readiness", harness)
+        self.assertIn("^LAN_BROWSER_DIAGNOSTIC ui_playback ", workflow)
+        self.assertIn("^LAN_BROWSER_DIAGNOSTIC sender_readiness (unavailable|ready=", workflow)
+        self.assertIn("LAN_BROWSER_PHASE collect sanitized sender readiness after browser failure", harness)
+        self.assertIn("LAN_BROWSER_DIAGNOSTIC sender_readiness ready=%s publisher_connected=%s", harness)
+        self.assertIn("http://127.0.0.1:8767/local/v1/readiness", harness)
+        self.assertIn("--max-time 2", harness)
+        self.assertIn("LAN_BROWSER_DIAGNOSTIC ui_playback", browser)
+        playback_diagnostic = browser[browser.index("async function lanPlaybackSnapshot()"):
+                                      browser.index("async function testLANViewer()")]
+        for field in ("sameOrigin", "connectionState", "iceConnectionState", "videoWidth", "totalVideoFrames"):
+            self.assertIn(field, playback_diagnostic)
+        self.assertNotIn("Authorization", playback_diagnostic)
+        self.assertNotIn("localDescription", playback_diagnostic)
+        self.assertNotIn("192.168.", playback_diagnostic)
+        self.assertGreater(browser.index("LAN_BROWSER_RTP_PIXELS_AUTH_PASS"),
+                           browser.index("LAN_BROWSER_PHASE disconnect and clear viewer state"))
         nss_receipt_pattern = r"^LAN_BROWSER_NSS_FAILURE [a-z_]+ ([a-z_]+|timeout|exit_[0-9]+)$"
         self.assertIn(nss_receipt_pattern, workflow)
         for label in (
