@@ -3,7 +3,8 @@ import { readFileSync } from 'node:fs';
 import { createContext, runInContext } from 'node:vm';
 
 class Element {
-  constructor() {
+  constructor(tagName = 'div') {
+    this.tagName = tagName;
     this.children = [];
     this.listeners = {};
     this.value = '';
@@ -24,7 +25,7 @@ class Element {
   }
   setAttribute() {}
   addEventListener(event, cb) { this.listeners[event] = cb; }
-  click() { this.listeners.click(); }
+  click() { this.listeners.click?.(); }
   requestVideoFrameCallback(cb) { this.nextFrame = cb; return 1; }
   cancelVideoFrameCallback() { this.nextFrame = null; }
 }
@@ -77,7 +78,7 @@ let timerID = 0;
 const document = {
   hidden: false,
   getElementById: id => elements[id],
-  createElement: () => new Element(),
+  createElement: name => new Element(name),
   querySelector: () => new Element(),
   addEventListener() {},
 };
@@ -145,27 +146,36 @@ elements.previews.checked = true;
 elements.previews.listeners.change();
 await settle();
 assert.deepEqual(offers.slice(-2), [{id: 'wide', profile: 'secondary'}, {id: 'narrow', profile: 'secondary'}]);
+const wide = peers.at(-2);
 const narrow = peers.at(-1);
-narrow.frame(video('narrow'));
-const narrowMedia = video('narrow').srcObject;
-cell('wide').click();
-await settle();
-assert.equal(video('narrow').srcObject, narrowMedia);
-assert.equal(uiPeer.connectionState, 'closed');
-const wide = peers.at(-1);
 wide.frame(video('wide'));
-assert(cell('wide').classList.contains('live'));
+narrow.frame(video('narrow'));
+const uiMedia = video('ui').srcObject;
+const narrowMedia = video('narrow').srcObject;
+const offerCount = offers.length;
+assert.equal(cell('wide').tagName, 'div');
+assert.equal(cell('narrow').tagName, 'div');
+cell('wide').click();
+cell('narrow').click();
+await settle();
+assert.equal(elements.stage.children[0], cell('ui'));
+assert.equal(video('ui').srcObject, uiMedia);
+assert.equal(video('narrow').srcObject, narrowMedia);
+assert.notEqual(uiPeer.connectionState, 'closed');
+assert.equal(offers.length, offerCount);
+assert(offers.every(offer => offer.profile === (offer.id === 'ui' ? 'primary' : 'secondary')));
 tick(1500);
-assert.match(elements.status.textContent, /waiting for fresh frames/);
 assert(!cell('wide').classList.contains('live'));
+video('ui').nextFrame();
 video('narrow').nextFrame();
 wide.connectionState = 'failed';
 wide.onconnectionstatechange();
 tick(500);
 await settle();
+assert.equal(video('ui').srcObject, uiMedia);
 assert.equal(video('narrow').srcObject, narrowMedia);
 assert.notEqual(peers.at(-1), wide);
-assert.deepEqual(offers.at(-1), {id: 'wide', profile: 'primary'});
+assert.deepEqual(offers.at(-1), {id: 'wide', profile: 'secondary'});
 elements.disconnect.click();
 assert(peers.every(peer => peer.connectionState === 'closed'));
 assert.equal(timers.size, 0);
@@ -174,7 +184,6 @@ assert.equal(elements['access-code'].value, '');
 // An authenticated answer must bind this peer's single m-line to the
 // requested feed. A different MSID is rejected before remote-description use.
 elements.previews.checked = false;
-cell('ui').click();
 answerFeedOverride = 'narrow';
 enter(token('a'));
 await settle();
@@ -185,7 +194,7 @@ assert.match(elements.status.textContent, /identity could not be verified/);
 assert.equal(video('ui').srcObject, null);
 
 // A stale peer event and a track event from an unexpected transceiver cannot
-// attach media to the currently selected feed.
+// attach media to the fixed main feed.
 elements.disconnect.click();
 enter(token('a'));
 await settle();

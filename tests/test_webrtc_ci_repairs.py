@@ -116,6 +116,7 @@ class WebRtcCiRepairTests(unittest.TestCase):
             "LAN_BROWSER_PHASE submit valid credential and receive primary pixels",
             "LAN_BROWSER_PHASE authenticated UI offer accepted",
             "LAN_BROWSER_PHASE subscribe to public thumbnail feeds",
+            "keep UI primary when previews are clicked",
             "LAN_BROWSER_PHASE blank stale feed",
             "LAN_BROWSER_PHASE recover fresh feed",
             "LAN_BROWSER_PHASE disconnect and clear viewer state",

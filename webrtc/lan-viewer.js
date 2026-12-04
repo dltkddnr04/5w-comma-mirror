@@ -4,20 +4,19 @@
   const $ = id => document.getElementById(id);
   const slots = new Map();
   const password = $('access-code');
-  let selected = 'ui';
+  const primaryFeed = 'ui';
   let token = '';
   let focus = false;
   const maxAnswerBytes = 256 * 1024;
   const freshnessMs = 1500;
 
   for (const [id, label] of Object.entries(feeds)) {
-    const cell = document.createElement('button');
+    const cell = document.createElement('div');
     const video = document.createElement('video');
     const caption = document.createElement('span');
     const state = document.createElement('span');
-    cell.type = 'button';
-    cell.className = 'feed tile';
-    cell.setAttribute('aria-label', label);
+    cell.className = id === primaryFeed ? 'feed' : 'feed tile';
+    video.setAttribute('aria-label', label);
     video.dataset.feed = id;
     video.autoplay = true;
     video.muted = true;
@@ -26,18 +25,14 @@
     caption.textContent = label;
     state.className = 'empty';
     cell.append(video, state, caption);
-    cell.addEventListener('click', () => {
-      if (selected === id) return;
-      selected = id;
-      reconcile();
-    });
+    $(id === primaryFeed ? 'stage' : 'tiles').append(cell);
     slots.set(id, {id, cell, video, state, failures: 0});
   }
 
   function status(slot, text, live = false) {
     slot.state.textContent = text;
     slot.cell.classList.toggle('live', live);
-    if (slot.id === selected && token) $('status').textContent = text;
+    if (slot.id === primaryFeed && token) $('status').textContent = text;
   }
 
   function stopAttempt(slot) {
@@ -62,25 +57,17 @@
     for (const slot of slots.values()) {
       stopAttempt(slot);
       slot.failures = 0;
-      status(slot, slot.id === selected ? 'Not connected' : 'Preview off');
+      status(slot, slot.id === primaryFeed ? 'Not connected' : 'Preview off');
     }
     $('status').textContent = message;
   }
 
   function desiredProfile(id) {
     if (!token || document.hidden) return null;
-    return id === selected ? 'primary' : ($('previews').checked && !focus ? 'secondary' : null);
+    return id === primaryFeed ? 'primary' : ($('previews').checked && !focus ? 'secondary' : null);
   }
 
   function reconcile() {
-    const stage = $('stage');
-    const tiles = $('tiles');
-    const primary = slots.get(selected).cell;
-    if (primary.parentElement !== stage) stage.append(primary);
-    const secondary = [...slots.values()].filter(slot => slot.id !== selected);
-    secondary.forEach((slot, index) => {
-      if (tiles.children[index] !== slot.cell) tiles.insertBefore(slot.cell, tiles.children[index] || null);
-    });
     for (const [id, slot] of slots) {
       const profile = desiredProfile(id);
       if (profile !== slot.profile) {
@@ -88,12 +75,12 @@
         slot.profile = profile;
         slot.failures = 0;
       }
-      if (!profile) status(slot, id === selected ? 'Not connected' : 'Preview off');
+      if (!profile) status(slot, id === primaryFeed ? 'Not connected' : 'Preview off');
     }
     for (const slot of slots.values()) {
       if (slot.profile && !slot.attempt && !slot.retry && slot.failures < 4) void open(slot);
     }
-    if (token) $('status').textContent = slots.get(selected).state.textContent;
+    if (token) $('status').textContent = slots.get(primaryFeed).state.textContent;
   }
 
   function retry(slot, attempt) {

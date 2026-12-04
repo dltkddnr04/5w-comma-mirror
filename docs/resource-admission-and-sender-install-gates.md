@@ -22,6 +22,10 @@ dispatcher does not drop reference-dependent H.264 pictures to manufacture a
 secondary rate. `target_fps` is always accompanied by
 `fps_status: target_not_measured`.
 
+The authenticated LAN browser always requests Comma UI as its primary. Wide
+and Narrow are optional secondary previews and cannot be promoted in the
+web viewer. This does not change native Gen5W feed selection.
+
 Three unique profiles fit the configured process limit. With two clients whose
 primary feeds differ, their union can contain five `(feed, profile)` pairs.
 Both primaries are admitted; only one of the three secondary demands can fit.
