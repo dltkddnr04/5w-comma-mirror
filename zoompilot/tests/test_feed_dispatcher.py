@@ -9,7 +9,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from comma.media_contract import ClockDomain, PRIMARY
+from comma.media_contract import ClockDomain, PRIMARY, SECONDARY
 from comma.media_ipc_v3 import EncodedEnvelope
 from zoompilot.feed_coordinator import FeedCoordinator, MediaInput, RawLayout, SourceFormat
 from zoompilot.feed_dispatcher import (FeedDispatcher, LocalFrameTrace, SyntheticRoadClient, SyntheticUiReader,
@@ -25,11 +25,28 @@ def demand(*feeds):
     ]}
 
 
+def profile_demand(*profiles):
+    return {"feeds": [
+        {"id": feed, "profile": profile, "subscribers": count}
+        for feed, profile, count in profiles
+    ]}
+
+
 def raw_ui(sequence=1):
     return MediaInput(
         "ui", sequence, time.monotonic_ns(), ClockDomain.MONOTONIC_NS,
         64, 64, bytes((sequence % 200, 30, 90, 255)) * (64 * 64),
         RawLayout(SourceFormat.RGBA),
+    )
+
+
+def raw_nv12(feed_id, sequence=1):
+    width = height = stride = 64
+    return MediaInput(
+        feed_id, sequence, time.monotonic_ns(), ClockDomain.MONOTONIC_NS,
+        width, height, bytes([100]) * (width * height * 3 // 2),
+        RawLayout(SourceFormat.NV12, stride, width * height, None, "upstream_native"),
+        source_epoch=f"{feed_id}-camera-1",
     )
 
 
@@ -160,6 +177,216 @@ class FeedDispatcherTests(unittest.TestCase):
             dispatcher.dispatch_once()
             self.assertEqual(publisher.records[0].sequence, 1)
             self.assertNotEqual(publisher.records[0].epoch, old_epoch)
+            dispatcher.close()
+
+    def test_divergent_primary_admission_is_deterministic_and_shares_feed_profiles(self):
+        # Client A is UI-primary, client B is Wide-primary. Their merged
+        # demand has five unique public feed/profile pairs; Narrow secondary
+        # has the largest shared subscriber group.
+        rows = [
+            ("ui", "primary", 1), ("ui", "secondary", 1),
+            ("wide", "primary", 1), ("wide", "secondary", 1),
+            ("narrow", "secondary", 2),
+        ]
+        coordinator = FakeCoordinator({
+            "ui": [raw_ui()], "wide": [raw_nv12("wide")], "narrow": [raw_nv12("narrow")],
+        })
+        publisher = FakePublisher()
+        dispatcher = FeedDispatcher(coordinator, publisher, encoder="libx264", synthetic_test=True)
+        with patch("zoompilot.feed_dispatcher.PersistentH264Session", FakePersistentSession):
+            dispatcher.reconcile(profile_demand(*rows))
+            first = dispatcher.admission_snapshot()
+            dispatcher.reconcile(profile_demand(*reversed(rows)))
+            second = dispatcher.admission_snapshot()
+            self.assertEqual(first["profiles"], second["profiles"], "row order must not affect admission")
+            decisions = {(row["feed"], row["profile"]): row["decision"] for row in first["profiles"]}
+            self.assertEqual(decisions, {
+                ("ui", "primary"): "selected",
+                ("ui", "secondary"): "capacity_exhausted",
+                ("wide", "primary"): "selected",
+                ("wide", "secondary"): "capacity_exhausted",
+                ("narrow", "secondary"): "selected",
+            })
+            self.assertTrue(all(row["fps_status"] == "target_not_measured" for row in first["profiles"]))
+            self.assertEqual({feed: set(state.profiles) for feed, state in dispatcher.active.items()}, {
+                "ui": {PRIMARY}, "wide": {PRIMARY}, "narrow": {SECONDARY},
+            })
+            self.assertEqual(len(coordinator.acquired), 3, "one source lease per active feed, not per viewer")
+            dispatcher.dispatch_once()
+            # One source sample is enough to create each persistent worker.
+            sessions = [session for state in dispatcher.active.values() for session in state.encoders.values()]
+            self.assertEqual(len(sessions), 3)
+            self.assertEqual(sorted(session.fps for session in sessions), [5, 20, 20])
+            self.assertLessEqual(dispatcher.admission_snapshot()["encoder_processes"], 3)
+            self.assertEqual(len(FakePersistentSession.instances), 3)
+            self.assertTrue(all(session.started for session in sessions))
+            self.assertEqual(
+                {(row["feed"], row["profile"]) for row in dispatcher.admission_snapshot()["profiles"]
+                 if row["decision"] == "capacity_exhausted"},
+                {("ui", "secondary"), ("wide", "secondary")},
+            )
+            dispatcher.close()
+
+    def test_primaries_do_not_starve_and_denied_secondary_recovers_after_demand_falls(self):
+        coordinator = FakeCoordinator({
+            "ui": [raw_ui()], "wide": [raw_nv12("wide")], "narrow": [raw_nv12("narrow")],
+        })
+        dispatcher = FeedDispatcher(coordinator, FakePublisher(), encoder="libx264", synthetic_test=True)
+        five = profile_demand(
+            ("ui", "primary", 1), ("ui", "secondary", 2),
+            ("wide", "primary", 1), ("wide", "secondary", 1),
+            ("narrow", "secondary", 1),
+        )
+        with patch("zoompilot.feed_dispatcher.PersistentH264Session", FakePersistentSession):
+            dispatcher.reconcile(five)
+            self.assertEqual({feed: set(state.profiles) for feed, state in dispatcher.active.items()}, {
+                "ui": {PRIMARY, SECONDARY}, "wide": {PRIMARY},
+            })
+            self.assertEqual(coordinator.acquired, [
+                ("ui", PRIMARY, 1), ("wide", PRIMARY, 2),
+            ], "denied profiles must not acquire the road/narrow source")
+            first = {(row["feed"], row["profile"]): row["decision"]
+                     for row in dispatcher.admission_snapshot()["profiles"]}
+            self.assertEqual(first[("ui", "primary")], "selected")
+            self.assertEqual(first[("wide", "primary")], "selected")
+            self.assertEqual(first[("ui", "secondary")], "selected")
+            self.assertEqual(first[("wide", "secondary")], "capacity_exhausted")
+            self.assertEqual(first[("narrow", "secondary")], "capacity_exhausted")
+            dispatcher.dispatch_once()
+            self.assertEqual(len(FakePersistentSession.instances), 3)
+            self.assertLessEqual(dispatcher.admission_snapshot()["encoder_processes"], 3)
+
+            # Switching a client to Narrow creates a new primary demand. Both
+            # public primaries still outrank every secondary regardless of row
+            # order; secondary selection remains deterministic.
+            switched = profile_demand(
+                ("narrow", "secondary", 1), ("wide", "secondary", 1),
+                ("ui", "secondary", 1), ("narrow", "primary", 1),
+                ("wide", "primary", 1),
+            )
+            dispatcher.reconcile(switched)
+            selected = {(row["feed"], row["profile"]): row["decision"]
+                        for row in dispatcher.admission_snapshot()["profiles"]}
+            self.assertTrue(all(selected[(feed, "primary")] == "selected" for feed in ("wide", "narrow")))
+            self.assertEqual(selected[("ui", "secondary")], "selected")
+            self.assertLessEqual(dispatcher.admission_snapshot()["encoder_processes"], 3)
+
+            # Once the second client leaves, the ordinary one-client profile
+            # fits exactly and previously denied slots become available.
+            dispatcher.reconcile(profile_demand(
+                ("ui", "primary", 1), ("wide", "secondary", 1), ("narrow", "secondary", 1),
+            ))
+            final = {(row["feed"], row["profile"]): row["decision"]
+                     for row in dispatcher.admission_snapshot()["profiles"]}
+            self.assertEqual(set(final.values()), {"selected"})
+            self.assertEqual({feed: set(state.profiles) for feed, state in dispatcher.active.items()}, {
+                "ui": {PRIMARY}, "wide": {SECONDARY}, "narrow": {SECONDARY},
+            })
+            self.assertLessEqual(dispatcher.admission_snapshot()["encoder_processes"], 3)
+            dispatcher.close()
+            self.assertFalse(dispatcher.active)
+            self.assertTrue(all(session.closed for session in FakePersistentSession.instances))
+
+    def test_all_three_public_primaries_precede_every_secondary(self):
+        coordinator = FakeCoordinator({
+            "ui": [raw_ui()], "wide": [raw_nv12("wide")], "narrow": [raw_nv12("narrow")],
+        })
+        dispatcher = FeedDispatcher(coordinator, FakePublisher(), encoder="libx264", synthetic_test=True)
+        wants = profile_demand(*[
+            (feed, profile, 1)
+            for feed in ("narrow", "wide", "ui")
+            for profile in ("secondary", "primary")
+        ])
+        with patch("zoompilot.feed_dispatcher.PersistentH264Session", FakePersistentSession):
+            dispatcher.reconcile(wants)
+            decisions = {(row["feed"], row["profile"]): row["decision"]
+                         for row in dispatcher.admission_snapshot()["profiles"]}
+            self.assertEqual({feed for feed in ("ui", "wide", "narrow")
+                              if decisions[(feed, "primary")] == "selected"},
+                             {"ui", "wide", "narrow"})
+            self.assertEqual({feed for feed in ("ui", "wide", "narrow")
+                              if decisions[(feed, "secondary")] == "capacity_exhausted"},
+                             {"ui", "wide", "narrow"})
+            self.assertEqual({feed: set(state.profiles) for feed, state in dispatcher.active.items()}, {
+                "ui": {PRIMARY}, "wide": {PRIMARY}, "narrow": {PRIMARY},
+            })
+            dispatcher.dispatch_once()
+            self.assertEqual(len(FakePersistentSession.instances), 3)
+            self.assertLessEqual(dispatcher.admission_snapshot()["encoder_processes"], 3)
+            dispatcher.close()
+
+    def test_pending_primary_reserves_reaped_slot_from_earlier_feed_secondary(self):
+        coordinator = FakeCoordinator({
+            "ui": [raw_ui(1)],
+            "wide": [raw_nv12("wide", 1)],
+            "narrow": [raw_nv12("narrow", 1)],
+        })
+        dispatcher = FeedDispatcher(coordinator, FakePublisher(), encoder="libx264", synthetic_test=True)
+        initial = profile_demand(
+            ("ui", "primary", 1), ("wide", "secondary", 1), ("narrow", "secondary", 1),
+        )
+        with patch("zoompilot.feed_dispatcher.PersistentH264Session", FakePersistentSession):
+            dispatcher.reconcile(initial)
+            dispatcher.dispatch_once()
+            old_ui_primary, old_wide_secondary, old_narrow_secondary = FakePersistentSession.instances
+            self.assertEqual(len(FakePersistentSession.instances), 3)
+            self.assertEqual(dispatcher.admission_snapshot()["encoder_processes"], 3)
+
+            # UI keeps its running primary and adds a secondary while Wide is
+            # promoted from secondary to primary. UI's secondary is canonical-
+            # first but its slot must be reserved for the pending Wide primary.
+            old_ui_primary.is_reaped = False
+            old_wide_secondary.is_reaped = False
+            old_narrow_secondary.is_reaped = False
+            coordinator.samples["ui"].append(raw_ui(2))
+            coordinator.samples["wide"].append(raw_nv12("wide", 2))
+            dispatcher.reconcile(profile_demand(
+                ("ui", "primary", 1), ("ui", "secondary", 1), ("wide", "primary", 1),
+            ))
+            dispatcher.dispatch_once()
+            waiting = {(row["feed"], row["profile"]): row
+                       for row in dispatcher.admission_snapshot()["profiles"]}
+            self.assertEqual(waiting[("ui", "secondary")]["decision"], "selected")
+            self.assertEqual(waiting[("ui", "secondary")]["encoder_state"], "waiting_for_primary")
+            self.assertEqual(waiting[("wide", "primary")]["encoder_state"], "waiting_for_reap")
+            self.assertEqual(dispatcher.admission_snapshot()["encoder_processes"], 3)
+            self.assertEqual(len(FakePersistentSession.instances), 3, "must not exceed the process cap")
+            self.assertFalse(old_ui_primary.closed, "the unrelated UI primary must remain live")
+            self.assertTrue(old_narrow_secondary.closed)
+
+            # When the replaced Wide secondary is reaped, the freed slot goes
+            # to its new primary, not the earlier UI secondary.
+            old_wide_secondary.is_reaped = True
+            coordinator.samples["wide"].append(raw_nv12("wide", 3))
+            dispatcher.dispatch_once()
+            new_wide_primary = FakePersistentSession.instances[-1]
+            self.assertEqual(len(FakePersistentSession.instances), 4)
+            self.assertEqual(new_wide_primary.fps, 20)
+            self.assertTrue(new_wide_primary.started)
+            new_wide_primary.is_reaped = False
+            self.assertEqual(dispatcher.admission_snapshot()["encoder_processes"], 3)
+            self.assertEqual(
+                next(row["encoder_state"] for row in dispatcher.admission_snapshot()["profiles"]
+                     if row["feed"] == "wide" and row["profile"] == "primary"),
+                "running",
+            )
+            new_wide_primary.is_reaped = True
+            self.assertEqual(len(FakePersistentSession.instances), 4,
+                             "the secondary may not take the newly freed primary slot")
+            self.assertEqual(
+                next(row["encoder_state"] for row in dispatcher.admission_snapshot()["profiles"]
+                     if row["feed"] == "ui" and row["profile"] == "secondary"),
+                "waiting_for_reap",
+            )
+            old_narrow_secondary.is_reaped = True
+            coordinator.samples["ui"].append(raw_ui(3))
+            dispatcher.dispatch_once()
+            new_ui_secondary = FakePersistentSession.instances[-1]
+            self.assertEqual(len(FakePersistentSession.instances), 5)
+            self.assertEqual(new_ui_secondary.fps, 5)
+            new_ui_secondary.is_reaped = False
+            self.assertLessEqual(dispatcher.admission_snapshot()["encoder_processes"], 3)
+            new_ui_secondary.is_reaped = True
             dispatcher.close()
 
 

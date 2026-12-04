@@ -49,6 +49,8 @@ POLL_INTERVAL_SECONDS = 0.01
 DEMAND_POLL_SECONDS = 0.20
 DEFAULT_HTTP_LISTEN = "127.0.0.1:8767"
 DEFAULT_PUBLISHER_LISTEN = "127.0.0.1:8768"
+PUBLIC_FEEDS = ("ui", "wide", "narrow")
+PROFILE_PRIORITY = (PRIMARY, SECONDARY)
 
 
 class DispatchError(RuntimeError):
@@ -409,16 +411,23 @@ class FeedDispatcher:
         self._retry_after: dict[str, float] = {}
         self._retry_count: dict[str, int] = {}
         self._retiring_encoders: dict[tuple[str, object], PersistentH264Session] = {}
+        self._profile_decisions: dict[tuple[str, object], str] = {}
+        self._profile_subscribers: dict[tuple[str, object], int] = {}
 
     def reconcile(self, demand: dict) -> None:
-        desired = _parse_demand(demand)
-        for feed_id in ("ui", "wide", "narrow"):
-            profiles = desired.get(feed_id, {})
-            if self.road_encoded and feed_id in ("wide", "narrow"):
-                # Passive H.264 has reference frames. No separate 5 FPS
-                # source is available, so do not synthesize one by dropping.
-                profiles = {profile: count for profile, count in profiles.items()
-                            if profile == PRIMARY}
+        requested = _parse_demand(demand)
+        admitted, decisions = self._plan_admission(requested)
+        self._profile_decisions = decisions
+        self._profile_subscribers = {
+            (feed_id, profile): count
+            for feed_id, profiles in requested.items()
+            for profile, count in profiles.items()
+        }
+        for feed_id in PUBLIC_FEEDS:
+            profiles = {
+                profile: count for profile, count in requested.get(feed_id, {}).items()
+                if (feed_id, profile) in admitted
+            }
             if not profiles:
                 self._release(feed_id)
                 self._retry_after.pop(feed_id, None)
@@ -463,12 +472,136 @@ class FeedDispatcher:
                 self.last_errors.pop(feed_id, None)
                 self._retry_after.pop(feed_id, None)
 
-    def dispatch_once(self) -> int:
+    def _plan_admission(
+        self, requested: dict[str, dict]
+    ) -> tuple[set[tuple[str, object]], dict[tuple[str, object], str]]:
+        """Select demand before sources are acquired or encoder processes start.
+
+        Every requested primary has priority over every secondary. When
+        secondaries exceed the remaining process slots, the profile with the
+        largest shared subscriber group wins; canonical feed order breaks ties.
+        Rejected profiles are explicit and create neither capture demand nor a
+        retry loop.
+        """
+        decisions: dict[tuple[str, object], str] = {}
+        primary: list[tuple[str, object, int]] = []
+        secondary: list[tuple[str, object, int]] = []
+        admitted: set[tuple[str, object]] = set()
+
+        for feed_id in PUBLIC_FEEDS:
+            for profile in PROFILE_PRIORITY:
+                count = requested.get(feed_id, {}).get(profile, 0)
+                if count <= 0:
+                    continue
+                key = (feed_id, profile)
+                if self.road_encoded and feed_id in ("wide", "narrow"):
+                    # Passive H.264 has reference frames. No separate 5 FPS
+                    # source is available, so do not synthesize one by dropping.
+                    if profile == PRIMARY:
+                        decisions[key] = "passive_h264"
+                        admitted.add(key)
+                    else:
+                        decisions[key] = "source_profile_unavailable"
+                    continue
+                if self.encoder is None:
+                    decisions[key] = "encoder_unavailable"
+                    continue
+                candidate = (feed_id, profile, count)
+                (primary if profile == PRIMARY else secondary).append(candidate)
+
+        primary.sort(key=lambda row: PUBLIC_FEEDS.index(row[0]))
+        secondary.sort(key=lambda row: (-row[2], PUBLIC_FEEDS.index(row[0])))
+        budgeted = primary + secondary
+        selected = budgeted[:MAX_ENCODER_PROCESSES]
+        admitted.update((feed_id, profile) for feed_id, profile, _ in selected)
+        for feed_id, profile, _ in budgeted:
+            decisions[(feed_id, profile)] = (
+                "selected" if (feed_id, profile) in admitted else "capacity_exhausted"
+            )
+        return admitted, decisions
+
+    def admission_snapshot(self) -> dict:
+        """Return bounded admission state; target FPS is not an achieved rate."""
+        self._prune_retiring_encoders()
+        process_count = self._encoder_process_count(prune=False)
+        pending_primaries = self._pending_primary_slots()
+        profiles = []
+        for feed_id in PUBLIC_FEEDS:
+            for profile in PROFILE_PRIORITY:
+                key = (feed_id, profile)
+                decision = self._profile_decisions.get(key)
+                if decision is None:
+                    continue
+                state = self.active.get(feed_id)
+                session = state.encoders.get(profile) if state is not None else None
+                if decision == "passive_h264":
+                    encoder_state = "not_required"
+                elif decision in ("capacity_exhausted", "source_profile_unavailable", "encoder_unavailable"):
+                    encoder_state = "not_admitted"
+                elif session is not None:
+                    encoder_state = "running" if not session.reaped else "reaped"
+                elif key in self._retiring_encoders:
+                    encoder_state = "retiring"
+                elif (profile == SECONDARY and pending_primaries
+                      and process_count + 1 + pending_primaries > MAX_ENCODER_PROCESSES):
+                    encoder_state = "waiting_for_primary"
+                elif process_count >= MAX_ENCODER_PROCESSES:
+                    encoder_state = "waiting_for_reap"
+                elif process_count + pending_primaries > MAX_ENCODER_PROCESSES:
+                    encoder_state = "waiting_for_reap"
+                else:
+                    encoder_state = "pending"
+                profiles.append({
+                    "feed": feed_id,
+                    "profile": profile.name,
+                    "subscribers": self._profile_subscribers.get(key, 0),
+                    "decision": decision,
+                    "target_fps": profile.fps,
+                    "fps_status": "target_not_measured",
+                    "encoder_state": encoder_state,
+                })
+        return {
+            "max_encoder_processes": MAX_ENCODER_PROCESSES,
+            "encoder_processes": process_count,
+            "profiles": profiles,
+        }
+
+    def _prune_retiring_encoders(self) -> None:
         for key, session in tuple(self._retiring_encoders.items()):
             if session.reaped:
                 del self._retiring_encoders[key]
+
+    def _encoder_process_count(self, *, prune: bool = True) -> int:
+        if prune:
+            self._prune_retiring_encoders()
+        return len(self._retiring_encoders) + sum(
+            len(state.encoders) for state in self.active.values()
+        )
+
+    def _pending_primary_slots(self) -> int:
+        """Count admitted raw primaries that still need a process slot."""
+        pending = 0
+        for (feed_id, profile), decision in self._profile_decisions.items():
+            if profile != PRIMARY or decision != "selected":
+                continue
+            state = self.active.get(feed_id)
+            if state is not None and PRIMARY in state.profiles and PRIMARY in state.encoders:
+                continue
+            pending += 1
+        return pending
+
+    def dispatch_once(self) -> int:
+        self._prune_retiring_encoders()
         published = 0
-        for feed_id, state in tuple(self.active.items()):
+        # Admission priority must also govern actual slot reuse. Otherwise a
+        # secondary on the first feed could claim a slot released by a retired
+        # encoder before a selected primary on a later feed is considered.
+        ordered_states = sorted(
+            tuple(self.active.items()),
+            key=lambda item: (0 if PRIMARY in item[1].profiles else 1,
+                              PUBLIC_FEEDS.index(item[0])),
+        )
+        for feed_id, state in ordered_states:
             feed_failed = False
             try:
                 sample = self.coordinator.read(state.lease)
@@ -542,7 +675,9 @@ class FeedDispatcher:
                 continue
             if sample is None:
                 continue
-            for profile in tuple(state.profiles):
+            for profile in PROFILE_PRIORITY:
+                if profile not in state.profiles:
+                    continue
                 now = time.monotonic()
                 if sample.layout.pixel_format in (SourceFormat.RGBA, SourceFormat.NV12):
                     if now - state.last_submitted.get(profile, -math.inf) < 1.0 / profile.fps:
@@ -557,12 +692,14 @@ class FeedDispatcher:
                         if session is None:
                             retire_key = (feed_id, profile)
                             if retire_key in self._retiring_encoders:
-                                self.last_errors[feed_id] = "encoder_retiring"
                                 continue
-                            count = len(self._retiring_encoders) + sum(
-                                len(active.encoders) for active in self.active.values())
-                            if count >= MAX_ENCODER_PROCESSES:
-                                self.last_errors[feed_id] = "encoder_capacity_exhausted"
+                            count = self._encoder_process_count()
+                            pending_primaries = self._pending_primary_slots()
+                            other_pending_primaries = pending_primaries - (profile == PRIMARY)
+                            if count + 1 + other_pending_primaries > MAX_ENCODER_PROCESSES:
+                                # Selected but not-yet-running primaries reserve
+                                # their slots before any secondary can start.
+                                # Retiring processes count until actually reaped.
                                 continue
                         if pixels is None:
                             if raw_format == SourceFormat.NV12 and feed_id in ("wide", "narrow"):
@@ -841,6 +978,7 @@ def _run_generation(args, stop, enrollment, performance=None):
                                     performance=performance)
         print("feed dispatcher ready; awaiting local viewer demand", file=sys.stderr)
         next_demand_poll = next_network_check = 0.0
+        last_admission_report = None
         while not stop.is_set():
             now = time.monotonic()
             if lan_health is not None and now >= next_network_check:
@@ -858,6 +996,21 @@ def _run_generation(args, stop, enrollment, performance=None):
                     dispatcher.last_errors["bridge"] = _error_name(exc)
                 next_demand_poll = now + args.demand_poll_interval
             dispatcher.dispatch_once()
+            snapshot = dispatcher.admission_snapshot()
+            reportable = {
+                "max_encoder_processes": snapshot["max_encoder_processes"],
+                "encoder_processes": snapshot["encoder_processes"],
+                "profiles": [
+                    {key: row[key] for key in (
+                        "feed", "profile", "decision", "target_fps", "fps_status", "encoder_state",
+                    )}
+                    for row in snapshot["profiles"]
+                ],
+            }
+            if reportable != last_admission_report:
+                print("feed dispatcher admission: " + json.dumps(reportable, sort_keys=True, separators=(",", ":")),
+                      file=sys.stderr)
+                last_admission_report = reportable
             if integration.process is not None and integration.process.poll() is not None:
                 raise DispatchError(f"Go integration server exited with status {integration.process.returncode}")
             stop.wait(args.poll_interval)

@@ -49,16 +49,39 @@ func TestIntegrationReadinessAndDemandAreLoopbackOnlyAndDriverFiltered(t *testin
 	broker := webrtcmirror.NewBroker()
 	server := webrtcmirror.NewServer(broker)
 	defer server.Close()
+	// These five public subscriptions model two clients with divergent
+	// primary feeds: one UI-primary and one Wide-primary. Narrow secondary is
+	// shared, so the producer sees five unique feed/profile demands.
 	ui, err := broker.Subscribe("ui", webrtcmirror.Primary)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ui.Close()
-	wide, err := broker.Subscribe("wide", webrtcmirror.Secondary)
+	uiSecondary, err := broker.Subscribe("ui", webrtcmirror.Secondary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uiSecondary.Close()
+	wide, err := broker.Subscribe("wide", webrtcmirror.Primary)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer wide.Close()
+	wideSecondary, err := broker.Subscribe("wide", webrtcmirror.Secondary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wideSecondary.Close()
+	narrowA, err := broker.Subscribe("narrow", webrtcmirror.Secondary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer narrowA.Close()
+	narrowB, err := broker.Subscribe("narrow", webrtcmirror.Secondary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer narrowB.Close()
 	grant, err := server.GrantDriver("test-driver")
 	if err != nil {
 		t.Fatal(err)
@@ -115,11 +138,14 @@ func TestIntegrationReadinessAndDemandAreLoopbackOnlyAndDriverFiltered(t *testin
 		if demand.Feed == "driver" {
 			t.Fatal("Driver demand was exposed to local producer")
 		}
-		if demand.Feed == "ui" && demand.Profile == webrtcmirror.Primary && demand.Subscribers != 1 {
-			t.Fatalf("unexpected UI primary demand: %+v", demand)
+		want := map[string]int{
+			"ui/primary": 1, "ui/secondary": 1,
+			"wide/primary": 1, "wide/secondary": 1,
+			"narrow/primary": 0, "narrow/secondary": 2,
 		}
-		if demand.Feed == "wide" && demand.Profile == webrtcmirror.Secondary && demand.Subscribers != 1 {
-			t.Fatalf("unexpected wide secondary demand: %+v", demand)
+		key := demand.Feed + "/" + string(demand.Profile)
+		if demand.Subscribers != want[key] {
+			t.Fatalf("demand %s subscribers = %d, want %d", key, demand.Subscribers, want[key])
 		}
 	}
 
