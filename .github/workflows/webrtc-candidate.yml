@@ -87,10 +87,12 @@ jobs:
             android/host-tests/com/nemesis/viewer/FeedPlaybackStateTest.java
           java -cp "$classes" com.nemesis.viewer.FeedPlaybackStateTest
       - name: Verify actual synthetic browser playback
+        timeout-minutes: 5
         run: |
           export CHROME_BIN="$(command -v google-chrome)"
           bash scripts/webrtc_sender_smoke.sh
       - name: Verify private HTTPS browser video on trusted main
+        timeout-minutes: 5
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
           sudo apt-get install -y --no-install-recommends iproute2 libnss3-tools

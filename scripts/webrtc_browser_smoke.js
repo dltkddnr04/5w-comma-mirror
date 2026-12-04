@@ -46,10 +46,30 @@ proc.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-8192); });
 let ws;
 let nextId = 0;
 const pending = new Map();
+const CDP_TIMEOUT_MS = 10000;
 function command(method, params = {}) {
   const id = ++nextId;
-  ws.send(JSON.stringify({ id, method, params }));
-  return new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error(`Chrome DevTools command timed out: ${method}`));
+    }, CDP_TIMEOUT_MS);
+    pending.set(id, { resolve, reject, timer });
+    try {
+      ws.send(JSON.stringify({ id, method, params }));
+    } catch (error) {
+      pending.delete(id);
+      clearTimeout(timer);
+      reject(error);
+    }
+  });
+}
+function failPending(error) {
+  for (const item of pending.values()) {
+    clearTimeout(item.timer);
+    item.reject(error);
+  }
+  pending.clear();
 }
 async function waitForDebugger() {
   const deadline = Date.now() + 30000;
@@ -187,19 +207,27 @@ async function testLoopback() {
 try {
   const endpoint = await waitForDebugger();
   const port = new URL(endpoint).port;
-  const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+  const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`, {
+    signal: AbortSignal.timeout(CDP_TIMEOUT_MS),
+  })).json();
   const page = targets.find(target => target.type === 'page');
   if (!page) throw new Error('Chrome page target was not created');
   ws = new WebSocket(page.webSocketDebuggerUrl);
   await new Promise((resolve, reject) => {
-    ws.addEventListener('open', resolve, { once: true });
-    ws.addEventListener('error', reject, { once: true });
+    const timer = setTimeout(() => reject(new Error('Chrome DevTools socket did not open')), CDP_TIMEOUT_MS);
+    ws.addEventListener('open', () => { clearTimeout(timer); resolve(); }, { once: true });
+    ws.addEventListener('error', () => {
+      clearTimeout(timer);
+      reject(new Error('Chrome DevTools socket could not open'));
+    }, { once: true });
   });
+  ws.addEventListener('close', () => failPending(new Error('Chrome DevTools socket closed')));
   ws.addEventListener('message', event => {
     const message = JSON.parse(event.data);
     const item = pending.get(message.id);
     if (!item) return;
     pending.delete(message.id);
+    clearTimeout(item.timer);
     if (message.error) item.reject(new Error(message.error.message));
     else item.resolve(message.result || {});
   });
@@ -248,7 +276,7 @@ try {
   console.error(`FAIL: ${error.message}`);
   process.exitCode = 1;
 } finally {
-  if (ws && ws.readyState === WebSocket.OPEN) ws.close();
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) ws.close();
   const waitForExit = ms => new Promise(resolve => {
     if (proc.exitCode !== null || proc.signalCode !== null || !proc.pid) {
       resolve(true);
