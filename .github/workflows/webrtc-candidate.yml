@@ -68,7 +68,7 @@ jobs:
           go vet -mod=readonly ./...
       - name: Authenticated LAN WebRTC smoke
         working-directory: webrtc
-        run: bash lan-smoke.sh
+        run: bash lan-smoke.sh --discovery
       - name: Android LAN fixture dry run
         run: |
           PYTHONDONTWRITEBYTECODE=1 python3 android/receiver-surface/lan_fixture.py --dry-run \

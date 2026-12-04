@@ -66,7 +66,7 @@ class WebRtcCiRepairTests(unittest.TestCase):
         self.assertNotIn("--user", smoke)
         self.assertIn('setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs', smoke)
         release = RELEASE_WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn("run: bash lan-smoke.sh", release)
+        self.assertIn("run: bash lan-smoke.sh --discovery", release)
         self.assertNotIn("continue-on-error: true", release)
 
     def test_legacy_jpeg_and_secure_product_discovery_have_separate_contracts(self):
