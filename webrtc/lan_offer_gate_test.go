@@ -122,3 +122,54 @@ func TestLANSignalingRejectsMissingCertificate(t *testing.T) {
 		t.Fatalf("missing TLS certificate was not rejected: %v", err)
 	}
 }
+
+func TestOptInLANViewerExposesOnlyHardenedStaticAssets(t *testing.T) {
+	bind := netip.MustParseAddrPort("192.168.200.3:8769")
+	scope := netip.MustParsePrefix("192.168.200.0/24")
+	gate, err := NewLANOfferGate(bind, scope, sha256.Sum256([]byte("fixture only")),
+		http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			t.Fatal("static request reached signaling handler")
+		}), func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(method, path, host, peer string, secure bool, code int) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(method, "https://"+host+path, nil)
+		r.RemoteAddr = peer
+		r.TLS = nil
+		if secure {
+			r.TLS = &tls.ConnectionState{Version: tls.VersionTLS12, HandshakeComplete: true}
+		}
+		w := httptest.NewRecorder()
+		gate.ServeHTTP(w, r)
+		if w.Code != code {
+			t.Fatalf("%s %s returned %d, want %d", method, path, w.Code, code)
+		}
+		return w
+	}
+	peer := "192.168.200.5:54321"
+	check("GET", "/", bind.String(), peer, true, 404)
+	gate.viewer = true
+	for _, path := range []string{"/", "/viewer.css", "/lan-viewer.js"} {
+		w := check("GET", path, bind.String(), peer, true, 200)
+		if w.Header().Get("Referrer-Policy") != "no-referrer" ||
+			w.Header().Get("Cache-Control") != "no-store" ||
+			w.Header().Get("Access-Control-Allow-Origin") != "" ||
+			!strings.Contains(w.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'") ||
+			w.Body.Len() == 0 {
+			t.Fatalf("missing restrictions or asset for %s", path)
+		}
+	}
+	for _, path := range []string{"/?anything=x", "/?", "/viewer.js", "/%76iewer.css", "/dev/ingest/ui",
+		"/local/v1/readiness", "/local/v1/demand", "/v1/status", "/healthz", "//viewer.css"} {
+		check("GET", path, bind.String(), peer, true, 404)
+	}
+	check("POST", "/", bind.String(), peer, true, 405)
+	check("GET", "/", bind.String(), peer, false, 403)
+	check("GET", "/", "other.invalid", peer, true, 403)
+	check("GET", "/", bind.String(), "192.168.201.5:54321", true, 403)
+	check("POST", "/v1/offer", bind.String(), peer, true, 403) // exact Origin still required
+	gate.Revoke()
+	check("GET", "/", bind.String(), peer, true, 404)
+}

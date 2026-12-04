@@ -10,7 +10,10 @@ import path from 'node:path';
 
 const url = process.argv[2];
 const expected = (process.argv[3] || 'ui,wide,narrow').split(',');
-if (!url || !/^http:\/\/(127\.0\.0\.1|localhost):\d+\/$/.test(url)) {
+const lanMode = process.env.COMMA_LAN_BROWSER_SMOKE || '';
+const lanURL = 'https://192.168.240.2:8769/';
+const lan = ['trusted', 'untrusted'].includes(lanMode) && url === lanURL;
+if (!lan && (lanMode || !url || !/^http:\/\/(127\.0\.0\.1|localhost):\d+\/$/.test(url))) {
   console.error('usage: node scripts/webrtc_browser_smoke.js http://127.0.0.1:PORT/ [ui,wide,narrow]');
   process.exit(2);
 }
@@ -31,7 +34,8 @@ const proc = spawn(chrome, [
   '--disable-background-networking', '--disable-component-update', '--disable-sync',
   '--disable-extensions', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
   ...(process.platform === 'linux' ? ['--disable-dev-shm-usage'] : []),
-  `--user-data-dir=${profile}`, url,
+  ...(lan ? ['--no-proxy-server'] : []),
+  `--user-data-dir=${profile}`, lan ? 'about:blank' : url,
 ], { stdio: ['ignore', 'ignore', 'pipe'] });
 
 let stderr = '';
@@ -76,38 +80,79 @@ async function evaluate(expression) {
   return response.result.value;
 }
 
-try {
-  const endpoint = await waitForDebugger();
-  const port = new URL(endpoint).port;
-  const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
-  const page = targets.find(target => target.type === 'page');
-  if (!page) throw new Error('Chrome page target was not created');
-  ws = new WebSocket(page.webSocketDebuggerUrl);
-  await new Promise((resolve, reject) => {
-    ws.addEventListener('open', resolve, { once: true });
-    ws.addEventListener('error', reject, { once: true });
-  });
-  ws.addEventListener('message', event => {
-    const message = JSON.parse(event.data);
-    const item = pending.get(message.id);
-    if (!item) return;
-    pending.delete(message.id);
-    if (message.error) item.reject(new Error(message.error.message));
-    else item.resolve(message.result || {});
-  });
-  await command('Page.enable');
-  await command('Runtime.enable');
-  await command('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
-    window.__mirrorTracks = [];
-    window.__mirrorPeers = [];
-    const Original = window.RTCPeerConnection;
-    window.RTCPeerConnection = new Proxy(Original, { construct(target, args) {
-      const pc = Reflect.construct(target, args);
-      window.__mirrorPeers.push(pc);
-      pc.addEventListener('track', event => window.__mirrorTracks.push({ id: event.track.id, mid: event.transceiver.mid }));
-      return pc;
-    }});
-  })()` });
+async function testLANViewer() {
+  const navigation = await command('Page.navigate', {url});
+  if (lanMode === 'untrusted') {
+    if (navigation.errorText !== 'net::ERR_CERT_AUTHORITY_INVALID') {
+      throw new Error('untrusted fixture certificate was not rejected');
+    }
+    console.log('LAN_BROWSER_UNTRUSTED_CERT_REJECTED');
+    return;
+  }
+  if (navigation.errorText) throw new Error('trusted LAN fixture navigation failed: ' + navigation.errorText);
+  const until = async (expr, message) => {
+    const deadline = Date.now() + 20000;
+    while (Date.now() < deadline) {
+      if (await evaluate(expr)) return;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    throw new Error(message);
+  };
+  const connect = value => evaluate(`(() => {
+    document.querySelector('#access-code').value = ${JSON.stringify(Buffer.from(value.repeat(32)).toString('base64url'))};
+    document.querySelector('#connect').click();
+  })()`);
+  await until("document.readyState === 'complete' && !!document.querySelector('#connect')", 'LAN viewer missing');
+  if (!await evaluate('window.isSecureContext && window.__mirrorPeers.length === 0')) {
+    throw new Error('viewer started a session before credential input');
+  }
+  await connect('b');
+  await until("document.querySelector('#status')?.textContent.startsWith('Access rejected')",
+    'wrong bearer did not reach terminal rejection');
+  await new Promise(resolve => setTimeout(resolve, 1600));
+  if (!await evaluate(`window.__lanOffers.length === 1 && window.__lanOffers[0].status === 401
+      && !document.querySelector('#access-code').value && ![...document.querySelectorAll('video')].some(v => v.srcObject)`)) {
+    throw new Error('wrong bearer retried or made media visible');
+  }
+  await connect('a');
+  await until("window.__lanColor('ui',0)", 'UI thumbnail playback missing');
+  await evaluate("document.querySelector('#previews').click()");
+  await until("window.__lanColor('ui',0) && window.__lanColor('wide',1) && window.__lanColor('narrow',2)",
+    'public secondary feeds did not decode');
+  await evaluate(`window.__narrowTrack = document.querySelector('[data-feed=narrow]').srcObject.getVideoTracks()[0];
+    document.querySelector('[data-feed=wide]').parentElement.click()`);
+  await until(`document.querySelector('#stage [data-feed=wide]') && window.__lanColor('wide',1)
+      && window.__lanColor('narrow',2) && window.__lanColor('ui',0)
+      && document.querySelector('[data-feed=narrow]').srcObject.getVideoTracks()[0] === window.__narrowTrack`,
+    'switch interrupted the unaffected narrow preview');
+  const files = process.env.COMMA_LAN_FIXTURE_DIR;
+  if (!files || !path.isAbsolute(files)) throw new Error('fixture directory missing');
+  await fs.writeFile(path.join(files, 'pause-wide'), '', {flag: 'wx'});
+  try {
+    await until(`!window.__lanColor('wide',1) && window.__lanColor('ui',0) && window.__lanColor('narrow',2)
+      && document.querySelector('#status').textContent.includes('waiting for fresh frames')`,
+    'stale wide was not covered independently');
+  } finally {
+    await fs.unlink(path.join(files, 'pause-wide'));
+  }
+  await until("window.__lanColor('wide',1) && window.__lanColor('narrow',2)", 'wide fresh-frame recovery failed');
+  if (!await evaluate(`window.__lanOffers.every(x => x.sameOrigin && x.feeds.length === 1
+      && ['ui','wide','narrow'].includes(x.feeds[0].id) && ['primary','secondary'].includes(x.feeds[0].profile))
+      && window.__lanOffers.some(x => x.feeds[0].id === 'wide' && x.feeds[0].profile === 'primary' && x.status === 200)
+      && window.__mirrorPeers.filter(p => p.connectionState !== 'closed').length === 3
+      && !document.querySelector('[data-feed=driver]')`)) {
+    throw new Error('LAN session or feed policy mismatch');
+  }
+  await evaluate("document.querySelector('#disconnect').click()");
+  if (!await evaluate(`window.__mirrorPeers.every(p => p.connectionState === 'closed')
+      && ![...document.querySelectorAll('video')].some(v => v.srcObject)
+      && !document.querySelector('#access-code').value`)) {
+    throw new Error('disconnect left media or credential input active');
+  }
+  console.log('LAN_BROWSER_RTP_PIXELS_AUTH_PASS');
+}
+
+async function testLoopback() {
   await command('Page.navigate', { url });
   const deadline = Date.now() + 30000;
   let result;
@@ -137,6 +182,68 @@ try {
   await fs.mkdir(path.dirname(screenshot), { recursive: true });
   await fs.writeFile(screenshot, Buffer.from(shot.data, 'base64'));
   console.log(JSON.stringify({ result: 'PASS', status: result.status, videos: result.videos, screenshot }, null, 2));
+}
+
+try {
+  const endpoint = await waitForDebugger();
+  const port = new URL(endpoint).port;
+  const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+  const page = targets.find(target => target.type === 'page');
+  if (!page) throw new Error('Chrome page target was not created');
+  ws = new WebSocket(page.webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => {
+    ws.addEventListener('open', resolve, { once: true });
+    ws.addEventListener('error', reject, { once: true });
+  });
+  ws.addEventListener('message', event => {
+    const message = JSON.parse(event.data);
+    const item = pending.get(message.id);
+    if (!item) return;
+    pending.delete(message.id);
+    if (message.error) item.reject(new Error(message.error.message));
+    else item.resolve(message.result || {});
+  });
+  await command('Page.enable');
+  await command('Runtime.enable');
+  await command('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
+    window.__mirrorTracks = [];
+    window.__mirrorPeers = [];
+    if (${lan}) {
+      window.__lanOffers = [];
+      const originalFetch = window.fetch;
+      window.fetch = async (url, options) => {
+        const response = await originalFetch(url, options);
+        if (url === '/v1/offer') {
+          window.__lanOffers.push({status: response.status, sameOrigin: options.mode === 'same-origin',
+            feeds: JSON.parse(options.body).feeds});
+        }
+        return response;
+      };
+      window.__lanColor = (id, channel) => {
+        const v = document.querySelector('[data-feed="' + id + '"]');
+        if (!v?.parentElement.classList.contains('live') || !v.videoWidth) return false;
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = 1;
+        const context = canvas.getContext('2d');
+        context.drawImage(v, 0, 0, 1, 1);
+        const rgb = context.getImageData(0, 0, 1, 1).data;
+        return rgb[channel] > 90 && rgb[channel] > rgb[(channel + 1) % 3] + 65 &&
+          rgb[channel] > rgb[(channel + 2) % 3] + 65;
+      };
+    }
+    const Original = window.RTCPeerConnection;
+    window.RTCPeerConnection = new Proxy(Original, { construct(target, args) {
+      const pc = Reflect.construct(target, args);
+      window.__mirrorPeers.push(pc);
+      pc.addEventListener('track', event => window.__mirrorTracks.push({ id: event.track.id, mid: event.transceiver.mid }));
+      return pc;
+    }});
+  })()` });
+  if (lan) {
+    await testLANViewer();
+  } else {
+    await testLoopback();
+  }
 } catch (error) {
   console.error(`FAIL: ${error.message}`);
   process.exitCode = 1;

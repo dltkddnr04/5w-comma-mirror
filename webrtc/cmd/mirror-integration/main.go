@@ -248,12 +248,13 @@ func main() {
 			log.Fatal("LAN config is unreadable or exceeds 16 KiB")
 		}
 		var config struct {
-			Bind        string `json:"bind"`
-			Scope       string `json:"scope"`
-			Interface   string `json:"interface"`
-			Certificate string `json:"certificate"`
-			PrivateKey  string `json:"private_key"`
-			Token       string `json:"token"`
+			Bind          string `json:"bind"`
+			Scope         string `json:"scope"`
+			Interface     string `json:"interface"`
+			Certificate   string `json:"certificate"`
+			PrivateKey    string `json:"private_key"`
+			Token         string `json:"token"`
+			BrowserViewer bool   `json:"browser_viewer"`
 		}
 		if json.Unmarshal(configBytes, &config) != nil || config.Token == "" {
 			log.Fatal("invalid LAN config")
@@ -265,7 +266,7 @@ func main() {
 			log.Fatal("LAN config requires valid bind, private scope, certificate, and exactly 32-byte token")
 		}
 		lan, err = webrtcmirror.NewLANSignaling(broker, webrtcmirror.LANSignalingConfig{
-			Bind: bind, Scope: scope, Interface: config.Interface, Certificate: cert, TokenDigest: sha256.Sum256([]byte(config.Token)),
+			Bind: bind, Scope: scope, Interface: config.Interface, Certificate: cert, TokenDigest: sha256.Sum256([]byte(config.Token)), BrowserViewer: config.BrowserViewer,
 		})
 		if err != nil {
 			log.Fatal(err)

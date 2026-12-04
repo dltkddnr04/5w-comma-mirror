@@ -77,6 +77,8 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 python3 android/receiver-surface/lan_guest_fixture.py --dry-run
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
             -s android/receiver-surface/tests -p test_lan_guest_fixture.py
+      - name: LAN browser lifecycle unit test
+        run: node --test webrtc/lan_viewer_test.mjs
       - name: Java state contract
         run: |
           classes="$(mktemp -d)"
@@ -88,6 +90,12 @@ jobs:
         run: |
           export CHROME_BIN="$(command -v google-chrome)"
           bash scripts/webrtc_sender_smoke.sh
+      - name: Verify private HTTPS browser video on trusted main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          sudo apt-get install -y --no-install-recommends iproute2 libnss3-tools
+          export CHROME_BIN="$(command -v google-chrome)"
+          bash webrtc/lan-browser-smoke.sh
       - uses: android-actions/setup-android@v3
         with:
           packages: 'platforms;android-35 build-tools;35.0.0'

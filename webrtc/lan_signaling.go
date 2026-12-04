@@ -22,11 +22,12 @@ type lanICEPolicy struct {
 // distribution are caller decisions; this server never disables client trust
 // checks or exposes the local publisher.
 type LANSignalingConfig struct {
-	Bind        netip.AddrPort
-	Scope       netip.Prefix
-	Interface   string
-	Certificate tls.Certificate
-	TokenDigest [sha256.Size]byte
+	Bind          netip.AddrPort
+	Scope         netip.Prefix
+	Interface     string
+	Certificate   tls.Certificate
+	TokenDigest   [sha256.Size]byte
+	BrowserViewer bool
 }
 
 type LANSignaling struct {
@@ -74,6 +75,7 @@ func NewLANSignaling(broker *Broker, cfg LANSignalingConfig) (*LANSignaling, err
 	if err := scopeAssignedToInterface(cfg); err != nil {
 		return nil, err
 	}
+	gate.viewer = cfg.BrowserViewer
 	return &LANSignaling{cfg: cfg, gate: gate}, nil
 }
 

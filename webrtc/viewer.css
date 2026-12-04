@@ -23,3 +23,11 @@ button:focus-visible { outline: 2px solid #83c8aa; outline-offset: 2px; }
 .fullscreen .tiles { display: none; }
 .fullscreen .layout { grid-template-columns: 64px minmax(0, 1fr); }
 @media (max-width: 700px) { .layout { grid-template-columns: 56px minmax(0, 1fr) minmax(110px, 28vw); } .rail button { width: 44px; } .topbar { height: 40px; flex-basis: 40px; } }
+.lan-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 12px; background: #181d24; }
+.lan-controls input[type="password"] { color: inherit; background: #090b0e; border: 1px solid #536175; border-radius: 4px; padding: 8px; min-height: 40px; }
+.lan-viewer .tiles { grid-template-rows: repeat(2, minmax(0, 1fr)); }
+.lan-viewer .feed .empty { position: absolute; inset: 0; display: grid; place-items: center; padding: 8px; background: #090b0e; text-align: center; font-size: 13px; }
+.lan-viewer .feed.live .empty { display: none; }
+.lan-viewer .stage { display: block; }
+.lan-viewer .stage .feed { width: 100%; height: 100%; }
+.lan-viewer .feed { padding: 0; }

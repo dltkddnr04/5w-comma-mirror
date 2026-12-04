@@ -108,3 +108,33 @@ python3 -m zoompilot.feed_dispatcher --synthetic --encoder libx264 \
 
 Open `http://127.0.0.1:8767/` on the same host. The included binary targets
 the build host unless an alternate Go target was explicitly set and checked.
+
+## Optional private LAN browser viewer
+
+With an existing, working private HTTPS configuration, set
+`"browser_viewer": true` in the JSON supplied to `--lan-config`, then restart
+the sender through its usual authorized procedure. Open the configured private
+HTTPS address with a browser that trusts the sender's certificate chain and
+verifies its IP SAN. An operator must enroll the sender's certificate or issuer
+through the browser's normal trust mechanism. If the browser rejects the
+certificate, correct trust enrollment before opening the viewer.
+
+Enter the same canonical Base64URL code used by the LAN offer API. For a
+32-byte sender credential it is a 43-character string without padding.
+The page clears the input on submission and keeps the active code only in
+memory. Disconnect or leaving the page forgets it. One public feed opens by
+default. Live previews explicitly request one secondary peer per other public
+feed, keeping at most three peers per page. Focus switches change only the
+affected profiles. A stalled feed is covered until fresh video arrives, and
+transport retries are bounded. An HTTP 401 or 403 clears all active peers.
+
+`node webrtc/lan_viewer_test.mjs` verifies the browser lifecycle with controlled
+peers. On a disposable Linux runner with noninteractive sudo, Node 22 or newer,
+Chrome with H.264 support, OpenSSL, NSS `certutil`, FFmpeg with libx264, and
+iproute2, run `bash webrtc/lan-browser-smoke.sh` from the repository root.
+The harness uses two private network namespaces and a temporary trust store
+in a private mount namespace. Chrome runs unprivileged with its normal
+sandbox and certificate validation. It must report
+`LAN_BROWSER_UNTRUSTED_CERT_REJECTED` before the certificate is enrolled and
+`LAN_BROWSER_RTP_PIXELS_AUTH_PASS` after verifying authentication, actual
+decoded pixels, feed switching, isolated staleness, recovery and disconnect.

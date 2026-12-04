@@ -1,0 +1,253 @@
+(() => {
+  'use strict';
+  const feeds = { ui: 'Comma UI', wide: 'Wide Road', narrow: 'Narrow Road' };
+  const $ = id => document.getElementById(id);
+  const slots = new Map();
+  const password = $('access-code');
+  let selected = 'ui';
+  let token = '';
+  let focus = false;
+  const maxAnswerBytes = 256 * 1024;
+  const freshnessMs = 1500;
+
+  for (const [id, label] of Object.entries(feeds)) {
+    const cell = document.createElement('button');
+    const video = document.createElement('video');
+    const caption = document.createElement('span');
+    const state = document.createElement('span');
+    cell.type = 'button';
+    cell.className = 'feed tile';
+    cell.setAttribute('aria-label', label);
+    video.dataset.feed = id;
+    video.autoplay = true;
+    video.muted = true;
+    video.playsInline = true;
+    caption.className = 'label';
+    caption.textContent = label;
+    state.className = 'empty';
+    cell.append(video, state, caption);
+    cell.addEventListener('click', () => {
+      if (selected === id) return;
+      selected = id;
+      reconcile();
+    });
+    slots.set(id, {id, cell, video, state, failures: 0});
+  }
+
+  function status(slot, text, live = false) {
+    slot.state.textContent = text;
+    slot.cell.classList.toggle('live', live);
+    if (slot.id === selected && token) $('status').textContent = text;
+  }
+
+  function stopAttempt(slot) {
+    const attempt = slot.attempt;
+    slot.attempt = null;
+    clearTimeout(slot.retry);
+    slot.retry = null;
+    if (attempt) {
+      attempt.abort.abort();
+      clearTimeout(attempt.expiry);
+      if (attempt.frameCallback !== undefined) slot.video.cancelVideoFrameCallback(attempt.frameCallback);
+      attempt.peer.close();
+    }
+    slot.video.srcObject = null;
+    slot.cell.classList.remove('live');
+  }
+
+  function disconnect(message) {
+    token = '';
+    password.value = '';
+    $('disconnect').disabled = true;
+    for (const slot of slots.values()) {
+      stopAttempt(slot);
+      slot.failures = 0;
+      status(slot, slot.id === selected ? 'Not connected' : 'Preview off');
+    }
+    $('status').textContent = message;
+  }
+
+  function desiredProfile(id) {
+    if (!token || document.hidden) return null;
+    return id === selected ? 'primary' : ($('previews').checked && !focus ? 'secondary' : null);
+  }
+
+  function reconcile() {
+    const stage = $('stage');
+    const tiles = $('tiles');
+    const primary = slots.get(selected).cell;
+    if (primary.parentElement !== stage) stage.append(primary);
+    const secondary = [...slots.values()].filter(slot => slot.id !== selected);
+    secondary.forEach((slot, index) => {
+      if (tiles.children[index] !== slot.cell) tiles.insertBefore(slot.cell, tiles.children[index] || null);
+    });
+    for (const [id, slot] of slots) {
+      const profile = desiredProfile(id);
+      if (profile !== slot.profile) {
+        stopAttempt(slot);
+        slot.profile = profile;
+        slot.failures = 0;
+      }
+      if (!profile) status(slot, id === selected ? 'Not connected' : 'Preview off');
+    }
+    for (const slot of slots.values()) {
+      if (slot.profile && !slot.attempt && !slot.retry && slot.failures < 4) void open(slot);
+    }
+    if (token) $('status').textContent = slots.get(selected).state.textContent;
+  }
+
+  function retry(slot, attempt) {
+    if (slot.attempt !== attempt) return;
+    stopAttempt(slot);
+    const delay = 500 * 2 ** slot.failures++;
+    if (slot.failures >= 4) {
+      status(slot, 'Feed unavailable · reconnect manually');
+      return;
+    }
+    status(slot, 'Connection lost · retrying');
+    slot.retry = setTimeout(() => {
+      slot.retry = null;
+      if (desiredProfile(slot.id) === slot.profile) void open(slot);
+    }, delay);
+  }
+
+  function gather(peer, signal) {
+    return new Promise((resolve, reject) => {
+      const finish = (error) => {
+        clearTimeout(timer);
+        peer.removeEventListener('icegatheringstatechange', ready);
+        signal.removeEventListener('abort', abort);
+        if (error) reject(error); else resolve();
+      };
+      const ready = () => { if (peer.iceGatheringState === 'complete') finish(); };
+      const abort = () => finish(new Error('Cancelled'));
+      const timer = setTimeout(abort, 5000);
+      peer.addEventListener('icegatheringstatechange', ready);
+      signal.addEventListener('abort', abort, {once: true});
+      if (signal.aborted) abort(); else ready();
+    });
+  }
+
+  async function readAnswer(response) {
+    if ((response.headers.get('Content-Type') || '').split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
+      throw new Error('Invalid response');
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let size = 0;
+    let json = '';
+    try {
+      for (;;) {
+        const {value, done} = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > maxAnswerBytes) throw new Error('Response too large');
+        json += decoder.decode(value, {stream: true});
+      }
+      const answer = JSON.parse(json + decoder.decode()).answer;
+      if (answer?.type !== 'answer' || typeof answer.sdp !== 'string') throw new Error('Invalid answer');
+      return answer;
+    } finally {
+      await reader.cancel();
+    }
+  }
+
+  async function open(slot) {
+    let peer;
+    try {
+      peer = new RTCPeerConnection({iceServers: []});
+    } catch {
+      slot.failures = 4;
+      status(slot, 'Browser could not open this feed');
+      return;
+    }
+    const attempt = {peer, abort: new AbortController()};
+    slot.attempt = attempt;
+    status(slot, 'Connecting…');
+    const active = () => slot.attempt === attempt;
+    try {
+      const rx = peer.addTransceiver('video', {direction: 'recvonly'});
+      peer.ontrack = event => {
+        if (!active() || event.transceiver !== rx || event.track.id !== slot.id || event.track.kind !== 'video') return;
+        slot.video.srcObject = new MediaStream([event.track]);
+        const presented = () => {
+          if (!active()) return;
+          slot.failures = 0;
+          attempt.hasFrame = true;
+          status(slot, 'Receiving video', true);
+          clearTimeout(attempt.expiry);
+          attempt.expiry = setTimeout(() => {
+            if (active()) status(slot, 'Feed unavailable · waiting for fresh frames');
+          }, freshnessMs);
+          attempt.frameCallback = slot.video.requestVideoFrameCallback(presented);
+        };
+        attempt.frameCallback = slot.video.requestVideoFrameCallback(presented);
+      };
+      peer.onconnectionstatechange = () => {
+        if (!active()) return;
+        if (peer.connectionState === 'connected' && !attempt.hasFrame) {
+          clearTimeout(attempt.expiry);
+          status(slot, 'Waiting for video');
+          attempt.expiry = setTimeout(() => {
+            if (active()) status(slot, 'Feed unavailable · waiting for fresh frames');
+          }, freshnessMs);
+        } else if (['disconnected', 'failed', 'closed'].includes(peer.connectionState)) {
+          retry(slot, attempt);
+        }
+      };
+      await peer.setLocalDescription(await peer.createOffer());
+      await gather(peer, attempt.abort.signal);
+      if (!active()) return;
+      const timeout = setTimeout(() => attempt.abort.abort(), 8000);
+      try {
+        const response = await fetch('/v1/offer', {
+          method: 'POST', mode: 'same-origin', credentials: 'omit', redirect: 'error',
+          cache: 'no-store', referrerPolicy: 'no-referrer', signal: attempt.abort.signal,
+          headers: {'Content-Type': 'application/json', Authorization: 'Bearer ' + token},
+          body: JSON.stringify({offer: peer.localDescription, feeds: [{id: slot.id, profile: slot.profile}]})
+        });
+        if (!active()) return;
+        if (response.status === 401 || response.status === 403) {
+          disconnect('Access rejected · enter the current sender code');
+          return;
+        }
+        if (!response.ok) throw new Error('Offer rejected');
+        const answer = await readAnswer(response);
+        if (active()) await peer.setRemoteDescription(answer);
+      } finally {
+        clearTimeout(timeout);
+      }
+    } catch {
+      retry(slot, attempt);
+    }
+  }
+
+  $('connect').addEventListener('click', () => {
+    const supplied = password.value;
+    disconnect('Enter the sender access code');
+    if (!window.isSecureContext || !window.RTCPeerConnection ||
+        !('requestVideoFrameCallback' in HTMLVideoElement.prototype)) {
+      $('status').textContent = 'This viewer requires trusted HTTPS and a compatible browser';
+    } else if (!/^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(supplied) || supplied.length !== 43) {
+      $('status').textContent = 'Invalid sender access code format';
+    } else {
+      token = supplied;
+      $('disconnect').disabled = false;
+      reconcile();
+    }
+  });
+  password.addEventListener('keydown', event => {
+    if (event.key === 'Enter') $('connect').click();
+  });
+  $('previews').addEventListener('change', reconcile);
+  $('disconnect').addEventListener('click', () => disconnect('Disconnected'));
+  $('fullscreen').addEventListener('click', () => {
+    focus = !focus;
+    document.querySelector('.shell').classList.toggle('fullscreen', focus);
+    $('fullscreen').setAttribute('aria-pressed', String(focus));
+    reconcile();
+  });
+  document.addEventListener('visibilitychange', reconcile);
+  window.addEventListener('pagehide', () => disconnect('Disconnected'));
+  reconcile();
+})();

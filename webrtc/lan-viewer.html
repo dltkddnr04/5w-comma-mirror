@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Comma Mirror</title>
+<link rel="stylesheet" href="/viewer.css">
+<script defer src="/lan-viewer.js"></script>
+</head>
+<body class="lan-viewer">
+<main class="shell">
+  <header class="topbar"><strong>Comma Mirror</strong><span id="status" role="status">Enter the sender access code</span></header>
+  <section class="lan-controls" aria-label="Connection">
+    <label for="access-code">Sender access code</label>
+    <input id="access-code" type="password" maxlength="43" autocomplete="off" spellcheck="false" autocapitalize="none">
+    <button type="button" id="connect">Connect</button>
+    <button type="button" id="disconnect" disabled>Disconnect</button>
+    <label><input id="previews" type="checkbox"> Live previews</label>
+  </section>
+  <div class="layout">
+    <nav class="rail" aria-label="Display"><button type="button" id="fullscreen" aria-pressed="false">⛶<span>Focus</span></button></nav>
+    <section id="stage" class="stage" aria-label="Selected feed"></section>
+    <aside id="tiles" class="tiles" aria-label="Other feeds"></aside>
+  </div>
+</main>
+</body>
+</html>

@@ -26,6 +26,7 @@ type LANOfferGate struct {
 	authority   string
 	tokenDigest [sha256.Size]byte
 	handler     http.Handler
+	viewer      bool
 	closePeers  func()
 	mu          sync.Mutex
 	revoked     bool
@@ -85,11 +86,23 @@ func (g *LANOfferGate) authenticate(value string) bool {
 	return subtle.ConstantTimeCompare(digest[:], g.tokenDigest[:]) == 1
 }
 
+func (g *LANOfferGate) privateHTTPS(r *http.Request) bool {
+	peer, err := netip.ParseAddrPort(r.RemoteAddr)
+	return err == nil && g.scope.Contains(peer.Addr()) && r.TLS != nil &&
+		r.TLS.HandshakeComplete && r.TLS.Version >= tls.VersionTLS12 && r.Host == g.authority
+}
+
 func (g *LANOfferGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if r.URL.Path != "/v1/offer" || r.URL.RawPath != "" || r.URL.RawQuery != "" || r.URL.ForceQuery {
+	if r.URL.RawPath != "" || r.URL.RawQuery != "" || r.URL.ForceQuery {
 		http.NotFound(w, r)
+		return
+	}
+	if r.URL.Path != "/v1/offer" {
+		if !g.viewer || !serveLANViewer(g, w, r) {
+			http.NotFound(w, r)
+		}
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -97,9 +110,7 @@ func (g *LANOfferGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	peer, err := netip.ParseAddrPort(r.RemoteAddr)
-	if err != nil || !g.scope.Contains(peer.Addr()) || r.TLS == nil || !r.TLS.HandshakeComplete ||
-		r.TLS.Version < tls.VersionTLS12 || r.Host != g.authority {
+	if !g.privateHTTPS(r) {
 		http.Error(w, "private HTTPS signaling only", http.StatusForbidden)
 		return
 	}
