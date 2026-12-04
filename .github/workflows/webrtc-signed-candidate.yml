@@ -1,0 +1,136 @@
+name: Protected WebRTC parked-test signing
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: Successful Maintained WebRTC JNI validation push run for this exact main commit
+        required: true
+        type: string
+      abi:
+        description: Exact ABI confirmed for the parked-test device
+        required: true
+        type: choice
+        options: [armeabi-v7a, x86]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: webrtc-parked-test-signing
+  cancel-in-progress: false
+
+jobs:
+  provenance:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'dltkddnr04/5w-comma-mirror'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      artifact_id: ${{ steps.source.outputs.artifact_id }}
+      artifact_digest: ${{ steps.source.outputs.artifact_digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: source
+        name: Require enabled and protected environment and verify source run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ALLOW_SIGNING: ${{ vars.ANDROID_RELEASE_APPROVAL_ENABLED }}
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+          ABI: ${{ inputs.abi }}
+        run: |
+          set -euo pipefail
+          [[ "$ALLOW_SIGNING" == 'true' ]] || { echo 'Protected signing is not enabled'; exit 2; }
+          [[ "$SOURCE_RUN_ID" =~ ^[1-9][0-9]{0,18}$ && ( "$ABI" == 'armeabi-v7a' || "$ABI" == 'x86' ) ]]
+          stage="$(mktemp -d "$RUNNER_TEMP/comma-provenance.XXXXXX")"
+          trap 'rm -rf -- "$stage"' EXIT
+          gh api "repos/$GITHUB_REPOSITORY/environments/android-release" > "$stage/environment.json"
+          python3 -m scripts.webrtc_signed_ci environment "$stage/environment.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN_ID" > "$stage/run.json"
+          gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN_ID/artifacts" \
+            -f "name=webrtc-product-unsigned-api19-$ABI" > "$stage/artifacts.json"
+          python3 -m scripts.webrtc_signed_ci provenance "$stage/run.json" "$stage/artifacts.json" \
+            "$SOURCE_RUN_ID" "$GITHUB_REPOSITORY_ID" "$GITHUB_SHA" "$ABI" >> "$GITHUB_OUTPUT"
+
+  sign:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'dltkddnr04/5w-comma-mirror'
+    needs: provenance
+    environment: android-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      ABI: ${{ inputs.abi }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '17.0.17+10'
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0'
+      - name: Recheck protection and download immutable unsigned artifact
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ALLOW_SIGNING: ${{ vars.ANDROID_RELEASE_APPROVAL_ENABLED }}
+          ARTIFACT_ID: ${{ needs.provenance.outputs.artifact_id }}
+          ARTIFACT_DIGEST: ${{ needs.provenance.outputs.artifact_digest }}
+        run: |
+          set -euo pipefail
+          [[ "$ALLOW_SIGNING" == 'true' ]]
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]{0,18}$ && "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          stage="$(mktemp -d "$RUNNER_TEMP/comma-unsigned-download.XXXXXX")"
+          trap 'rm -rf -- "$stage"' EXIT
+          gh api "repos/$GITHUB_REPOSITORY/environments/android-release" > "$stage/environment.json"
+          python3 -m scripts.webrtc_signed_ci environment "$stage/environment.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$stage/candidate.zip"
+          python3 -m scripts.webrtc_signed_ci extract "$stage/candidate.zip" \
+            "$RUNNER_TEMP/comma-unsigned-intake" "$ARTIFACT_DIGEST" "$ABI"
+          read -r version code < <(python3 -c 'from scripts.stage_webrtc_product_candidate import PRODUCT_VERSION, PRODUCT_VERSION_CODE; print(PRODUCT_VERSION, PRODUCT_VERSION_CODE)')
+          python3 -m scripts.intake_webrtc_product_candidate \
+            --bundle "$RUNNER_TEMP/comma-unsigned-intake" \
+            --source-sha "$GITHUB_SHA" --version "$version" --version-code "$code" --abi "$ABI" \
+            --aapt2 "$ANDROID_SDK_ROOT/build-tools/35.0.0/aapt2" --apkanalyzer "$(command -v apkanalyzer)"
+      - name: Sign parked-test APK and verify signer
+        shell: bash
+        env:
+          ANDROID_SIGNING_KEYSTORE_BASE64: ${{ secrets.ANDROID_SIGNING_KEYSTORE_BASE64 }}
+          ANDROID_SIGNING_STORE_PASSWORD: ${{ secrets.ANDROID_SIGNING_STORE_PASSWORD }}
+          ANDROID_SIGNING_KEY_ALIAS: ${{ secrets.ANDROID_SIGNING_KEY_ALIAS }}
+          ANDROID_SIGNING_KEY_PASSWORD: ${{ secrets.ANDROID_SIGNING_KEY_PASSWORD }}
+        run: |
+          set +x
+          set -euo pipefail
+          umask 077
+          [[ -n "$ANDROID_SIGNING_KEYSTORE_BASE64" && -n "$ANDROID_SIGNING_STORE_PASSWORD" && -n "$ANDROID_SIGNING_KEY_ALIAS" && -n "$ANDROID_SIGNING_KEY_PASSWORD" ]] || {
+            echo 'Configured repository Android signing secrets are required'; exit 2;
+          }
+          stage="$(mktemp -d "$RUNNER_TEMP/comma-webrtc-key.XXXXXX")"
+          trap 'rm -rf -- "$stage"' EXIT
+          export ANDROID_SIGNING_KEYSTORE="$stage/keystore.jks"
+          printf '%s' "$ANDROID_SIGNING_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_SIGNING_KEYSTORE"
+          unset ANDROID_SIGNING_KEYSTORE_BASE64
+          chmod 0600 "$ANDROID_SIGNING_KEYSTORE"
+          [[ -s "$ANDROID_SIGNING_KEYSTORE" ]]
+          read -r version code < <(python3 -c 'from scripts.stage_webrtc_product_candidate import PRODUCT_VERSION, PRODUCT_VERSION_CODE; print(PRODUCT_VERSION, PRODUCT_VERSION_CODE)')
+          if ! bash scripts/sign_webrtc_release.sh "$RUNNER_TEMP/comma-unsigned-intake/CommaMirror-product-unsigned.apk" \
+            "$RUNNER_TEMP/comma-signed-parked-test" "$version" "$code" "$ABI" > "$stage/sign.log" 2>&1; then
+            echo 'Signing or pinned certificate, v1, and package verification failed'; exit 2
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: webrtc-signed-parked-test-api19-${{ inputs.abi }}
+          path: |
+            ${{ runner.temp }}/comma-signed-parked-test/CommaMirror.apk
+            ${{ runner.temp }}/comma-signed-parked-test/comma.mirror.zip
+            ${{ runner.temp }}/comma-signed-parked-test/comma.mirror-usb.zip
+            ${{ runner.temp }}/comma-signed-parked-test/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 3

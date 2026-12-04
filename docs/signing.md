@@ -26,7 +26,37 @@ The build fails if credentials or the keystore are missing, the signer differs f
 
 Use repository Actions Secrets named `ANDROID_SIGNING_KEYSTORE_BASE64`, `ANDROID_SIGNING_STORE_PASSWORD`, `ANDROID_SIGNING_KEY_ALIAS` and `ANDROID_SIGNING_KEY_PASSWORD`. Base64-encode the keystore file and provide it on standard input to `gh secret set`. Provide the remaining values on standard input as well. Keep shell tracing disabled when handling these values. Base64 is an encoding and the encoded key needs the same protection as the original file.
 
-Trusted builds restore the keystore into the runner's temporary directory for the signing step and remove it on exit. Pull requests run checks without the project key. Tag builds package the verified APK. Uploads contain the APK, package archives, sender bundle and checksum manifest.
+Trusted builds restore the keystore into the runner's temporary directory for the signing step and remove it on exit. Pull requests and ordinary WebRTC candidate pushes run checks without the project key.
+
+### Protected WebRTC parked-test signing
+
+The [manual workflow](../.github/workflows/webrtc-signed-candidate.yml) reuses the
+four existing repository Actions Secrets above. No new copy of the keystore is
+needed if the current key matches the committed certificate fingerprint.
+
+1. In **Settings → Environments**, create `android-release`, configure
+   **Required reviewers**, restrict deployment branches to `main`, and turn
+   off administrator bypass. If there is a separate authorized reviewer,
+   enable **Prevent self-review**.
+2. In **Settings → Secrets and variables → Actions → Variables**, set the
+   repository variable `ANDROID_RELEASE_APPROVAL_ENABLED` to `true` after
+   configuring the protection. With the variable unset or the reviewer rule
+   missing, the workflow stops before the signing job is eligible.
+3. Select **Protected WebRTC parked-test signing → Run workflow → main**.
+   Enter the ID of a completed successful **Maintained WebRTC JNI validation**
+   **push** run for that exact `main` commit and select the verified device
+   ABI. The protected job waits for the environment's required approval.
+   If `main` advances, obtain a successful validation run for the new commit
+   rather than using a previous run.
+
+The workflow binds the exact unsigned artifact to the repository, run,
+commit, ABI and GitHub archive digest, then checks its package manifests before
+the signing-only step sees the secrets. The keystore and signing diagnostics
+remain temporary; step output does not print them. The existing signer checks
+the pinned certificate and APK v1 compatibility before packaging the same
+signed APK into Manager/USB archives. Output is a short-lived Actions artifact
+for a parked trial, **not a GitHub release or evidence of physical acceptance**.
+The workflow neither publishes nor installs anything.
 
 ## Key generation, backup and recovery
 
