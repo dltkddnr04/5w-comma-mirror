@@ -7,6 +7,7 @@ Explicit passive mode uses already-published Cereal H.264 instead.
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 import http.client
 import json
@@ -31,6 +32,10 @@ from zoompilot.ffmpeg_backend import (
     PRODUCT_ENCODER,
     SYNTHETIC_ENCODER,
     probe_backend,
+)
+from zoompilot.lan_supervisor import (
+    ADDRESS_POLL_SECONDS, LANAddressLost, LANConfigurationError, LANEnrollment,
+    owns_lan_listener, supervise_lan,
 )
 from zoompilot.road_source import DEFAULT_MAX_FRAME_AGE_NS, H264CerealSource, VisionIpcRoadSource
 from zoompilot.ui_source import UnixFrameReceiver
@@ -242,33 +247,66 @@ class MirrorIntegrationProcess:
             *(["--lan-config", str(self.lan_config)] if self.lan_config is not None else []),
         ]
 
-    def start(self) -> tuple[str, int]:
+    def start(self, stop=None, lan_health=None, enrollment=None) -> tuple[str, int]:
         if self.process is not None:
             raise DispatchError("integration server already started")
+        if stop is not None and stop.is_set():
+            raise DispatchError("sender start cancelled")
         try:
-            self.process = self._popen(
-                self.command(),
-                cwd=self.workdir,
-                stdin=subprocess.DEVNULL,
-                stdout=sys.stderr,
-                stderr=sys.stderr,
-                start_new_session=True,
-            )
+            config = enrollment.startup_config() if enrollment is not None else nullcontext(None)
+            with config as fd:
+                command = self.command()
+                launch = {}
+                if fd is not None:
+                    command[-1] = f"/proc/self/fd/{fd}"
+                    launch["pass_fds"] = (fd,)
+                self.process = self._popen(
+                    command,
+                    cwd=self.workdir,
+                    stdin=subprocess.DEVNULL,
+                    # The bridge's stdout readiness describes loopback
+                    # only. Publish our LAN readiness after checking its socket.
+                    stdout=subprocess.DEVNULL if enrollment is not None else sys.stderr,
+                    stderr=sys.stderr,
+                    start_new_session=True,
+                    **launch,
+                )
         except OSError as exc:
             raise DispatchError("could not start Go integration server") from exc
         deadline = time.monotonic() + self.ready_timeout_seconds
+        next_network_check = 0.0
         while time.monotonic() < deadline:
+            if stop is not None and stop.is_set():
+                raise DispatchError("sender start cancelled")
+            now = time.monotonic()
+            if lan_health is not None and now >= next_network_check:
+                issue = lan_health()
+                if issue is not None:
+                    raise LANAddressLost(issue)
+                next_network_check = now + ADDRESS_POLL_SECONDS
             if self.process.poll() is not None:
+                # Configuration, certificate and binary errors are permanent
+                # unless the exact enrolled address actually disappeared.
+                if lan_health is not None and (issue := lan_health()) is not None:
+                    raise LANAddressLost(issue)
                 raise DispatchError(f"Go integration server exited with status {self.process.returncode}")
             try:
                 response = _http_json(self.http_address, "/local/v1/readiness", timeout=0.5)
-                if response.get("ready") is True:
-                    self.publisher_address = _split_loopback_address(response["publisher_address"])
-                    return self.publisher_address
-            except (OSError, ValueError, KeyError, json.JSONDecodeError):
-                pass
-            time.sleep(0.1)
-        self.stop()
+                address = (_split_loopback_address(response["publisher_address"])
+                           if response.get("ready") is True else None)
+            except (OSError, ValueError, KeyError):
+                address = None
+            if address is not None and (enrollment is None or owns_lan_listener(self.process.pid, enrollment)):
+                self.publisher_address = address
+                return self.publisher_address
+            if stop is None:
+                time.sleep(0.1)
+            else:
+                stop.wait(0.1)
+        if lan_health is not None and (issue := lan_health()) is not None:
+            raise LANAddressLost(issue)
+        if enrollment is not None:
+            raise DispatchError("enrolled LAN listener did not become ready; check TLS enrollment and bind availability")
         raise DispatchError("timed out waiting for the Go integration listeners")
 
     def demand(self) -> dict:
@@ -291,7 +329,10 @@ class MirrorIntegrationProcess:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            process.wait(timeout=2.0)
+            try:
+                process.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                raise DispatchError("Go integration process did not exit after forced shutdown") from None
 
 
 @dataclass
@@ -665,6 +706,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--ui-socket", default=os.environ.get("ZOOMPILOT_RAW_UI_IPC_SOCKET", DEFAULT_UI_SOCKET))
     parser.add_argument("--encoder", default=PRODUCT_ENCODER)
     parser.add_argument("--ffmpeg", default="ffmpeg")
+    parser.add_argument("--approval-marker", type=Path, help="require this local approval marker for LAN operation")
     parser.add_argument("--lan-config", type=Path, help="explicit private-LAN HTTPS configuration")
     parser.add_argument("--road-source", choices=("nv12", "passive-h264"), default="nv12")
     parser.add_argument("--synthetic", action="store_true", help="explicit raw three-feed fixture mode; never reads source devices")
@@ -681,12 +723,17 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--synthetic requires explicit --encoder libx264")
     if args.synthetic and args.road_source != "nv12":
         parser.error("--synthetic requires the raw NV12 road source")
+    if args.approval_marker is not None and args.lan_config is None:
+        parser.error("--approval-marker requires --lan-config")
     if args.lan_config is not None and args.synthetic:
         parser.error("synthetic dispatcher cannot open LAN signaling")
     if not args.synthetic and args.encoder != PRODUCT_ENCODER:
         parser.error("real-source mode requires --encoder h264_v4l2m2m")
-    if args.ready_timeout <= 0 or args.poll_interval <= 0 or args.demand_poll_interval <= 0:
-        parser.error("timeouts and poll intervals must be positive")
+    if not all(math.isfinite(value) and value > 0
+               for value in (args.ready_timeout, args.poll_interval, args.demand_poll_interval)):
+        parser.error("timeouts and poll intervals must be finite and positive")
+    if args.lan_config is not None and (args.ready_timeout > 30 or args.poll_interval > ADDRESS_POLL_SECONDS):
+        parser.error("LAN readiness timeout is capped at 30 seconds and polling at one second")
     try:
         _split_loopback_address(args.http_listen)
         _split_loopback_address(args.publisher_listen)
@@ -695,72 +742,53 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = _parse_args(argv)
-    synthetic_test = bool(args.synthetic)
-    try:
-        probe_backend(
-            ffmpeg=args.ffmpeg,
-            encoder=args.encoder,
-            synthetic_test=synthetic_test,
-            run_synthetic_frame=synthetic_test or args.probe_encode or not args.probe_only,
-            persistent=not args.probe_encode,
-        )
-    except FFmpegBackendError as exc:
-        print(f"feed dispatcher unavailable: {exc}", file=sys.stderr)
-        return 2
-    if args.probe_only:
-        print(f"FFmpeg backend ready: {args.encoder}")
+def _run_generation(args, stop, enrollment):
+    if stop.is_set():
         return 0
-
     integration = MirrorIntegrationProcess(
         go_binary=args.go_binary,
         workdir=args.go_workdir,
         http_listen=args.http_listen,
         publisher_listen=args.publisher_listen,
         ready_timeout_seconds=args.ready_timeout,
-        lan_config=args.lan_config.resolve() if args.lan_config is not None else None,
+        lan_config=enrollment.config if enrollment is not None else None,
     )
+    publisher = None
+    dispatcher = None
+    lan_health = enrollment.address_status if enrollment is not None else None
     try:
-        publisher_address = integration.start()
-    except DispatchError as exc:
-        print(f"feed dispatcher unavailable: {exc}", file=sys.stderr)
-        return 2
-
-    ui_reader = (
-        SyntheticUiReader(args.synthetic_width, args.synthetic_height, args.synthetic_fps)
-        if args.synthetic else UnixFrameReceiver(args.ui_socket)
-    )
-    road_encoded = args.road_source == "passive-h264"
-    try:
-        road_raw = (None if road_encoded else VisionIpcRoadSource(
-            client_factory=SyntheticRoadClient, stream_types={"wide": "wide", "narrow": "narrow"},
-            boottime_ns=time.monotonic_ns,
-        ) if args.synthetic else VisionIpcRoadSource())
+        publisher_address = integration.start(stop, lan_health, enrollment)
+        ui_reader = (SyntheticUiReader(args.synthetic_width, args.synthetic_height, args.synthetic_fps)
+                     if args.synthetic else UnixFrameReceiver(args.ui_socket))
+        road_encoded = args.road_source == "passive-h264"
+        if road_encoded:
+            road_raw = None
+        elif args.synthetic:
+            road_raw = VisionIpcRoadSource(client_factory=SyntheticRoadClient,
+                                          stream_types={"wide": "wide", "narrow": "narrow"},
+                                          boottime_ns=time.monotonic_ns)
+        else:
+            road_raw = VisionIpcRoadSource()
         coordinator = FeedCoordinator(ui_reader=ui_reader,
                                       road_h264=H264CerealSource() if road_encoded else None,
                                       road_nv12=road_raw,
                                       road_source_kind="h264" if road_encoded else "nv12")
-    except (RuntimeError, OSError) as exc:
-        integration.stop()
-        print(f"feed dispatcher unavailable: {_error_name(exc)}", file=sys.stderr)
-        return 2
-    publisher = CMIPPublisher(publisher_address)
-    if not publisher.connect():
-        integration.stop()
-        print("feed dispatcher unavailable: Go CMIP listener refused loopback connection", file=sys.stderr)
-        return 2
-    dispatcher = FeedDispatcher(
-        coordinator, publisher, encoder=args.encoder,
-        ffmpeg=args.ffmpeg, synthetic_test=synthetic_test, road_encoded=road_encoded,
-    )
-    stop = threading.Event()
-    previous_term = signal.signal(signal.SIGTERM, lambda *_: stop.set())
-    print("feed dispatcher ready; awaiting local viewer demand", file=sys.stderr)
-    next_demand_poll = 0.0
-    try:
+        publisher = CMIPPublisher(publisher_address)
+        if not publisher.connect():
+            raise DispatchError("Go CMIP listener refused loopback connection")
+        dispatcher = FeedDispatcher(coordinator, publisher, encoder=args.encoder, ffmpeg=args.ffmpeg,
+                                    synthetic_test=args.synthetic, road_encoded=road_encoded)
+        print("feed dispatcher ready; awaiting local viewer demand", file=sys.stderr)
+        next_demand_poll = next_network_check = 0.0
         while not stop.is_set():
             now = time.monotonic()
+            if lan_health is not None and now >= next_network_check:
+                issue = lan_health()
+                if issue is not None:
+                    raise LANAddressLost(issue)
+                if not owns_lan_listener(integration.process.pid, enrollment):
+                    raise DispatchError("enrolled LAN listener stopped; check sender logs before restarting")
+                next_network_check = now + ADDRESS_POLL_SECONDS
             if now >= next_demand_poll:
                 try:
                     dispatcher.reconcile(integration.demand())
@@ -770,16 +798,70 @@ def main(argv: list[str] | None = None) -> int:
                 next_demand_poll = now + args.demand_poll_interval
             dispatcher.dispatch_once()
             if integration.process is not None and integration.process.poll() is not None:
-                return integration.process.returncode or 1
+                raise DispatchError(f"Go integration server exited with status {integration.process.returncode}")
             stop.wait(args.poll_interval)
+        return 0
+    except LANAddressLost:
+        raise
+    except LANConfigurationError:
+        raise
+    except DispatchError as exc:
+        if stop.is_set():
+            return 0
+        print(f"feed dispatcher unavailable: {exc}", file=sys.stderr)
+        return 2
+    except (OSError, RuntimeError) as exc:
+        print(f"feed dispatcher unavailable: {_error_name(exc)}", file=sys.stderr)
+        return 2
+    finally:
+        # Close signaling/peers before releasing source leases on loss.
+        try:
+            integration.stop()
+        finally:
+            if dispatcher is not None:
+                dispatcher.close()
+            if publisher is not None:
+                publisher.close()
+            if dispatcher is not None and not dispatcher.wait_for_encoder_shutdown():
+                # Do not hand hardware ownership to a new generation when
+                # teardown of the previous one could not be verified.
+                if enrollment is not None:
+                    raise LANConfigurationError("encoder shutdown could not be verified; LAN recovery stopped")
+                print("encoder shutdown exceeded its reap deadline", file=sys.stderr)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+    stop = threading.Event()
+    previous_term = signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    report = lambda message: print(f"feed dispatcher: {message}", file=sys.stderr)
+    try:
+        enrollment = None
+        if args.lan_config is not None:
+            if Path(args.go_binary).name == "go":
+                raise LANConfigurationError("LAN startup requires the staged mirror-integration executable")
+            enrollment = LANEnrollment.load(args.lan_config.resolve(), Path(args.go_workdir),
+                                            args.approval_marker)
+        probe_backend(
+            ffmpeg=args.ffmpeg,
+            encoder=args.encoder,
+            synthetic_test=args.synthetic,
+            run_synthetic_frame=args.synthetic or args.probe_encode or not args.probe_only,
+            persistent=not args.probe_encode,
+        )
+        if args.probe_only:
+            print(f"FFmpeg backend ready: {args.encoder}")
+            return 0
+        if enrollment is None:
+            return _run_generation(args, stop, None)
+        return supervise_lan(enrollment.address_status, lambda: _run_generation(args, stop, enrollment),
+                             stop, report)
+    except (DispatchError, FFmpegBackendError, LANConfigurationError) as exc:
+        report(str(exc))
+        return 2
     except KeyboardInterrupt:
         return 0
     finally:
-        dispatcher.close()
-        publisher.close()
-        integration.stop()
-        if not dispatcher.wait_for_encoder_shutdown():
-            print("encoder shutdown exceeded its reap deadline", file=sys.stderr)
         signal.signal(signal.SIGTERM, previous_term)
 
 

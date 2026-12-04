@@ -18,13 +18,43 @@ with an empty mode-0700 private directory. Only the intended service account
 should have access to its runtime configuration and TLS key.
 
 The Go listener validates the explicit private IPv4 bind, interface, scope,
-certificate and bearer at startup. The dispatcher keeps demand and CMIP on
-loopback. Road sources consume already-published H.264 Cereal topics on demand.
-Missing road topics remain unavailable. UI requires the existing raw renderer
-hook configured for the dedicated socket and a working
-`h264_v4l2m2m` encoder. The dispatcher probes the encoder before it starts
-signaling. The stage does not patch the renderer or start upstream streaming.
-Driver remains unavailable through this sender.
+certificate SAN and bearer at startup. The dispatcher keeps demand and CMIP on
+loopback. Wide and Narrow use read-only VisionIPC RAW NV12 by default and
+are encoded on demand. The explicit `--road-source passive-h264` option instead
+subscribes to already-published H.264 Cereal topics and provides only primary
+profiles. Missing sources remain unavailable. UI requires the existing raw
+renderer hook configured for the dedicated socket. The dispatcher probes
+`h264_v4l2m2m` before it starts signaling. The stage keeps the renderer and
+upstream streaming configuration intact. Driver remains unavailable.
+
+## DHCP and readiness
+
+The approved service waits up to 45 seconds for the exact IPv4 address and
+enrolled subnet on the configured interface. It uses read-only `ip -j -4`
+metadata and requires a child-owned listening socket in Linux `/proc`, in
+addition to loopback readiness, before logging `feed dispatcher ready`. The
+service passes the approved config in a sealed Linux memory descriptor. The
+enrollment JSON rejects duplicate, unknown and case-aliased field names.
+The configured certificate and key must be present, and Go verifies the
+certificate/key pair and address before offering HTTPS.
+
+While running, the supervisor checks the assignment about once per second.
+Loss of that assignment closes the Go process and associated peers before
+releasing media. The same enrolled address can return within a new 45-second
+window. Management interventions such as replacing the approval, configuration
+or certificate should be made with the sender stopped and reviewed before
+restart. A different DHCP address is reported as a mismatch. Restore the
+reservation or explicitly enroll that address and a matching certificate.
+Systemd does not loop restarts. In one supervised invocation, up to three
+recoveries are allowed after the initial run, and a timeout or exhausted budget
+exits with status 75. Configuration and listener errors stop the invocation
+with a diagnostic instead of being retried as DHCP failures.
+
+Run the fake address/child and offline stage/rollback tests locally:
+
+```sh
+python3 -m unittest tests.test_webrtc_lan_supervisor tests.test_stage_webrtc_sender tests.test_sender_transaction_rehearsal -v
+```
 
 Local staging verifies archive inputs and file layout. Actual AGNOS service
 activation, capture, LAN streaming, and Gen5W reception require separate checks.
@@ -45,12 +75,15 @@ parked comma four and retain sanitized output only:
   systemd.
 - `readlink -f /usr/local/venv/bin/python`, its `--version`, and import
   locations for the pinned ZoomPilot packages. Do not start ZoomPilot.
-- Whether the `comma` account exists and its UID/GID, without creating or
-  modifying accounts.
+- Whether the `comma` account exists and its UID/GID and supplemental groups,
+  including access to the owned UI socket, camera IPC and encoder device nodes.
+  Account, group and device-node assignments remain subject to target evidence.
 - The exact unit search path and runtime data mount/ownership policy.
-- Presence and versions of the read-only H.264 source interfaces, FFmpeg
-  encoder build/capabilities, and UI capture hook prerequisites. Inspect
-  device-node metadata only; do not read camera frames or start an encoder.
+- Availability of the exact interface/address, `ip -j -4`, Linux sealed memory
+  descriptors and readable process socket metadata for the service account.
+- The pinned VisionIPC RAW NV12 bindings, optional passive H.264 interface,
+  FFmpeg encoder build/capabilities and UI capture hook prerequisites. Inspect
+  device-node metadata only during compatibility inventory.
 - Whether the capture path can provide bounded local samples without changing
   existing streaming, recordings, DM, or vehicle state.
 

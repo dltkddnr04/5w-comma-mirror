@@ -17,7 +17,7 @@ MARKER = ".staged-webrtc-sender"
 BUILD_PATH = "github.com/dltkddnr04/5w-comma-mirror/webrtc/cmd/mirror-integration"
 SOURCES = (
     "comma/media_contract.py", "comma/media_ipc_v3.py",
-    "zoompilot/feed_dispatcher.py", "zoompilot/ffmpeg_backend.py",
+    "zoompilot/feed_dispatcher.py", "zoompilot/ffmpeg_backend.py", "zoompilot/lan_supervisor.py",
     "zoompilot/feed_coordinator.py", "zoompilot/passive_encoded.py",
     "zoompilot/road_source.py", "zoompilot/ui_source.py", "zoompilot/driver_source.py",
 )
@@ -34,7 +34,9 @@ WorkingDirectory={DEVICE_PATH}
 UMask=0077
 Environment=PYTHONDONTWRITEBYTECODE=1
 NoNewPrivileges=true
-ExecStart=/usr/local/venv/bin/python -m zoompilot.feed_dispatcher --go-binary {DEVICE_PATH}/bin/mirror-integration --go-workdir {DEVICE_PATH} --ui-socket {DEVICE_PATH}/private/ui.sock --lan-config {DEVICE_PATH}/private/lan.json
+Restart=no
+TimeoutStopSec=15s
+ExecStart=/usr/local/venv/bin/python -m zoompilot.feed_dispatcher --go-binary {DEVICE_PATH}/bin/mirror-integration --go-workdir {DEVICE_PATH} --ui-socket {DEVICE_PATH}/private/ui.sock --lan-config {DEVICE_PATH}/private/lan.json --approval-marker {DEVICE_PATH}/private/approved
 """
 
 
