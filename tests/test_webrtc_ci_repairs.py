@@ -77,7 +77,8 @@ class WebRtcCiRepairTests(unittest.TestCase):
         self.assertIn("discoverLegacy()", discovery)
         self.assertEqual(legacy_app.count("Discovery.discoverLegacy()"), 2)
         self.assertNotIn("Discovery.discover()", legacy_app)
-        self.assertIn("Discovery.discover()", product)
+        self.assertIn("Discovery.discover(route, attempt.cancellation)", product)
+        self.assertIn("HTTPS_UDP_PORT = 8770", discovery)
 
 
 if __name__ == "__main__":

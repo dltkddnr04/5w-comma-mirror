@@ -13,13 +13,14 @@ import (
 )
 
 const (
-	LANDiscoveryPort  = 8767
-	HTTPSOfferPort    = 8769
-	lanDiscoverySize  = 4 + 1 + 16
-	lanDiscoveryMagic = "C5WD"
+	LANDiscoveryPort    = 8770
+	HTTPSOfferPort      = 8769
+	lanDiscoverySize    = 4 + 1 + 16
+	lanDiscoveryMagic   = "C5WD"
+	lanDiscoveryVersion = 2
 )
 
-// LANDiscovery responds to the existing nonce-only C5WD v1 protocol. It is
+// LANDiscovery responds to the HTTPS discovery version of the nonce-only C5WD protocol. It is
 // constructed only alongside explicitly configured private HTTPS signaling.
 // It discloses no credential and its port hint is fixed to the HTTPS endpoint.
 type LANDiscovery struct {
@@ -30,6 +31,9 @@ type LANDiscovery struct {
 }
 
 func NewLANDiscovery(config LANSignalingConfig) (*LANDiscovery, error) {
+	if config.Bind.Port() != HTTPSOfferPort {
+		return nil, errors.New("LAN discovery requires HTTPS port 8769; enter a custom port manually")
+	}
 	if err := scopeAssignedToInterface(config); err != nil {
 		return nil, err
 	}
@@ -58,7 +62,8 @@ func NewLANDiscovery(config LANSignalingConfig) (*LANDiscovery, error) {
 		mask = prefix
 		local = prefix.Addr()
 	}
-	if !mask.IsValid() || !config.Scope.Contains(local) || config.Scope.Bits() < mask.Bits() {
+	if !mask.IsValid() || mask.Bits() < 16 || mask.Bits() > 30 ||
+		!config.Scope.Contains(local) || config.Scope.Bits() < mask.Bits() {
 		return nil, errors.New("LAN discovery scope does not match the selected interface subnet")
 	}
 	var broadcastBytes [4]byte
@@ -76,7 +81,7 @@ func NewLANDiscovery(config LANSignalingConfig) (*LANDiscovery, error) {
 
 func handleLANDiscoveryRequest(data []byte, source netip.Addr, scope netip.Prefix) []byte {
 	if len(data) != lanDiscoverySize || !source.Is4() || !source.IsPrivate() ||
-		!scope.IsValid() || !scope.Contains(source) || string(data[:4]) != lanDiscoveryMagic || data[4] != 1 {
+		!scope.IsValid() || !scope.Contains(source) || string(data[:4]) != lanDiscoveryMagic || data[4] != lanDiscoveryVersion {
 		return nil
 	}
 	response := make([]byte, lanDiscoverySize+2)
@@ -120,8 +125,7 @@ func (d *LANDiscovery) ListenAndServe(ctx context.Context) error {
 			}
 			return readErr
 		}
-		if control == nil || control.IfIndex != d.interfaceIndex || len(control.Dst) != 4 ||
-			!netip.AddrFrom4([4]byte(control.Dst)).IsValid() {
+		if control == nil || control.IfIndex != d.interfaceIndex || len(control.Dst) != net.IPv4len {
 			continue
 		}
 		destination := netip.AddrFrom4([4]byte(control.Dst))
@@ -136,7 +140,11 @@ func (d *LANDiscovery) ListenAndServe(ctx context.Context) error {
 		if !ok {
 			continue
 		}
-		response := handleLANDiscoveryRequest(buf[:n], peerIP.Unmap(), d.scope)
+		peerIP = peerIP.Unmap()
+		if peerIP == d.local || peerIP == d.broadcast {
+			continue
+		}
+		response := handleLANDiscoveryRequest(buf[:n], peerIP, d.scope)
 		if response == nil {
 			continue
 		}

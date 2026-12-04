@@ -8,15 +8,18 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/pion/webrtc/v4"
+	"golang.org/x/net/ipv4"
 )
 
 func TestLANCommandSmoke(t *testing.T) {
@@ -78,6 +81,9 @@ func TestLANCommandSmoke(t *testing.T) {
 			t.Fatalf("HTTPS listener unavailable: %v", err)
 		case <-time.After(50 * time.Millisecond):
 		}
+	}
+	if os.Getenv("COMMA_LAN_DISCOVERY_SMOKE") == "1" {
+		checkHTTPSDiscovery(t, ctx, clientIP)
 	}
 	engine := webrtc.SettingEngine{}
 	engine.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
@@ -163,6 +169,68 @@ func TestLANCommandSmoke(t *testing.T) {
 			t.Fatal("no synthetic H.264 IDR received")
 		}
 	}
+}
+
+// Reuse the real --lan-config sender and the scoped veth from lan-smoke.sh.
+// The packet's interface and source address are both explicit.
+func checkHTTPSDiscovery(t *testing.T, ctx context.Context, clientIP net.IP) {
+	t.Helper()
+	iface, err := net.InterfaceByName("smoke1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := net.ListenConfig{Control: func(_, _ string, raw syscall.RawConn) error {
+		var optionErr error
+		if err := raw.Control(func(fd uintptr) {
+			optionErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_BROADCAST, 1)
+		}); err != nil {
+			return err
+		}
+		return optionErr
+	}}
+	packet, err := config.ListenPacket(ctx, "udp4", net.JoinHostPort(clientIP.String(), "0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer packet.Close()
+	udp := ipv4.NewPacketConn(packet)
+	control := &ipv4.ControlMessage{IfIndex: iface.Index, Src: clientIP}
+	destination := &net.UDPAddr{IP: net.IPv4(192, 168, 240, 255), Port: 8770}
+	request := make([]byte, 21)
+	copy(request, []byte{'C', '5', 'W', 'D', 1})
+	// A legacy packet on the HTTPS discovery port must not get a reply.
+	if _, err := udp.WriteTo(request, control, destination); err != nil {
+		t.Fatal(err)
+	}
+	buffer := make([]byte, 24)
+	_ = packet.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	if _, _, err := packet.ReadFrom(buffer); err == nil {
+		t.Fatal("legacy version was answered by HTTPS discovery")
+	} else if timeout, ok := err.(net.Error); !ok || !timeout.Timeout() {
+		t.Fatalf("unexpected negative discovery result: %v", err)
+	}
+	request[4] = 2
+	var failure error
+	for attempt := 0; attempt < 3; attempt++ {
+		binary.BigEndian.PutUint64(request[13:], uint64(attempt+1))
+		if _, err := udp.WriteTo(request, control, destination); err != nil {
+			t.Fatal(err)
+		}
+		_ = packet.SetReadDeadline(time.Now().Add(800 * time.Millisecond))
+		n, source, err := packet.ReadFrom(buffer)
+		if err != nil {
+			failure = err
+			continue
+		}
+		addr, ok := source.(*net.UDPAddr)
+		if n != 23 || !ok || addr.Port != 8770 || !addr.IP.Equal(net.IPv4(192, 168, 240, 2)) ||
+			!bytes.Equal(request, buffer[:21]) || binary.BigEndian.Uint16(buffer[21:23]) != 8769 {
+			t.Fatalf("unexpected HTTPS discovery response from %v", source)
+		}
+		fmt.Println("LAN_DIRECTED_DISCOVERY_PASS")
+		return
+	}
+	t.Fatalf("HTTPS discovery did not respond on scoped veth: %v", failure)
 }
 
 func dialLoopback(ctx context.Context) (net.Conn, error) {

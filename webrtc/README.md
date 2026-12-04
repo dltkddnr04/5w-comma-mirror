@@ -138,3 +138,36 @@ sandbox and certificate validation. It must report
 `LAN_BROWSER_UNTRUSTED_CERT_REJECTED` before the certificate is enrolled and
 `LAN_BROWSER_RTP_PIXELS_AUTH_PASS` after verifying authentication, actual
 decoded pixels, feed switching, isolated staleness, recovery and disconnect.
+
+
+## HTTPS address discovery
+
+In the Android WebRTC connection dialog, choose **Discover on local network**,
+then select the listed IPv4 interface and prefix. The app sends a directed
+broadcast from that address, up to three times at 800 ms per attempt, with a
+fresh nonce each time. It cancels the socket when the dialog or Activity closes.
+Routes on distinct interfaces with an overlapping subnet are omitted because
+API 19 cannot bind the socket to a particular network handle. If there are no
+eligible routes or the AP filters broadcasts, enter the address manually.
+
+Select **Use suggested address** to copy a valid reply into the address fields.
+Discovery sends no credentials and neither trusts the responder nor initiates
+a connection. The independent certificate and credential checks at **Connect**
+are still required.
+
+| Viewer | Discovery | Offered endpoint |
+|---|---|---|
+| JPEG preview | C5WD v1, UDP 8767 | Existing HTTP 8765 |
+| WebRTC product | C5WD v2, UDP 8770 | Existing HTTPS 8769 |
+
+The sender responds to v2 only on the enrolled subnet and interface. A sender
+configured with a different HTTPS port is available through manual entry.
+Older WebRTC builds that use the v1 discovery probe also require manual entry
+with the new sender. The JPEG protocol and ports remain available to the
+legacy viewer independently.
+
+Run `bash webrtc/lan-smoke.sh --discovery` on a disposable Linux runner with
+network namespace support. It checks v1 rejection on the v2 port and directed
+v2 broadcast/nonce/HTTPS-port response before the normal authenticated LAN
+smoke. The Android host tests separately exercise multi-route selection,
+same-route retry, cancellation and malformed responses.

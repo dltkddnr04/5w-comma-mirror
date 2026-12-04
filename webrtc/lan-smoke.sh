@@ -6,6 +6,13 @@ if [ "$(uname -s)" != Linux ]; then
     exit 1
 fi
 
+discovery=0
+case "${1:-}" in
+    "") ;;
+    --discovery) discovery=1 ;;
+    *) echo "Usage: $0 [--discovery]" >&2; exit 2 ;;
+esac
+
 cd "$(dirname "$0")"
 smoke_dir=$(mktemp -d)
 trap 'rm -rf -- "$smoke_dir"' EXIT
@@ -30,10 +37,11 @@ fi
     ip addr add 192.168.240.3/24 dev smoke1
     ip link set smoke0 up
     ip link set smoke1 up
+    export COMMA_LAN_DISCOVERY_SMOKE="$3"
     # Only network setup needs privilege. Run the checkout-built test as the runner.
     if [ "$1" -ne 0 ]; then
         exec setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs \
             ./smoke -test.run "^TestLANCommandSmoke$" -test.v -test.timeout=30s
     fi
     exec ./smoke -test.run "^TestLANCommandSmoke$" -test.v -test.timeout=30s
-' lan-smoke "$(id -u)" "$(id -g)"
+' lan-smoke "$(id -u)" "$(id -g)" "$discovery"

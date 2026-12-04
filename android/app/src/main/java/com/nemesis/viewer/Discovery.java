@@ -12,19 +12,23 @@ import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Enumeration;
 import java.util.List;
 
 /** Tokenless nonce-based UDP discovery. Call off the UI thread. */
 public final class Discovery {
-    public static final int UDP_PORT = 8767;
+    static final int LEGACY_UDP_PORT = 8767;
+    static final int HTTPS_UDP_PORT = 8770;
     /** Existing JPEG viewer's HTTP service port and legacy discovery contract. */
     public static final int LEGACY_HTTP_PORT = 8765;
     /** HTTPS offer endpoint port; the unauthenticated UDP port hint never selects a port. */
     public static final int SECURE_HTTPS_PORT = 8769;
     public static final int DEFAULT_TIMEOUT_MS = 800;
     private static final byte[] MAGIC = new byte[] {'C', '5', 'W', 'D'};
-    private static final int VERSION = 1;
+    private static final int LEGACY_VERSION = 1;
+    private static final int HTTPS_VERSION = 2;
+    static final int HTTPS_ATTEMPTS = 3;
     private static final int NONCE_BYTES = 16;
     private static final int REQUEST_BYTES = 4 + 1 + NONCE_BYTES;
     private static final int RESPONSE_BYTES = REQUEST_BYTES + 2;
@@ -38,8 +42,8 @@ public final class Discovery {
         private Result(String host, int port) { this.host = host; this.port = port; }
     }
 
-    /** Route chosen from one active interface; package-visible for host tests. */
-    static final class NetworkRoute {
+    /** An eligible local IPv4 address and its directed broadcast endpoint. */
+    public static final class NetworkRoute {
         final String interfaceName;
         final Inet4Address local;
         final Inet4Address broadcast;
@@ -56,100 +60,166 @@ public final class Discovery {
             if (interfaceName == null || interfaceName.length() == 0 || local == null || broadcast == null ||
                     prefixLength < 16 || prefixLength > 30 || !isPrivateIpv4(local.getAddress()) ||
                     !isPrivateIpv4(broadcast.getAddress())) return false;
-            return sameAddress(directedBroadcast(local.getAddress(), prefixLength), broadcast.getAddress());
+            return sameAddress(directedBroadcast(local.getAddress(), prefixLength), broadcast.getAddress()) &&
+                    usableHost(local.getAddress(), prefixLength);
         }
 
         boolean contains(InetAddress address) {
-            return eligible() && address instanceof Inet4Address &&
-                    sameSubnet(local.getAddress(), address.getAddress(), prefixLength);
+            return eligible() && address instanceof Inet4Address && usableHost(address.getAddress(), prefixLength)
+                    && sameSubnet(local.getAddress(), address.getAddress(), prefixLength);
+        }
+
+        boolean sameRoute(NetworkRoute other) {
+            return interfaceName.equals(other.interfaceName) && local.equals(other.local)
+                    && prefixLength == other.prefixLength && broadcast.equals(other.broadcast);
+        }
+
+        @Override public String toString() {
+            return interfaceName + " · " + local.getHostAddress() + "/" + prefixLength;
         }
     }
 
     /** One request-scoped verifier. It accepts at most one matching response. */
-    public static final class ResponseVerifier {
+    static final class ResponseVerifier {
         private final byte[] nonce;
         private boolean accepted;
 
         private final NetworkRoute route;
-        private final int requiredAdvertisedPort;
-        private final int selectedPort;
+        private final int version;
+        private final int expectedPort;
 
-        public ResponseVerifier(byte[] nonce, NetworkRoute route) {
-            this(nonce, route, 0, SECURE_HTTPS_PORT);
+        ResponseVerifier(byte[] nonce, NetworkRoute route) {
+            this(nonce, route, HTTPS_VERSION, SECURE_HTTPS_PORT);
         }
 
-        ResponseVerifier(byte[] nonce, NetworkRoute route, int requiredAdvertisedPort, int selectedPort) {
+        ResponseVerifier(byte[] nonce, NetworkRoute route, int version, int expectedPort) {
             if (nonce == null || nonce.length != NONCE_BYTES || route == null || !route.eligible()) {
                 throw new IllegalArgumentException("a 16-byte nonce and one valid private IPv4 route are required");
             }
-            if (requiredAdvertisedPort < 0 || requiredAdvertisedPort > 65535 ||
-                    selectedPort < 1 || selectedPort > 65535) {
-                throw new IllegalArgumentException("discovery port policy is invalid");
-            }
             this.nonce = nonce.clone();
             this.route = route;
-            this.requiredAdvertisedPort = requiredAdvertisedPort;
-            this.selectedPort = selectedPort;
+            this.version = version;
+            this.expectedPort = expectedPort;
         }
 
-        public synchronized Result accept(byte[] data, int length, InetAddress source) {
+        synchronized Result accept(byte[] data, int length, InetAddress source) {
             if (accepted) return null;
-            Result result = verify(data, length, nonce, source, route,
-                    requiredAdvertisedPort, selectedPort);
+            Result result = verify(data, length, nonce, source, route, version, expectedPort);
             if (result != null) accepted = true;
             return result;
         }
     }
 
-    /** Broadcast one nonce and return the first private IPv4 responder that echoes it. */
-    public static Result discover() throws IOException {
-        return discover(DEFAULT_TIMEOUT_MS);
+    /** Cancellation closes the socket so a dismissed screen need not wait for UDP timeout. */
+    public static final class Cancellation {
+        private DatagramSocket active;
+        private boolean cancelled;
+
+        public synchronized void cancel() {
+            cancelled = true;
+            if (active != null) active.close();
+        }
+
+        synchronized boolean cancelled() { return cancelled; }
+
+        synchronized boolean attach(DatagramSocket socket) {
+            if (cancelled) return false;
+            active = socket;
+            return true;
+        }
+
+        synchronized void release(DatagramSocket socket) {
+            if (active == socket) active = null;
+        }
     }
 
-    public static Result discover(int timeoutMs) throws IOException {
-        return discover(timeoutMs, 0, SECURE_HTTPS_PORT);
+    interface Probe {
+        Result query(NetworkRoute route, byte[] nonce, Cancellation cancellation) throws IOException;
     }
 
-    /** Discover only a valid legacy JPEG sender advertising its HTTP port. */
+    /** Send at most three v2 broadcasts. Each retry is tied to the explicitly selected route. */
+    public static Result discover(NetworkRoute route, Cancellation cancellation) throws IOException {
+        return retry(route, cancellation, (chosen, nonce, stop) -> {
+            boolean present = false;
+            for (NetworkRoute current : eligibleRoutes()) {
+                if (current.sameRoute(chosen)) {
+                    present = true;
+                    break;
+                }
+            }
+            if (!present) throw new IOException("Selected route changed; choose it again");
+            return query(chosen, nonce, HTTPS_VERSION, SECURE_HTTPS_PORT, DEFAULT_TIMEOUT_MS, stop);
+        });
+    }
+
+    static Result retry(NetworkRoute route, Cancellation cancellation, Probe probe) throws IOException {
+        if (route == null || !route.eligible() || cancellation == null) {
+            throw new IllegalArgumentException("Select an eligible private IPv4 route");
+        }
+        for (int attempt = 0; attempt < HTTPS_ATTEMPTS && !cancellation.cancelled(); attempt++) {
+            Result result = probe.query(route, nonce(), cancellation);
+            if (cancellation.cancelled()) return null;
+            if (result != null) return result;
+        }
+        return null;
+    }
+
+    /** Legacy clients keep their one-shot v1 JPEG/HTTP discovery behavior. */
     public static Result discoverLegacy() throws IOException {
         return discoverLegacy(DEFAULT_TIMEOUT_MS);
     }
 
     public static Result discoverLegacy(int timeoutMs) throws IOException {
-        return discover(timeoutMs, LEGACY_HTTP_PORT, LEGACY_HTTP_PORT);
+        NetworkRoute route = selectRoute(enumerateRoutes());
+        return query(route, nonce(), LEGACY_VERSION, LEGACY_HTTP_PORT,
+                Math.max(1, Math.min(DEFAULT_TIMEOUT_MS, timeoutMs)), new Cancellation());
     }
 
-    private static Result discover(int timeoutMs, int requiredAdvertisedPort, int selectedPort) throws IOException {
-        int boundedTimeout = Math.max(1, Math.min(DEFAULT_TIMEOUT_MS, timeoutMs));
-        NetworkRoute route = selectPrivateRoute();
+    private static byte[] nonce() {
         byte[] nonce = new byte[NONCE_BYTES];
         RANDOM.nextBytes(nonce);
+        return nonce;
+    }
+
+    private static Result query(NetworkRoute route, byte[] nonce, int version, int expectedPort,
+                                int timeout, Cancellation cancellation) throws IOException {
+        int discoveryPort = version == HTTPS_VERSION ? HTTPS_UDP_PORT : LEGACY_UDP_PORT;
         byte[] request = new byte[REQUEST_BYTES];
         System.arraycopy(MAGIC, 0, request, 0, MAGIC.length);
-        request[4] = VERSION;
+        request[4] = (byte) version;
         System.arraycopy(nonce, 0, request, 5, nonce.length);
-
-        ResponseVerifier verifier = new ResponseVerifier(nonce, route, requiredAdvertisedPort, selectedPort);
-        long deadline = System.nanoTime() + boundedTimeout * 1_000_000L;
-        try (DatagramSocket socket = new DatagramSocket(null)) {
+        ResponseVerifier verifier = new ResponseVerifier(nonce, route, version, expectedPort);
+        long deadline = System.nanoTime() + timeout * 1_000_000L;
+        DatagramSocket socket = new DatagramSocket(null);
+        try {
+            if (!cancellation.attach(socket)) return null;
             socket.bind(new InetSocketAddress(route.local, 0));
             socket.setBroadcast(true);
-            socket.send(new DatagramPacket(request, request.length, route.broadcast, UDP_PORT));
-            while (true) {
+            socket.send(new DatagramPacket(request, request.length, route.broadcast, discoveryPort));
+            byte[] buffer = new byte[RESPONSE_BYTES + 1];
+            DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
+            while (!cancellation.cancelled()) {
                 long remaining = deadline - System.nanoTime();
                 if (remaining <= 0) return null;
                 socket.setSoTimeout((int) Math.max(1,
-                        Math.min(boundedTimeout, (remaining + 999_999L) / 1_000_000L)));
-                byte[] buffer = new byte[RESPONSE_BYTES + 1];
-                DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
+                        Math.min(timeout, (remaining + 999_999L) / 1_000_000L)));
+                packet.setLength(buffer.length);
                 try {
                     socket.receive(packet);
-                } catch (SocketTimeoutException timeout) {
+                } catch (SocketTimeoutException expired) {
                     return null;
                 }
+                if (packet.getPort() != discoveryPort) continue;
                 Result result = verifier.accept(packet.getData(), packet.getLength(), packet.getAddress());
-                if (result != null) return result;
+                if (result != null && !cancellation.cancelled()) return result;
             }
+            return null;
+        } catch (SocketException failed) {
+            if (cancellation.cancelled()) return null;
+            throw failed;
+        } finally {
+            socket.close();
+            cancellation.release(socket);
         }
     }
 
@@ -164,7 +234,11 @@ public final class Discovery {
         return selected;
     }
 
-    private static NetworkRoute selectPrivateRoute() throws IOException {
+    public static List<NetworkRoute> eligibleRoutes() throws IOException {
+        return usableRoutes(enumerateRoutes());
+    }
+
+    private static List<NetworkRoute> enumerateRoutes() throws IOException {
         Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
         if (interfaces == null) throw new IOException("No network interface; enter sender address manually");
         List<NetworkRoute> candidates = new ArrayList<>();
@@ -183,22 +257,55 @@ public final class Discovery {
                         (Inet4Address) broadcast, address.getNetworkPrefixLength()));
             }
         }
-        return selectRoute(candidates);
+        return candidates;
+    }
+
+    static List<NetworkRoute> usableRoutes(List<NetworkRoute> candidates) {
+        List<NetworkRoute> unique = new ArrayList<>();
+        for (NetworkRoute candidate : candidates) {
+            if (candidate == null || !candidate.eligible()) continue;
+            boolean duplicate = false;
+            for (NetworkRoute entry : unique) duplicate |= entry.sameRoute(candidate);
+            if (!duplicate) unique.add(candidate);
+        }
+        List<NetworkRoute> routes = new ArrayList<>();
+        for (NetworkRoute candidate : unique) {
+            boolean overlapping = false;
+            for (NetworkRoute other : unique) {
+                if (!candidate.interfaceName.equals(other.interfaceName) &&
+                        sameSubnet(candidate.local.getAddress(), other.local.getAddress(),
+                                Math.min(candidate.prefixLength, other.prefixLength))) {
+                    overlapping = true;
+                    break;
+                }
+            }
+            if (!overlapping) routes.add(candidate);
+        }
+        Collections.sort(routes, (left, right) -> left.toString().compareTo(right.toString()));
+        return Collections.unmodifiableList(routes);
     }
 
     private static Result verify(byte[] data, int length, byte[] nonce, InetAddress source,
-                                 NetworkRoute route, int requiredAdvertisedPort, int selectedPort) {
-        if (length != RESPONSE_BYTES || !(source instanceof Inet4Address)
+                                 NetworkRoute route, int version, int expectedPort) {
+        if (data == null || data.length < length || length != RESPONSE_BYTES || !(source instanceof Inet4Address)
                 || !route.contains(source) || !isPrivateIpv4(source.getAddress())) return null;
         for (int i = 0; i < MAGIC.length; i++) if (data[i] != MAGIC[i]) return null;
-        if ((data[4] & 0xff) != VERSION) return null;
+        if ((data[4] & 0xff) != version) return null;
         for (int i = 0; i < NONCE_BYTES; i++) if (data[5 + i] != nonce[i]) return null;
         int advertisedPort = ((data[21] & 0xff) << 8) | (data[22] & 0xff);
-        if (advertisedPort == 0 ||
-                (requiredAdvertisedPort != 0 && advertisedPort != requiredAdvertisedPort)) return null;
-        // The response is unauthenticated discovery metadata. Its port may refer
-        // to a legacy endpoint, so it must never redirect the HTTPS offer client.
-        return new Result(source.getHostAddress(), selectedPort);
+        if (advertisedPort != expectedPort) return null;
+        return new Result(source.getHostAddress(), expectedPort);
+    }
+
+    private static boolean usableHost(byte[] address, int prefix) {
+        boolean zero = true;
+        boolean ones = true;
+        for (int bit = prefix; bit < 32; bit++) {
+            boolean set = (address[bit / 8] & (1 << (7 - bit % 8))) != 0;
+            zero &= !set;
+            ones &= set;
+        }
+        return !zero && !ones;
     }
 
     private static boolean isPrivateIpv4(byte[] address) {

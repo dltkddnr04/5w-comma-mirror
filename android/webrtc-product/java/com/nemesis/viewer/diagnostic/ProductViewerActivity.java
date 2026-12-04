@@ -22,7 +22,9 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import com.nemesis.viewer.Discovery;
 import com.nemesis.viewer.ViewerSession;
+import java.io.IOException;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -41,6 +43,8 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
                 return thread;
             }, new ThreadPoolExecutor.AbortPolicy());
     private final DiscoveryLifecycle discoveryLifecycle = new DiscoveryLifecycle();
+    private AlertDialog enrollmentDialog;
+    private AlertDialog discoveryRouteDialog;
     private final WeakHashMap<SurfaceTexture, Boolean> ownedTextures = new WeakHashMap<>();
     private final Map<String, TextView> tileStatus = new HashMap<>();
     private final Map<String, View> feedTiles = new HashMap<>();
@@ -163,6 +167,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
 
     @Override protected void onPause() {
         resumed = false;
+        dismissEnrollment();
         detachVideo();
         super.onPause();
     }
@@ -177,8 +182,9 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         detachVideo();
         config = null;
         timer.shutdownNow();
-        discoveryWorker.shutdownNow();
+        dismissEnrollment();
         discoveryLifecycle.close();
+        discoveryWorker.shutdownNow();
         super.onDestroy();
     }
 
@@ -484,6 +490,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
     @Override public void onSurfaceTextureUpdated(SurfaceTexture current) { }
 
     private void showSettings() {
+        if (enrollmentDialog != null) return;
         SharedPreferences stored = getSharedPreferences("viewer_settings", MODE_PRIVATE);
         LinearLayout fields = new LinearLayout(this);
         fields.setOrientation(LinearLayout.VERTICAL);
@@ -504,47 +511,45 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         Button discover = new Button(this);
         discover.setText("Discover on local network");
         fields.addView(discover, new LinearLayout.LayoutParams(-1, -2));
+        Button useSuggestion = new Button(this);
+        useSuggestion.setText("Use suggested address");
+        useSuggestion.setVisibility(View.GONE);
+        fields.addView(useSuggestion, new LinearLayout.LayoutParams(-1, -2));
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Enroll sender")
                 .setView(scroll).setNegativeButton("Cancel", null).setPositiveButton("Connect", null).create();
+        enrollmentDialog = dialog;
         dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
-        dialog.setOnDismissListener(ignored -> discoveryLifecycle.cancelActive());
+        dialog.setOnDismissListener(ignored -> {
+            if (enrollmentDialog == dialog) dismissEnrollment();
+        });
         dialog.show();
         discover.setOnClickListener(view -> {
-            discover.setEnabled(false);
-            discoveryStatus.setText("Looking for a sender on one private local interface…");
-            long attempt = discoveryLifecycle.begin();
-            try {
-                discoveryWorker.execute(() -> {
-                    Discovery.Result found = null;
-                    String failure = null;
-                    try {
-                        found = Discovery.discover();
-                    } catch (Exception error) {
-                        failure = "Local discovery unavailable; enter the private address manually.";
-                    }
-                    Discovery.Result result = found;
-                    String problem = failure;
-                    runOnUiThread(() -> {
-                        if (!discoveryLifecycle.complete(attempt) || isFinishing() || isDestroyed() ||
-                                !dialog.isShowing()) return;
-                        discover.setEnabled(true);
-                        if (result == null) {
-                            discoveryStatus.setText(problem == null
-                                    ? "No private sender replied. Enter its address manually."
-                                    : problem);
+            useSuggestion.setVisibility(View.GONE);
+            runDiscovery(dialog, discover, discoveryStatus, "Listing eligible local IPv4 routes…",
+                    attempt -> Discovery.eligibleRoutes(), routes -> {
+                        if (routes.isEmpty()) {
+                            discoveryStatus.setText("No eligible private route. Enter the sender address manually.");
                             return;
                         }
-                        host.setText(result.host);
-                        port.setText(Integer.toString(result.port));
-                        discoveryStatus.setText("Address suggestion: " + result.host +
-                                ". HTTPS port set to the app default; verify the certificate and credential before Connect.");
+                        discoveryStatus.setText("Choose one local route to search.");
+                        chooseDiscoveryRoute(routes, discoveryStatus, route -> {
+                            runDiscovery(dialog, discover, discoveryStatus, "Looking for a sender on " + route + "…",
+                                    attempt -> Discovery.discover(route, attempt.cancellation), found -> {
+                                        if (found == null) {
+                                            discoveryStatus.setText("No HTTPS sender replied on this route. Enter the address manually.");
+                                            return;
+                                        }
+                                        discoveryStatus.setText("Suggested HTTPS address: " + found.host + ":" + found.port);
+                                        useSuggestion.setOnClickListener(apply -> {
+                                            host.setText(found.host);
+                                            port.setText(Integer.toString(found.port));
+                                            useSuggestion.setVisibility(View.GONE);
+                                            discoveryStatus.setText("Verify the sender certificate and credential before connecting.");
+                                        });
+                                        useSuggestion.setVisibility(View.VISIBLE);
+                                    });
+                        });
                     });
-                });
-            } catch (RejectedExecutionException busy) {
-                discoveryLifecycle.cancelActive();
-                discover.setEnabled(true);
-                discoveryStatus.setText("Discovery is busy; enter the private address manually.");
-            }
         });
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
             String address = host.getText().toString().trim();
@@ -562,6 +567,73 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
                 certificate.setError("Check the private address, credential and certificate");
             }
         });
+    }
+
+    private void dismissEnrollment() {
+        discoveryLifecycle.cancelActive();
+        AlertDialog picker = discoveryRouteDialog;
+        discoveryRouteDialog = null;
+        if (picker != null) picker.dismiss();
+        AlertDialog enrollment = enrollmentDialog;
+        enrollmentDialog = null;
+        if (enrollment != null) enrollment.dismiss();
+    }
+
+    private void chooseDiscoveryRoute(List<Discovery.NetworkRoute> routes, TextView status,
+                                      DiscoveryResult<Discovery.NetworkRoute> selection) {
+        String[] labels = new String[routes.size()];
+        for (int i = 0; i < labels.length; i++) labels[i] = routes.get(i).toString();
+        AlertDialog picker = new AlertDialog.Builder(this).setTitle("Choose a local route")
+                .setItems(labels, (dialog, index) -> selection.use(routes.get(index)))
+                .setNegativeButton("Cancel", (dialog, index) ->
+                        status.setText("Discovery cancelled. You can enter the address manually.")).create();
+        discoveryRouteDialog = picker;
+        picker.setOnCancelListener(ignored ->
+                status.setText("Discovery cancelled. You can enter the address manually."));
+        picker.setOnDismissListener(ignored -> {
+            if (discoveryRouteDialog == picker) discoveryRouteDialog = null;
+        });
+        picker.show();
+    }
+
+    private interface DiscoveryTask<T> {
+        T run(DiscoveryLifecycle.Attempt attempt) throws IOException;
+    }
+
+    private interface DiscoveryResult<T> {
+        void use(T result);
+    }
+
+    private <T> void runDiscovery(AlertDialog owner, Button button, TextView status, String pending,
+                                  DiscoveryTask<T> task, DiscoveryResult<T> callback) {
+        if (enrollmentDialog != owner || !owner.isShowing()) return;
+        button.setEnabled(false);
+        status.setText(pending);
+        DiscoveryLifecycle.Attempt attempt = discoveryLifecycle.begin();
+        try {
+            discoveryWorker.execute(() -> {
+                T value = null;
+                boolean unavailable = false;
+                try {
+                    value = task.run(attempt);
+                } catch (IOException | SecurityException failed) {
+                    unavailable = true;
+                }
+                T result = value;
+                boolean failed = unavailable;
+                runOnUiThread(() -> {
+                    if (!discoveryLifecycle.complete(attempt) || enrollmentDialog != owner ||
+                            !owner.isShowing() || isFinishing() || isDestroyed()) return;
+                    button.setEnabled(true);
+                    if (failed) status.setText("Discovery route unavailable. Choose it again or enter the address manually.");
+                    else callback.use(result);
+                });
+            });
+        } catch (RejectedExecutionException busy) {
+            discoveryLifecycle.cancelActive();
+            button.setEnabled(true);
+            status.setText("Discovery is busy. Try again or enter the address manually.");
+        }
     }
 
     private EditText field(LinearLayout fields, String label, int inputType) {
