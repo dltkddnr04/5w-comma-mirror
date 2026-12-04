@@ -22,6 +22,7 @@ mkdir -p "$stage/isolation-home" "$stage/fixture/comma" "$stage/fixture/zoompilo
 cp scripts/webrtc_browser_smoke.js "$stage/fixture/smoke.mjs"
 cp comma/media_contract.py comma/media_ipc_v3.py "$stage/fixture/comma/"
 cp zoompilot/ffmpeg_backend.py webrtc/lan_browser_fixture.py "$stage/fixture/zoompilot/"
+cp scripts/enroll_lan_browser_ca.sh "$stage/enroll_lan_browser_ca.sh"
 echo "LAN_BROWSER_PHASE create disposable TLS identity"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
     -subj /CN=comma-lan-browser-fixture-root -addext basicConstraints=critical,CA:TRUE \
@@ -38,6 +39,7 @@ echo "LAN_BROWSER_PHASE configure isolated network and test CA home"
 sudo -n timeout --signal=TERM --kill-after=12s 165s unshare --net --mount bash -s -- \
     "$stage" "$chrome" "$node" "$(id -u)" "$(id -g)" "$HOME" <<'NAMESPACE'
 set -euo pipefail
+umask 077
 stage=$1 chrome=$2 node=$3 uid=$4 gid=$5 user_home=$6
 [[ "$uid" =~ ^[1-9][0-9]*$ && "$gid" =~ ^[0-9]+$ ]]
 [[ "$user_home" == /* && "$user_home" != / && -d "$user_home" ]]
@@ -53,7 +55,8 @@ ip addr add 192.168.240.2/24 dev smoke0
 ip link set smoke0 up
 as_user() (
     exec setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs \
-        env HOME="$user_home" "$@"
+        env HOME="$user_home" XDG_CONFIG_HOME="$user_home/.config" \
+        XDG_DATA_HOME="$user_home/.local/share" "$@" </dev/null
 )
 sender_pid=
 fixture_pid=
@@ -102,7 +105,9 @@ as_browser() (
     # session. Chrome keeps its standard sandbox, including its normal
     # ability to select the sandbox backend supported by the runner.
     exec nsenter -t "$browser_ns_pid" -n -- \
-        setpriv --reuid="$uid" --regid="$gid" --clear-groups env HOME="$user_home" "$@"
+        setpriv --reuid="$uid" --regid="$gid" --clear-groups \
+            env HOME="$user_home" XDG_CONFIG_HOME="$user_home/.config" \
+            XDG_DATA_HOME="$user_home/.local/share" "$@" </dev/null
 )
 echo "LAN_BROWSER_PHASE start sender and wait for HTTPS readiness"
 as_user ./sender --lan-config lan.json &
@@ -120,11 +125,7 @@ done
 echo "LAN_BROWSER_PHASE launch Chrome for untrusted certificate check"
 as_browser CHROME_BIN="$chrome" COMMA_LAN_BROWSER_SMOKE=untrusted "$node" "$stage/fixture/smoke.mjs" https://192.168.240.2:8769/
 echo "LAN_BROWSER_PHASE enroll disposable CA in isolated browser profile"
-for nss in "$user_home/.pki/nssdb" "$user_home/.local/share/pki/nssdb"; do
-    as_user mkdir -p "$nss"
-    as_user certutil -N -d "sql:$nss" --empty-password
-    as_user certutil -A -d "sql:$nss" -n 'Disposable Comma Mirror fixture CA' -t 'C,,' -i "$stage/root.pem"
-done
+bash "$stage/enroll_lan_browser_ca.sh" "$stage/isolation-home" "$stage" "$stage/root.pem" "$uid" "$gid"
 as_user PYTHONPATH="$stage/fixture" PYTHONDONTWRITEBYTECODE=1 python3 "$stage/fixture/zoompilot/lan_browser_fixture.py" "$stage" &
 fixture_pid=$!
 echo "LAN_BROWSER_PHASE launch Chrome for trusted media playback"

@@ -72,12 +72,31 @@ class WebRtcCiRepairTests(unittest.TestCase):
     def test_browser_fixture_has_privileged_deadline_but_runs_chrome_unprivileged(self):
         harness = (ROOT / "webrtc/lan-browser-smoke.sh").read_text(encoding="utf-8")
         self.assertIn("sudo -n timeout --signal=TERM --kill-after=12s 165s unshare --net --mount", harness)
-        self.assertIn('setpriv --reuid="$uid" --regid="$gid" --clear-groups env HOME="$user_home"', harness)
+        self.assertIn('setpriv --reuid="$uid" --regid="$gid" --clear-groups', harness)
+        self.assertIn('XDG_CONFIG_HOME="$user_home/.config"', harness)
+        self.assertIn('XDG_DATA_HOME="$user_home/.local/share" "$@" </dev/null', harness)
         self.assertIn('mount --bind "$stage/isolation-home" "$user_home"', harness)
         self.assertNotIn("sudo -n -u", harness)
         self.assertNotIn("--no-sandbox", harness)
         self.assertIn("COMMA_LAN_BROWSER_SMOKE=untrusted", harness)
         self.assertIn("COMMA_LAN_BROWSER_SMOKE=trusted", harness)
+
+    def test_nss_enrollment_helper_survives_home_bind_mount_and_uses_physical_stage_path(self):
+        harness = (ROOT / "webrtc/lan-browser-smoke.sh").read_text(encoding="utf-8")
+        staged_helper = 'cp scripts/enroll_lan_browser_ca.sh "$stage/enroll_lan_browser_ca.sh"'
+        home_mount = 'mount --bind "$stage/isolation-home" "$user_home"'
+        invoke_helper = (
+            'bash "$stage/enroll_lan_browser_ca.sh" "$stage/isolation-home" '
+            '"$stage" "$stage/root.pem" "$uid" "$gid"'
+        )
+        self.assertIn(staged_helper, harness)
+        self.assertIn(home_mount, harness)
+        self.assertIn(invoke_helper, harness)
+        # The helper must be copied before HOME is over-mounted, then invoked
+        # from the still-visible stage and passed the physical in-stage home.
+        self.assertLess(harness.index(staged_helper), harness.index(home_mount))
+        self.assertLess(harness.index(home_mount), harness.index(invoke_helper))
+        self.assertNotIn('bash "$PWD/scripts/enroll_lan_browser_ca.sh"', harness)
 
     def test_private_browser_smoke_records_non_sensitive_subphases_in_job_summary(self):
         harness = (ROOT / "webrtc/lan-browser-smoke.sh").read_text(encoding="utf-8")
@@ -104,6 +123,15 @@ class WebRtcCiRepairTests(unittest.TestCase):
         self.assertEqual(positions, sorted(positions))
         self.assertIn("LAN_BROWSER_PHASE create disposable TLS identity", harness)
         self.assertIn("LAN_BROWSER_PHASE start sender and wait for HTTPS readiness", harness)
+        nss_receipt_pattern = r"^LAN_BROWSER_NSS_FAILURE [a-z_]+ ([a-z_]+|timeout|exit_[0-9]+)$"
+        self.assertIn(nss_receipt_pattern, workflow)
+        for label in (
+            "LAN_BROWSER_NSS_FAILURE preflight isolated_home",
+            "LAN_BROWSER_NSS_FAILURE preflight tool_missing",
+            "LAN_BROWSER_NSS_FAILURE certificate_import timeout",
+            "LAN_BROWSER_NSS_FAILURE certificate_import exit_7",
+        ):
+            self.assertRegex(label, nss_receipt_pattern)
         self.assertIn("grep -E '^LAN_BROWSER_PHASE [a-zA-Z0-9 -]+$", workflow)
         self.assertIn("name: lan-browser-phase-receipt", workflow)
         self.assertIn("path: ${{ runner.temp }}/lan-browser-receipt.txt", workflow)
