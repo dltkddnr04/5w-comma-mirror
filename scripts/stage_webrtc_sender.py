@@ -82,6 +82,8 @@ def stage(root, binary):
         target.chmod(0o755)
         (payload / f"{NAME}.service").write_text(UNIT, encoding="utf-8")
         (payload / MARKER).write_text(NAME + "\n", encoding="utf-8")
+        (payload / MARKER).chmod(0o644)
+        (payload / f"{NAME}.service").chmod(0o644)
         # mkdir reserves the destination without replacing even an empty directory.
         root.mkdir(mode=0o755)
         try:

@@ -7,6 +7,51 @@ python3 scripts/rehearse_webrtc_sender_transaction.py
 python3 -m unittest tests.test_sender_transaction_rehearsal tests.test_stage_webrtc_sender -v
 ```
 
-The rehearsal creates a sentinel-guarded temporary fake root and accepts no target path. It uses synthetic compatibility metadata and a non-executable fixture payload, then exercises initial staging, an update, recovery after interruption between payload and unit activation, a later successful update, and explicit rollback to the retained prior package. It checks the project-owned files and unit independently, preserves unrelated user files and a private-directory placeholder, and patches subprocess execution to fail if attempted. Its JSON result is always marked `offline-fake-root-only`, `synthetic-only`, and `release_eligible: false`.
+To exercise the same transaction with a locally built Linux ARM64 sender
+artifact, cross-build it and compare the digest with the artifact reviewed
+before running the rehearsal:
 
-This is a filesystem transaction rehearsal only. It does not establish AGNOS path, ownership, mount, rename durability, service-manager, boot, encoder, network, or ZoomPilot compatibility. It does not install or start a service and is not evidence of installation or hardware acceptance. A real deployment still needs read-only target compatibility evidence followed by a separately authorized parked-device acceptance and rollback.
+```sh
+(cd webrtc && GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -mod=readonly -trimpath \
+  -o /tmp/comma-mirror-rehearsal-binary ./cmd/mirror-integration)
+shasum -a 256 /tmp/comma-mirror-rehearsal-binary
+python3 scripts/rehearse_webrtc_sender_transaction.py \
+  --candidate-binary /tmp/comma-mirror-rehearsal-binary \
+  --expected-candidate-sha256 "$REVIEWED_SENDER_SHA256"
+```
+
+The artifact mode passes the binary through the existing WebRTC sender
+stager. Its Go metadata confirms the build identity, Linux ARM64 and
+CGO-disabled settings. The command reads this metadata without executing the
+binary. The approved SHA-256 is checked both before and after staging. The
+artifact replaces only the newer synthetic version in the temporary rehearsal.
+Without an artifact, both versions use non-executable fixtures.
+
+Each plan binds the approved package's bytes and file modes, the exact current
+ownership manifest, and synthetic platform prerequisites. The rehearsal
+explicitly approves that exact plan, then rechecks it before switching paths.
+It rejects unrelated pre-existing units or manifests, unapproved downgrades,
+changed package files, and unsafe filesystem objects. Exact replays are no-ops.
+
+The fake manager models stop, register, start and readiness. Tests cover
+interrupted updates before and after the commit boundary, failure of simulated
+readiness, retry, rollback to the verified previous snapshot, and removal.
+Recovery validates the backup before writing. Unexpected payload, unit,
+manifest or private changes block recovery and leave its journal in place for
+inspection. Removal cleans the fake managed installation and keeps the
+synthetic private placeholder inside the rehearsal workspace. Unrelated
+files and mode bits survive the transaction. The whole workspace is temporary.
+
+There is no target path, service account mutation, activation credential or
+system manager invocation. The report always uses `offline-fake-root-only`,
+`synthetic-only`, `hardware_acceptance: not-run`, and `release_eligible: false`.
+A simulated interruption tests recovery logic at known boundaries. It cannot
+establish durability under real AGNOS storage or power loss.
+
+For target acceptance, separately confirm the AGNOS service UID/GID and
+filesystem ownership, the installed manifest and mount behavior, staged
+binary/runtime compatibility, sender and capture readiness, boot and private
+LAN behavior, and actual rollback/removal without disturbing the existing
+installation. This rehearsal exercises only the WebRTC project-owned paths
+and its synthetic manifest. It does not migrate the installed JPEG preview
+or exercise a real service manager.
