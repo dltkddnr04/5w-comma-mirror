@@ -423,10 +423,12 @@ type Server struct {
 	gate             driverGate
 	mu               sync.Mutex
 	peers            map[uint64]*peerSession
+	pendingPeers     map[uint64]*peerSession
 	keyframeRequests map[keyframeKey]struct{}
 	pending          int
 	next             atomic.Uint64
 	closed           bool
+	mediaEnabled     bool
 }
 
 type keyframeKey struct {
@@ -446,9 +448,89 @@ func NewServer(broker *Broker) *Server {
 		broker = NewBroker()
 	}
 	return &Server{
-		broker: broker, peers: make(map[uint64]*peerSession),
+		broker: broker, peers: make(map[uint64]*peerSession), pendingPeers: make(map[uint64]*peerSession), mediaEnabled: true,
 		keyframeRequests: make(map[keyframeKey]struct{}),
 	}
+}
+
+// SetMediaEnabled controls only WebRTC media admission. Disabling closes all
+// current and negotiating viewer sessions; it does not change service, boot,
+// hardware-approval, pairing, or encoder state. NewServer defaults enabled to
+// preserve the existing service behavior until an operator explicitly toggles.
+func (s *Server) SetMediaEnabled(enabled bool) {
+	s.mu.Lock()
+	if s.closed || s.mediaEnabled == enabled {
+		s.mu.Unlock()
+		return
+	}
+	s.mediaEnabled = enabled
+	if !enabled {
+		clear(s.keyframeRequests)
+	}
+	sessions := make([]*peerSession, 0, len(s.peers)+len(s.pendingPeers))
+	if !enabled {
+		for _, session := range s.peers {
+			sessions = append(sessions, session)
+		}
+		for _, session := range s.pendingPeers {
+			sessions = append(sessions, session)
+		}
+	}
+	s.mu.Unlock()
+	for _, session := range sessions {
+		session.Close()
+	}
+}
+
+// CloseMediaPeers ends established and negotiating viewer sessions without
+// stopping the producer broker or listener lifecycle.
+func (s *Server) CloseMediaPeers() {
+	s.mu.Lock()
+	sessions := make([]*peerSession, 0, len(s.peers)+len(s.pendingPeers))
+	for _, session := range s.peers {
+		sessions = append(sessions, session)
+	}
+	for _, session := range s.pendingPeers {
+		sessions = append(sessions, session)
+	}
+	s.mu.Unlock()
+	for _, session := range sessions {
+		session.Close()
+	}
+}
+
+// CloseLANPeers is used when the authenticated LAN listener is revoked while
+// an independent loopback viewer remains available.
+func (s *Server) CloseLANPeers() {
+	s.mu.Lock()
+	sessions := make([]*peerSession, 0, len(s.peers)+len(s.pendingPeers))
+	for _, session := range s.peers {
+		if session.peerAddr.IsValid() && !session.peerAddr.IsLoopback() {
+			sessions = append(sessions, session)
+		}
+	}
+	for _, session := range s.pendingPeers {
+		if session.peerAddr.IsValid() && !session.peerAddr.IsLoopback() {
+			sessions = append(sessions, session)
+		}
+	}
+	s.mu.Unlock()
+	for _, session := range sessions {
+		session.Close()
+	}
+}
+
+// ActiveViewers reports established WebRTC sessions, not HTTP connections.
+func (s *Server) ActiveViewers() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.peers)
+}
+
+func (s *Server) MediaEnabled() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.closed && s.mediaEnabled
 }
 
 // TakeKeyframeRequests returns and clears the bounded canonical request set.
@@ -580,9 +662,9 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	if s.closed || len(s.peers)+s.pending >= MaxPeers {
+	if s.closed || !s.mediaEnabled || len(s.peers)+s.pending >= MaxPeers {
 		s.mu.Unlock()
-		http.Error(w, "peer limit reached", http.StatusServiceUnavailable)
+		http.Error(w, "media unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	s.pending++
@@ -595,7 +677,11 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 			s.mu.Unlock()
 		}
 	}()
-	peer, _ := netip.ParseAddrPort(r.RemoteAddr)
+	peer, peerErr := netip.ParseAddrPort(r.RemoteAddr)
+	if peerErr != nil {
+		http.Error(w, "invalid peer address", http.StatusForbidden)
+		return
+	}
 	pc, err := s.newPeerConnectionFor(peer.Addr())
 	if err != nil {
 		http.Error(w, "peer initialization failed", http.StatusInternalServerError)
@@ -607,7 +693,16 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 		copyGrant := *req.DriverGrant
 		grant = &copyGrant
 	}
-	session := &peerSession{id: id, server: s, pc: pc, feeds: make(map[string]*peerFeed), driverGrant: grant, closed: make(chan struct{})}
+	session := &peerSession{id: id, server: s, pc: pc, peerAddr: peer.Addr(), feeds: make(map[string]*peerFeed), driverGrant: grant, closed: make(chan struct{})}
+	s.mu.Lock()
+	if s.closed || !s.mediaEnabled {
+		s.mu.Unlock()
+		session.Close()
+		http.Error(w, "media unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	s.pendingPeers[id] = session
+	s.mu.Unlock()
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) { session.connectionStateChanged(state) })
 	prepared := make([]*peerFeed, 0, len(feeds))
 	cleanupPrepared := func() {
@@ -700,11 +795,12 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 			return errors.New("peer closed during negotiation")
 		default:
 		}
-		if s.closed || len(s.peers) >= MaxPeers {
+		if s.closed || !s.mediaEnabled || len(s.peers) >= MaxPeers {
 			return errors.New("peer limit reached")
 		}
 		s.pending--
 		reserved = false
+		delete(s.pendingPeers, id)
 		s.peers[id] = session
 		return nil
 	}
@@ -730,7 +826,7 @@ func (s *Server) newPeerConnection() (*webrtc.PeerConnection, error) {
 func (s *Server) newPeerConnectionFor(peer netip.Addr) (*webrtc.PeerConnection, error) {
 	engine := webrtc.SettingEngine{}
 	engine.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
-	if s.lan == nil {
+	if s.lan == nil || peer.IsLoopback() {
 		engine.SetIncludeLoopbackCandidate(true)
 		engine.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })
 	} else {
@@ -791,6 +887,7 @@ type peerSession struct {
 	id              uint64
 	server          *Server
 	pc              *webrtc.PeerConnection
+	peerAddr        netip.Addr
 	feeds           map[string]*peerFeed
 	driverGrant     *DriverGrant
 	closed          chan struct{}
@@ -1066,6 +1163,7 @@ func (p *peerSession) Close() {
 		_ = p.pc.Close()
 		p.server.mu.Lock()
 		delete(p.server.peers, p.id)
+		delete(p.server.pendingPeers, p.id)
 		p.server.mu.Unlock()
 	})
 }
@@ -1078,8 +1176,11 @@ func (s *Server) Close() {
 	}
 	s.closed = true
 	clear(s.keyframeRequests)
-	peers := make([]*peerSession, 0, len(s.peers))
+	peers := make([]*peerSession, 0, len(s.peers)+len(s.pendingPeers))
 	for _, p := range s.peers {
+		peers = append(peers, p)
+	}
+	for _, p := range s.pendingPeers {
 		peers = append(peers, p)
 	}
 	s.mu.Unlock()

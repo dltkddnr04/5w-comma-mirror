@@ -17,6 +17,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -30,9 +31,12 @@ type readinessState struct {
 	ready              bool
 	httpAddress        string
 	publisherAddress   string
+	interfaceName      string
+	bindAddress        string
 	publisherConnected bool
 	framesPublished    uint64
 	lastFrameAt        time.Time
+	frameTimes         []time.Time
 	lastError          string
 }
 
@@ -76,13 +80,33 @@ func (s *readinessState) setReady(ready bool) {
 	s.mu.Unlock()
 }
 
+func (s *readinessState) setLANBinding(interfaceName, bindAddress string) {
+	s.mu.Lock()
+	s.interfaceName = interfaceName
+	s.bindAddress = bindAddress
+	s.mu.Unlock()
+}
+
 func (s *readinessState) recordEnvelope(envelope webrtcmirror.SourceEnvelope) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.lastError = ""
 	if envelope.Kind == "idr" || envelope.Kind == "p" {
 		s.framesPublished++
-		s.lastFrameAt = time.Now()
+		now := time.Now()
+		s.lastFrameAt = now
+		s.frameTimes = append(s.frameTimes, now)
+		cutoff := now.Add(-10 * time.Second)
+		first := 0
+		for first < len(s.frameTimes) && s.frameTimes[first].Before(cutoff) {
+			first++
+		}
+		if first > 0 {
+			s.frameTimes = append([]time.Time(nil), s.frameTimes[first:]...)
+		}
+		if len(s.frameTimes) > 256 {
+			s.frameTimes = append([]time.Time(nil), s.frameTimes[len(s.frameTimes)-256:]...)
+		}
 	}
 }
 
@@ -90,19 +114,61 @@ func (s *readinessState) recordError(err error) {
 	if err == nil {
 		return
 	}
-	message := strings.TrimSpace(err.Error())
-	if len(message) > 256 {
-		message = message[:256]
-	}
+	message := sanitizedErrorCode(err)
 	s.mu.Lock()
 	s.lastError = message
 	s.mu.Unlock()
+}
+
+func sanitizedErrorCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	message := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(message, "media state"):
+		return "media_state_unavailable"
+	case strings.Contains(message, "driver feed"):
+		return "driver_feed_rejected"
+	case strings.Contains(message, "frame") || strings.Contains(message, "record") || strings.Contains(message, "cmip"):
+		return "publisher_input_rejected"
+	case strings.Contains(message, "listener") || strings.Contains(message, "accept"):
+		return "listener_unavailable"
+	default:
+		return "publisher_unavailable"
+	}
+}
+
+func (s *readinessState) miciSnapshot() miciObserved {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := miciObserved{
+		ready: s.ready, publisherConnected: s.publisherConnected,
+		interfaceName: s.interfaceName, bindAddress: s.bindAddress,
+		lastError: s.lastError,
+	}
+	if !s.lastFrameAt.IsZero() {
+		age := time.Since(s.lastFrameAt).Milliseconds()
+		if age < 0 {
+			age = 0
+		}
+		out.lastFrameAgeMS = &age
+	}
+	if len(s.frameTimes) >= 2 && !s.lastFrameAt.IsZero() && time.Since(s.lastFrameAt) <= 2*time.Second {
+		elapsed := s.frameTimes[len(s.frameTimes)-1].Sub(s.frameTimes[0]).Seconds()
+		if elapsed > 0 {
+			fps := float64(len(s.frameTimes)-1) / elapsed
+			out.receiveFPS = &fps
+		}
+	}
+	return out
 }
 
 type cmipPublisher struct {
 	broker      *webrtcmirror.Broker
 	state       *readinessState
 	performance *localPerformance
+	admission   *mediaAdmission
 	mu          sync.Mutex
 	active      net.Conn
 }
@@ -168,6 +234,11 @@ func (p *cmipPublisher) processConnection(conn net.Conn) {
 			p.state.recordError(errors.New("CMIP Driver feed is disabled in mirror integration"))
 			return
 		}
+		if p.admission != nil && !p.admission.Enabled() {
+			// Disabling Mici media admission drops ingress without stopping the
+			// approved service or changing its hardware authorization state.
+			continue
+		}
 		p.performance.observe(envelope)
 		if err = p.broker.PublishEnvelope(envelope); err != nil {
 			p.state.recordError(fmt.Errorf("CMIP record rejected: %w", err))
@@ -229,6 +300,7 @@ func main() {
 	publisherAddress := flag.String("publisher-listen", "127.0.0.1:8768", "numeric loopback TCP address for CMIP v3 publisher records")
 	lanConfigPath := flag.String("lan-config", "", "explicit JSON config enabling authenticated private-LAN HTTPS offers")
 	performancePath := flag.String("local-performance-log", "", "new private metadata log for loopback runs only")
+	miciSocketPath := flag.String("mici-socket", "", "optional owner-private Mici control socket (normally /data/5w-comma-mirror-webrtc/private/mici.sock)")
 	flag.Parse()
 	if *performancePath != "" && *lanConfigPath != "" {
 		log.Fatal("performance tracing is unavailable with LAN signaling")
@@ -258,6 +330,7 @@ func main() {
 	server := webrtcmirror.NewServer(broker)
 	var lan *webrtcmirror.LANSignaling
 	var lanDiscovery *webrtcmirror.LANDiscovery
+	var lanInterface, lanBindAddress string
 	if *lanConfigPath != "" {
 		configBytes, readErr := os.ReadFile(*lanConfigPath)
 		if readErr != nil || len(configBytes) > 16*1024 {
@@ -281,12 +354,14 @@ func main() {
 		if bindErr != nil || scopeErr != nil || certErr != nil || len(config.Token) != 32 {
 			log.Fatal("LAN config requires valid bind, private scope, certificate, and exactly 32-byte token")
 		}
-		lan, err = webrtcmirror.NewLANSignaling(broker, webrtcmirror.LANSignalingConfig{
+		lan, err = webrtcmirror.NewLANSignalingWithServer(broker, server, webrtcmirror.LANSignalingConfig{
 			Bind: bind, Scope: scope, Interface: config.Interface, Certificate: cert, TokenDigest: sha256.Sum256([]byte(config.Token)), BrowserViewer: config.BrowserViewer,
 		})
 		if err != nil {
 			log.Fatal(err)
 		}
+		lanInterface = config.Interface
+		lanBindAddress = bind.String()
 		lanDiscovery, err = webrtcmirror.NewLANDiscovery(webrtcmirror.LANSignalingConfig{
 			Bind: bind, Scope: scope, Interface: config.Interface,
 		})
@@ -295,8 +370,28 @@ func main() {
 			lanDiscovery = nil
 		}
 	}
-	state := &readinessState{ready: true, httpAddress: httpListener.Addr().String(), publisherAddress: publisherListener.Addr().String()}
-	publisher := &cmipPublisher{broker: broker, state: state, performance: performance}
+	state := &readinessState{ready: false, httpAddress: httpListener.Addr().String(), publisherAddress: publisherListener.Addr().String()}
+	initialMediaEnabled := *miciSocketPath == ""
+	mediaStatePath := ""
+	if *miciSocketPath != "" {
+		mediaStatePath = filepath.Join(filepath.Dir(*miciSocketPath), "mici.enabled")
+		loaded, stateErr := loadMediaEnabledState(mediaStatePath)
+		if stateErr != nil {
+			state.recordError(errors.New("media state unavailable; media admission starts disabled"))
+			initialMediaEnabled = false
+		} else {
+			initialMediaEnabled = loaded
+		}
+	}
+	admission := newMediaAdmission(server, state, initialMediaEnabled, mediaStatePath)
+	publisher := &cmipPublisher{broker: broker, state: state, performance: performance, admission: admission}
+	var mici *miciControlServer
+	if *miciSocketPath != "" {
+		mici, err = listenMICISocket(*miciSocketPath, admission)
+		if err != nil {
+			log.Fatal("Mici control socket unavailable: ", err)
+		}
+	}
 	httpServer := &http.Server{
 		Handler:           integrationHandler(server, broker, state),
 		ReadHeaderTimeout: 3 * time.Second,
@@ -306,6 +401,13 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if mici != nil {
+		go func() {
+			if serveErr := mici.Serve(ctx.Done()); serveErr != nil {
+				state.recordError(fmt.Errorf("Mici control listener stopped: %w", serveErr))
+			}
+		}()
+	}
 	publisherDone := make(chan error, 1)
 	go func() {
 		publisherErr := publisher.serve(ctx, publisherListener)
@@ -317,9 +419,10 @@ func main() {
 	}()
 	if lan != nil {
 		go func() {
-			if serveErr := lan.ListenAndServe(ctx); serveErr != nil {
+			if serveErr := lan.ListenAndServeReady(ctx, func() { state.setLANBinding(lanInterface, lanBindAddress) }); serveErr != nil {
 				log.Printf("LAN signaling stopped: %v", serveErr)
 			}
+			state.setLANBinding("", "")
 		}()
 	}
 	if lanDiscovery != nil {
@@ -336,6 +439,7 @@ func main() {
 		_ = httpServer.Shutdown(shutdownCtx)
 		server.Close()
 	}()
+	state.setReady(true)
 	readyLine, _ := json.Marshal(struct {
 		Event            string `json:"event"`
 		Ready            bool   `json:"ready"`
@@ -348,6 +452,9 @@ func main() {
 	stop()
 	_ = publisherListener.Close()
 	server.Close()
+	if mici != nil {
+		_ = mici.Close()
+	}
 	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 		log.Printf("viewer HTTP server stopped: %v", serveErr)
 	}

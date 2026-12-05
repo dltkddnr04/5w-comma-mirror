@@ -59,8 +59,18 @@ func NewLANSignaling(broker *Broker, cfg LANSignalingConfig) (*LANSignaling, err
 		return nil, errors.New("LAN signaling requires the capture broker")
 	}
 	server := NewServer(broker)
+	return NewLANSignalingWithServer(broker, server, cfg)
+}
+
+// NewLANSignalingWithServer attaches the authenticated LAN handler to an
+// existing server so local media-admission controls apply to both LAN and
+// loopback sessions. The supplied server remains owned by its caller.
+func NewLANSignalingWithServer(broker *Broker, server *Server, cfg LANSignalingConfig) (*LANSignaling, error) {
+	if broker == nil || server == nil || server.broker != broker {
+		return nil, errors.New("LAN signaling requires the shared capture server")
+	}
 	server.lan = &lanICEPolicy{bind: cfg.Bind.Addr(), scope: cfg.Scope, interfaceName: cfg.Interface}
-	gate, err := NewLANOfferGate(cfg.Bind, cfg.Scope, cfg.TokenDigest, http.HandlerFunc(server.handleOffer), server.Close)
+	gate, err := NewLANOfferGate(cfg.Bind, cfg.Scope, cfg.TokenDigest, http.HandlerFunc(server.handleOffer), server.CloseLANPeers)
 	if err != nil {
 		return nil, err
 	}
@@ -82,6 +92,12 @@ func NewLANSignaling(broker *Broker, cfg LANSignalingConfig) (*LANSignaling, err
 func (s *LANSignaling) Revoke() { s.gate.Revoke() }
 
 func (s *LANSignaling) ListenAndServe(ctx context.Context) error {
+	return s.ListenAndServeReady(ctx, nil)
+}
+
+// ListenAndServeReady is identical to ListenAndServe and invokes ready only
+// after the selected interface is valid and the configured socket is bound.
+func (s *LANSignaling) ListenAndServeReady(ctx context.Context, ready func()) error {
 	defer s.Revoke()
 	if err := scopeAssignedToInterface(s.cfg); err != nil {
 		return err
@@ -91,6 +107,9 @@ func (s *LANSignaling) ListenAndServe(ctx context.Context) error {
 		return err
 	}
 	defer ln.Close()
+	if ready != nil {
+		ready()
+	}
 	srv := &http.Server{
 		Handler:           s.gate,
 		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{s.cfg.Certificate}},

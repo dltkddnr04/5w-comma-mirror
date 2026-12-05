@@ -913,15 +913,27 @@ def _installed_capture_hook_matches(openpilot_root: Path) -> bool:
                 if current.is_symlink():
                     return False
         renderer = root / install_capture.RENDERER_RELATIVE
-        if renderer.is_symlink() or not renderer.is_file():
+        settings = root / install_capture.SETTINGS_RELATIVE
+        if (renderer.is_symlink() or not renderer.is_file()
+                or settings.is_symlink() or not settings.is_file()):
             return False
         source = renderer.read_bytes()
+        settings_source = settings.read_bytes()
         call, hook_import = install_capture.CALL.encode(), install_capture.IMPORT.encode()
         if source.count(call) != 1 or source.count(hook_import) != 1:
             return False
         pristine = source.replace(call, b"", 1).replace(hook_import, b"", 1)
         if (install_capture.blob_sha(pristine) != install_capture.UPSTREAM_BLOB
                 or source != install_capture.modified_source(pristine)):
+            return False
+        settings_text = settings_source.decode("utf-8")
+        if (settings_text.count(install_capture.SETTINGS_TILE) != 1
+                or settings_text.count(install_capture.SETTINGS_IMPORT) != 1):
+            return False
+        pristine_settings = settings_text.replace(install_capture.SETTINGS_TILE, "\n", 1).replace(
+            install_capture.SETTINGS_IMPORT, "", 1).encode("utf-8")
+        if (install_capture.blob_sha(pristine_settings) != install_capture.SETTINGS_UPSTREAM_BLOB
+                or settings_source != install_capture.modified_settings_source(pristine_settings)):
             return False
         for relative, expected_source in install_capture.managed_helpers():
             target = root / relative

@@ -15,7 +15,8 @@ from comma.media_contract import ClockDomain, PRIMARY, SECONDARY
 from comma.media_ipc_v3 import EncodedEnvelope
 from zoompilot.feed_coordinator import FeedCoordinator, MediaInput, RawLayout, SourceFormat
 from zoompilot.feed_dispatcher import (FeedDispatcher, LocalFrameTrace, SyntheticRoadClient, SyntheticUiReader,
-                                       _ActiveFeed, _parse_args, _parse_keyframe_requests, main as dispatcher_main,
+                                       MirrorIntegrationProcess, _ActiveFeed, _parse_args, _parse_keyframe_requests,
+                                       main as dispatcher_main,
                                        pack_nv12, secondary_size)
 from zoompilot.road_source import VisionIpcRoadSource
 from zoompilot.ffmpeg_backend import FFmpegBackendError, _EncodedOutput
@@ -197,6 +198,14 @@ class KeyframeFeedbackTests(unittest.TestCase):
 
 
 class FeedDispatcherTests(unittest.TestCase):
+    def test_installed_mici_control_socket_reaches_go_child_command(self):
+        socket_path = Path("/data/5w-comma-mirror-webrtc/private/mici.sock")
+        process = MirrorIntegrationProcess(go_binary="/sender/mirror-integration",
+                                           workdir="/sender", mici_socket=socket_path)
+        command = process.command()
+        index = command.index("--mici-socket")
+        self.assertEqual(command[index + 1], str(socket_path))
+
     def setUp(self):
         FakePersistentSession.instances = []
         FakePersistentSession.fail_width = None

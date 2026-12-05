@@ -31,6 +31,8 @@ SUPPORT_FILES = (
     "zoompilot/install_capture.py",
     "zoompilot/lan_supervisor.py",
     "zoompilot/ui_source.py",
+    "zoompilot/mici_control.py",
+    "zoompilot/mici_panel.py",
 )
 REQUIRED_MODES = {name: (0o755 if name == "install.sh" else 0o644)
                   for name in SUPPORT_FILES}

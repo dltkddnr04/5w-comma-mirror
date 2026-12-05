@@ -116,7 +116,19 @@ sudo ./install.sh install '<bundle SHA-256>' \
 ```
 
 The capture hook has its own dry-run and approval digest. It changes only the
-exact pinned renderer blob and the three matching helper paths. The command
+exact pinned renderer and MICI Settings blobs and the matching owned helper
+paths. The Settings patch adds one native `Comma Mirror` tile and is skipped if
+its optional panel import fails; stock Settings remains available. Install,
+update, removal, and transaction rollback share the exact-hook transaction.
+The explicitly approved `parked-run` transaction applies the exact panel and
+capture patch as part of sender deployment and restores both on a failed
+deployment; the separate hook commands below are for standalone maintenance.
+The panel communicates with the already-running sender through the same-user
+private `mici.sock`; it cannot start the service or change approval, boot, or
+encoder policy. It shows sender-reported applied state and measured receive
+metrics only (`--` when unavailable). PIN pairing and enrolled-device
+management are not exposed until an authenticated sender protocol exists.
+The command
 rechecks the target evidence and running AGNOS identity; repeating an install
 on the already-correct hook is a no-op:
 
@@ -314,8 +326,8 @@ python3 scripts/install_webrtc_sender.py activate \
   --approve-plan-sha256 '<exact activation plan SHA-256>'
 ```
 
-Activation checks `/data/openpilot` for the pinned renderer hook and exact
-installed helper bytes before writing the approval marker. The updated hook
+Activation checks `/data/openpilot` for the pinned renderer and MICI Settings
+patches and exact installed helper bytes before writing the approval marker. The updated hook
 reads that mode-0600 marker once when the UI process imports it and then sends
 owned RGBA frames only to the fixed `/data/5w-comma-mirror-webrtc/private/ui.sock`.
 It does not use the sender's network endpoint, alter ZoomPilot's systemd

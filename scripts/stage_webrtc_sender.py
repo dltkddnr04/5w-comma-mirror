@@ -29,6 +29,7 @@ SOURCES = (
     "zoompilot/lan_supervisor.py",
     "zoompilot/feed_coordinator.py", "zoompilot/passive_encoded.py",
     "zoompilot/road_source.py", "zoompilot/ui_source.py", "zoompilot/driver_source.py",
+    "zoompilot/mici_control.py", "zoompilot/mici_panel.py",
 )
 UNIT = f"""[Unit]
 Description=Comma Mirror opt-in WebRTC sender
@@ -45,7 +46,7 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 NoNewPrivileges=true
 Restart=no
 TimeoutStopSec=15s
-ExecStart=/usr/local/venv/bin/python -m zoompilot.feed_dispatcher --go-binary {DEVICE_PATH}/bin/mirror-integration --go-workdir {DEVICE_PATH} --ui-socket {DEVICE_PATH}/private/ui.sock --lan-config {DEVICE_PATH}/private/lan.json --approval-marker {DEVICE_PATH}/private/approved --encoder-backend native-v4l2 --encoder-binary {DEVICE_PATH}/{ENCODER_PATH}
+ExecStart=/usr/local/venv/bin/python -m zoompilot.feed_dispatcher --go-binary {DEVICE_PATH}/bin/mirror-integration --go-workdir {DEVICE_PATH} --ui-socket {DEVICE_PATH}/private/ui.sock --mici-socket {DEVICE_PATH}/private/mici.sock --lan-config {DEVICE_PATH}/private/lan.json --approval-marker {DEVICE_PATH}/private/approved --encoder-backend native-v4l2 --encoder-binary {DEVICE_PATH}/{ENCODER_PATH}
 """
 
 

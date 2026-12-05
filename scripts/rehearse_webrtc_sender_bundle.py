@@ -82,17 +82,26 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
         openpilot_root = fake_root / "openpilot"
         renderer = openpilot_root / install_capture.RENDERER_RELATIVE
         renderer.parent.mkdir(parents=True)
+        settings = openpilot_root / install_capture.SETTINGS_RELATIVE
+        settings.parent.mkdir(parents=True, exist_ok=True)
         pristine_renderer = ("import raylib_nb as rl\n"
                              "class Gui:\n  def draw(self):\n"
                              "        rl.end_drawing()\n").encode("utf-8")
+        pristine_settings = ("from openpilot.common.params import Params\n"
+                             "from openpilot.system.ui.lib.application import gui_app, FontWeight\n"
+                             "self._scroller.add_widgets([\n"
+                             "      developer_btn,\n    ])\n").encode("utf-8")
         renderer.write_bytes(pristine_renderer)
+        settings.write_bytes(pristine_settings)
         synthetic_renderer_sha = install_capture.blob_sha(pristine_renderer)
+        synthetic_settings_sha = install_capture.blob_sha(pristine_settings)
         hook_plan_bindings = {
             "display_root": "/data/openpilot",
             "bundle_manifest_sha256": expected_bundle_sha256,
             "target_evidence_sha256": evidence_sha,
         }
-        with patch.object(install_capture, "UPSTREAM_BLOB", synthetic_renderer_sha):
+        with patch.object(install_capture, "UPSTREAM_BLOB", synthetic_renderer_sha), \
+                patch.object(install_capture, "SETTINGS_UPSTREAM_BLOB", synthetic_settings_sha):
             hook_plan, hook_plan_sha = hook_transaction.make_plan(
                 openpilot_root, "install", **hook_plan_bindings)
             if hook_plan["operation"] != "install-exact-pinned-hook":
@@ -111,7 +120,8 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
             # Exercise the exact installed-file/helper check, mapping the fixed
             # target path to this synthetic fixture. Only the renderer source hash
             # is substituted; production CLI never accepts synthetic evidence.
-            with patch.object(install_capture, "UPSTREAM_BLOB", synthetic_renderer_sha):
+            with patch.object(install_capture, "UPSTREAM_BLOB", synthetic_renderer_sha), \
+                    patch.object(install_capture, "SETTINGS_UPSTREAM_BLOB", synthetic_settings_sha):
                 return installer._installed_capture_hook_matches(openpilot_root)
 
         data = fake_root / "data"
@@ -201,7 +211,8 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
             raise ValueError("unowned state changed during fake lifecycle")
         if not sentinel.is_file() or not fake_root.is_relative_to(Path(temporary).resolve()):
             raise ValueError("rehearsal escaped its fake root")
-        with patch.object(install_capture, "UPSTREAM_BLOB", synthetic_renderer_sha):
+        with patch.object(install_capture, "UPSTREAM_BLOB", synthetic_renderer_sha), \
+                patch.object(install_capture, "SETTINGS_UPSTREAM_BLOB", synthetic_settings_sha):
             hook_remove_plan, hook_remove_sha = hook_transaction.make_plan(
                 openpilot_root, "remove", **hook_plan_bindings)
             if hook_remove_plan["operation"] != "remove-exact-pinned-hook":
@@ -209,7 +220,8 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
             with redirect_stdout(io.StringIO()):
                 hook_remove_result = hook_transaction.apply(
                     openpilot_root, "remove", hook_remove_sha, **hook_plan_bindings)
-            if hook_remove_result != "absent" or renderer.read_bytes() != pristine_renderer:
+            if (hook_remove_result != "absent" or renderer.read_bytes() != pristine_renderer
+                    or settings.read_bytes() != pristine_settings):
                 raise ValueError("pinned hook rollback did not restore the exact source fixture")
 
         def fresh_renderer(root):
@@ -217,13 +229,17 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
             path = root / install_capture.RENDERER_RELATIVE
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(pristine_renderer)
+            settings_path = root / install_capture.SETTINGS_RELATIVE
+            settings_path.parent.mkdir(parents=True, exist_ok=True)
+            settings_path.write_bytes(pristine_settings)
             return path
 
         def new_flow_app(root, boundary, hook_root):
             fs = installer.SafeRoot(root)
 
             def capture_check(_ignored_target_path):
-                with patch.object(install_capture, "UPSTREAM_BLOB", synthetic_renderer_sha):
+                with patch.object(install_capture, "UPSTREAM_BLOB", synthetic_renderer_sha), \
+                        patch.object(install_capture, "SETTINGS_UPSTREAM_BLOB", synthetic_settings_sha):
                     return installer._installed_capture_hook_matches(hook_root)
 
             return fs, installer.SenderInstaller(
@@ -245,6 +261,7 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
         parked_fs, parked_app = new_flow_app(parked_data, parked_boundary, parked_renderer_root)
         try:
             with patch.object(install_capture, "UPSTREAM_BLOB", synthetic_renderer_sha), \
+                    patch.object(install_capture, "SETTINGS_UPSTREAM_BLOB", synthetic_settings_sha), \
                     redirect_stdout(io.StringIO()):
                 try:
                     parked_flow.run_deploy(
@@ -297,6 +314,7 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
             failed_flow_data, failed_flow_boundary, failed_renderer_root)
         try:
             with patch.object(install_capture, "UPSTREAM_BLOB", synthetic_renderer_sha), \
+                    patch.object(install_capture, "SETTINGS_UPSTREAM_BLOB", synthetic_settings_sha), \
                     redirect_stdout(io.StringIO()):
                 _flow_plan, flow_approval, _ = parked_flow.plan_deploy(
                     failed_flow_app, bundle_root, expected_bundle_sha256, evidence, evidence_sha,
@@ -325,7 +343,8 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
             altered["token"] = "f" * 32
             enrollment_config_path.write_bytes(_canonical(altered))
             try:
-                with patch.object(install_capture, "UPSTREAM_BLOB", synthetic_renderer_sha):
+                with patch.object(install_capture, "UPSTREAM_BLOB", synthetic_renderer_sha), \
+                        patch.object(install_capture, "SETTINGS_UPSTREAM_BLOB", synthetic_settings_sha):
                     try:
                         parked_flow.plan_deploy(
                             failed_flow_app, bundle_root, expected_bundle_sha256, evidence, evidence_sha,
@@ -340,7 +359,8 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
             finally:
                 enrollment_config_path.write_bytes(original_enrollment_config)
                 enrollment_config_path.chmod(0o600)
-            with patch.object(install_capture, "UPSTREAM_BLOB", synthetic_renderer_sha):
+            with patch.object(install_capture, "UPSTREAM_BLOB", synthetic_renderer_sha), \
+                    patch.object(install_capture, "SETTINGS_UPSTREAM_BLOB", synthetic_settings_sha):
                 retry_plan, retry_sha, _ = parked_flow.plan_deploy(
                     failed_flow_app, bundle_root, expected_bundle_sha256, evidence, evidence_sha,
                     version_code + 1, failed_enrollment, **lan_options)
@@ -349,6 +369,7 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
                 raise ValueError("readiness rollback did not produce an exact enrollment-preserving retry plan")
             failed_flow_boundary.fail_at = None
             with patch.object(install_capture, "UPSTREAM_BLOB", synthetic_renderer_sha), \
+                    patch.object(install_capture, "SETTINGS_UPSTREAM_BLOB", synthetic_settings_sha), \
                     redirect_stdout(io.StringIO()):
                 retry_result = parked_flow.run_deploy(
                     failed_flow_app, bundle_root, expected_bundle_sha256, evidence, evidence_sha,

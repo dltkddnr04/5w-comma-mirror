@@ -46,6 +46,7 @@ class SenderStageTest(unittest.TestCase):
             self.assertIn("/private/lan.json", unit)
             self.assertIn("User=comma", unit)
             self.assertIn("--lan-config", unit)
+            self.assertIn("--mici-socket /data/5w-comma-mirror-webrtc/private/mici.sock", unit)
             self.assertIn("--approval-marker", unit)
             self.assertIn("Restart=no", unit)
             self.assertIn("TimeoutStopSec=15s", unit)

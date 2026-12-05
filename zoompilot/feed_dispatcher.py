@@ -277,6 +277,7 @@ class MirrorIntegrationProcess:
         publisher_listen: str = DEFAULT_PUBLISHER_LISTEN,
         ready_timeout_seconds: float = 30.0,
         lan_config: Path | None = None,
+        mici_socket: Path | None = None,
         performance_log: Path | None = None,
         popen=subprocess.Popen,
     ) -> None:
@@ -286,6 +287,7 @@ class MirrorIntegrationProcess:
         self.workdir = Path(workdir)
         self.ready_timeout_seconds = ready_timeout_seconds
         self.lan_config = lan_config
+        self.mici_socket = mici_socket
         self.performance_log = performance_log
         self._popen = popen
         self.process: subprocess.Popen | None = None
@@ -301,6 +303,7 @@ class MirrorIntegrationProcess:
             _format_address(self.http_address),
             "--publisher-listen",
             _format_address(self.requested_publisher_address),
+            *( ["--mici-socket", str(self.mici_socket)] if self.mici_socket is not None else []),
             *(["--local-performance-log", str(self.performance_log)] if self.performance_log is not None else []),
             *(["--lan-config", str(self.lan_config)] if self.lan_config is not None else []),
         ]
@@ -1041,6 +1044,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--http-listen", default=DEFAULT_HTTP_LISTEN)
     parser.add_argument("--publisher-listen", default=DEFAULT_PUBLISHER_LISTEN)
     parser.add_argument("--ui-socket", default=os.environ.get("ZOOMPILOT_RAW_UI_IPC_SOCKET", DEFAULT_UI_SOCKET))
+    parser.add_argument("--mici-socket", type=Path, default=None,
+                        help="private same-user control socket for an already approved Sender")
     parser.add_argument("--encoder-backend", choices=("native-v4l2", "ffmpeg-synthetic"),
                         default=None)
     parser.add_argument("--encoder-binary", type=Path,
@@ -1118,6 +1123,7 @@ def _run_generation(args, stop, enrollment, performance=None):
         publisher_listen=args.publisher_listen,
         ready_timeout_seconds=args.ready_timeout,
         lan_config=enrollment.config if enrollment is not None else None,
+        mici_socket=args.mici_socket,
         performance_log=performance.directory / "bridge.jsonl" if performance is not None else None,
     )
     publisher = None

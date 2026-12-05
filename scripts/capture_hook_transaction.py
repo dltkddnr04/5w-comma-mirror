@@ -48,6 +48,7 @@ def _inspect(root: Path) -> tuple[str, dict]:
     if root.is_symlink() or not root.is_dir():
         raise sender.InstallError("ZoomPilot checkout root is missing or unsafe")
     renderer = _read(root, install_capture.RENDERER_RELATIVE)
+    settings = _read(root, install_capture.SETTINGS_RELATIVE)
     helpers = {}
     for relative, expected_source in install_capture.managed_helpers():
         target = root / relative
@@ -59,10 +60,15 @@ def _inspect(root: Path) -> tuple[str, dict]:
             helpers[relative.as_posix()] = None
 
     call, hook_import = install_capture.CALL.encode(), install_capture.IMPORT.encode()
-    if call not in renderer and hook_import not in renderer and not any(helpers.values()):
-        if install_capture.blob_sha(renderer) != install_capture.UPSTREAM_BLOB:
-            raise sender.InstallError("renderer is not the exact pinned upstream source")
-        return "absent", {"renderer_sha256": _sha(renderer), "helpers": helpers}
+    panel_tile = install_capture.SETTINGS_TILE.encode()
+    panel_import = install_capture.SETTINGS_IMPORT.encode()
+    if (call not in renderer and hook_import not in renderer
+            and panel_tile not in settings and panel_import not in settings
+            and not any(helpers.values())):
+        if (install_capture.blob_sha(renderer) != install_capture.UPSTREAM_BLOB
+                or install_capture.blob_sha(settings) != install_capture.SETTINGS_UPSTREAM_BLOB):
+            raise sender.InstallError("renderer or MICI Settings is not the exact pinned upstream source")
+        return "absent", {"renderer_sha256": _sha(renderer), "settings_sha256": _sha(settings), "helpers": helpers}
 
     if renderer.count(call) != 1 or renderer.count(hook_import) != 1:
         raise sender.InstallError("renderer has a partial or duplicate capture hook")
@@ -70,24 +76,41 @@ def _inspect(root: Path) -> tuple[str, dict]:
     if (install_capture.blob_sha(pristine) != install_capture.UPSTREAM_BLOB
             or renderer != install_capture.modified_source(pristine)):
         raise sender.InstallError("renderer hook differs from the exact pinned patch")
+    settings_text = settings.decode("utf-8")
+    if settings_text.count(install_capture.SETTINGS_TILE) != 1 or settings_text.count(install_capture.SETTINGS_IMPORT) != 1:
+        raise sender.InstallError("MICI Settings panel patch is missing or differs from the pinned patch")
+    pristine_settings = settings_text.replace(install_capture.SETTINGS_TILE, "\n", 1).replace(
+        install_capture.SETTINGS_IMPORT, "", 1).encode("utf-8")
+    if (install_capture.blob_sha(pristine_settings) != install_capture.SETTINGS_UPSTREAM_BLOB
+            or settings != install_capture.modified_settings_source(pristine_settings)):
+        raise sender.InstallError("MICI Settings patch differs from the exact pinned patch")
     expected_helpers = {relative.as_posix(): data for relative, data in install_capture.managed_helpers()}
     for name, expected_source in expected_helpers.items():
         target = root / name
         if not target.is_file() or target.is_symlink() or _read(root, Path(name)) != expected_source.read_bytes():
             raise sender.InstallError(f"capture helper is missing or changed: {name}")
-    return "installed", {"renderer_sha256": _sha(renderer), "helpers": helpers}
+    return "installed", {"renderer_sha256": _sha(renderer), "settings_sha256": _sha(settings), "helpers": helpers}
 
 
-def _rollback_partial_remove(root: Path, renderer_before: bytes, helper_snapshots: list[tuple[Path, bytes, os.stat_result]]) -> None:
+def _rollback_partial_remove(root: Path, renderer_before: bytes, settings_before: bytes,
+                              helper_snapshots: list[tuple[Path, bytes, os.stat_result]]) -> None:
     """Restore the exact installed hook only while every observed path is known."""
     renderer = root / install_capture.RENDERER_RELATIVE
+    settings = root / install_capture.SETTINGS_RELATIVE
     pristine = renderer_before.replace(install_capture.CALL.encode(), b"", 1).replace(
         install_capture.IMPORT.encode(), b"", 1)
     if renderer.is_symlink() or not renderer.is_file():
         raise sender.InstallError("cannot safely restore capture hook after removal failure")
     current_renderer = renderer.read_bytes()
+    if settings.is_symlink() or not settings.is_file():
+        raise sender.InstallError("cannot safely restore MICI Settings after removal failure")
+    current_settings = settings.read_bytes()
     if current_renderer not in (renderer_before, pristine):
         raise sender.InstallError("renderer changed during failed hook removal; left for review")
+    pristine_settings = settings_before.replace(install_capture.SETTINGS_TILE.encode(), b"\n", 1).replace(
+        install_capture.SETTINGS_IMPORT.encode(), b"", 1)
+    if current_settings not in (settings_before, pristine_settings):
+        raise sender.InstallError("MICI Settings changed during failed hook removal; left for review")
 
     for path, expected, original in helper_snapshots:
         if path.is_symlink():
@@ -114,6 +137,8 @@ def _rollback_partial_remove(root: Path, renderer_before: bytes, helper_snapshot
             os.close(fd)
     if current_renderer == pristine:
         install_capture.replace_if_unchanged(renderer, pristine, renderer_before)
+    if current_settings == pristine_settings:
+        install_capture.replace_if_unchanged(settings, pristine_settings, settings_before)
     state, _ = _inspect(root)
     if state != "installed":
         raise sender.InstallError("capture hook removal failed and exact prior state could not be restored")
@@ -135,6 +160,7 @@ def make_plan(root: Path, action: str, *, display_root: str = "/data/openpilot",
         "schema": 1, "product": sender.PRODUCT, "operation": operation,
         "root": display_root, "zoompilot_commit": install_capture.UPSTREAM_COMMIT,
         "renderer": install_capture.RENDERER_RELATIVE.as_posix(),
+        "settings": install_capture.SETTINGS_RELATIVE.as_posix(),
         "bundle_manifest_sha256": bundle_manifest_sha256,
         "target_evidence_sha256": target_evidence_sha256,
         "state": state, **observed,
@@ -155,7 +181,9 @@ def apply(root: Path, action: str, approved_plan_sha256: str, *, display_root: s
         install_capture.install(Path(root))
     else:
         renderer = Path(root) / install_capture.RENDERER_RELATIVE
+        settings = Path(root) / install_capture.SETTINGS_RELATIVE
         renderer_before = _read(Path(root), install_capture.RENDERER_RELATIVE)
+        settings_before = _read(Path(root), install_capture.SETTINGS_RELATIVE)
         helper_snapshots = []
         for relative, _expected_source in install_capture.managed_helpers():
             path = Path(root) / relative
@@ -165,7 +193,7 @@ def apply(root: Path, action: str, approved_plan_sha256: str, *, display_root: s
             install_capture.uninstall(Path(root))
         except Exception as exc:
             try:
-                _rollback_partial_remove(Path(root), renderer_before, helper_snapshots)
+                _rollback_partial_remove(Path(root), renderer_before, settings_before, helper_snapshots)
             except Exception as rollback_exc:
                 raise sender.InstallError(
                     f"capture hook removal failed; rollback also refused: {rollback_exc}") from exc
@@ -207,6 +235,7 @@ def _cli(argv=None) -> int:
                                    target_evidence_sha256=evidence_sha)
         if args.action == "status":
             print(json.dumps({"state": plan["state"], "renderer_sha256": plan["renderer_sha256"],
+                              "settings_sha256": plan["settings_sha256"],
                               "zoompilot_commit": plan["zoompilot_commit"]}, sort_keys=True))
         elif mutating:
             result = apply(root, operation, args.approve_plan_sha256,

@@ -1,0 +1,384 @@
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+)
+
+type testMICICtl struct {
+	mu      sync.Mutex
+	enabled bool
+	status  miciStatus
+	sets    int
+}
+
+func (c *testMICICtl) Enabled() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.enabled }
+func (c *testMICICtl) SetEnabled(enabled bool) error {
+	c.mu.Lock()
+	c.enabled = enabled
+	c.sets++
+	c.mu.Unlock()
+	return nil
+}
+func (c *testMICICtl) Status() miciStatus {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := c.status
+	s.Enabled = c.enabled
+	s.Schema = miciSchema
+	s.OK = true
+	return s
+}
+
+func startMICITestServer(t *testing.T) (*miciControlServer, *testMICICtl) {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "mci-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctl := &testMICICtl{enabled: true, status: miciStatus{ServiceReady: true, PublisherConnected: true, ActiveViewers: 2, Interface: "wlan0", BindAddress: "192.168.0.92:8769"}}
+	socket := filepath.Join(dir, "mici.sock")
+	server, err := listenMICISocket(socket, ctl)
+	if errors.Is(err, syscall.EPERM) || strings.Contains(strings.ToLower(fmt.Sprint(err)), "operation not permitted") {
+		t.Skip("sandbox denies AF_UNIX bind; Linux CI runs this socket test")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+	return server, ctl
+}
+
+func miciExchange(t *testing.T, path, request string) miciStatus {
+	t.Helper()
+	conn, err := net.DialTimeout("unix", path, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(time.Second))
+	if _, err := conn.Write([]byte(request + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(conn).ReadBytes('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	var response miciStatus
+	if err := json.Unmarshal(line, &response); err != nil {
+		t.Fatal(err)
+	}
+	return response
+}
+
+func TestMICIStatusTogglePeerCredentialsAndSocketMode(t *testing.T) {
+	server, controller := startMICITestServer(t)
+	info, err := os.Lstat(server.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 || !ownedByUID(info, os.Geteuid()) {
+		t.Fatalf("unsafe socket mode/owner: %v", info.Mode())
+	}
+	if uid, err := peerUIDForTest(server.path); err != nil || uid != uint32(os.Geteuid()) {
+		t.Fatalf("SO_PEERCRED uid=%d err=%v", uid, err)
+	}
+	done := make(chan struct{})
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- server.Serve(done) }()
+	status := miciExchange(t, server.path, `{"schema":1,"action":"status"}`)
+	if !status.OK || !status.Enabled || !status.ServiceReady || !status.PublisherConnected || status.ActiveViewers != 2 || status.Interface != "wlan0" || status.BindAddress != "192.168.0.92:8769" || status.ReceiveFPS != nil || status.LastFrameAgeMS != nil {
+		t.Fatalf("unexpected bounded status: %+v", status)
+	}
+	status = miciExchange(t, server.path, `{"schema":1,"action":"set_enabled","enabled":false}`)
+	if !status.OK || status.Enabled || controller.Enabled() {
+		t.Fatalf("toggle failed: %+v", status)
+	}
+	controller.mu.Lock()
+	sets := controller.sets
+	controller.mu.Unlock()
+	if sets != 1 {
+		t.Fatalf("set calls=%d, want 1", sets)
+	}
+	conn, err := net.DialTimeout("unix", server.path, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(time.Second))
+	start := time.Now()
+	line, err := bufio.NewReader(conn).ReadBytes('\n')
+	_ = conn.Close()
+	if err != nil {
+		t.Fatalf("idle client did not get bounded rejection: %v", err)
+	}
+	var timeoutResponse miciStatus
+	if err := json.Unmarshal(line, &timeoutResponse); err != nil || timeoutResponse.OK || time.Since(start) > time.Second {
+		t.Fatalf("idle request was not bounded/rejected: response=%+v elapsed=%v err=%v", timeoutResponse, time.Since(start), err)
+	}
+	close(done)
+	select {
+	case err := <-serveDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("serve did not stop")
+	}
+	if _, err := os.Lstat(server.path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("owned socket not removed on close: %v", err)
+	}
+}
+
+func peerUIDForTest(path string) (uint32, error) {
+	conn, err := net.DialTimeout("unix", path, time.Second)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	unixConn, ok := conn.(*net.UnixConn)
+	if !ok {
+		return 0, errors.New("not a unix connection")
+	}
+	return peerUID(unixConn)
+}
+
+func TestMICIRejectsWrongPeerUIDAndMalformedOrOversizedRequests(t *testing.T) {
+	server, _ := startMICITestServer(t)
+	server.peerUID = func(*net.UnixConn) (uint32, error) { return uint32(os.Geteuid() + 1), nil }
+	done := make(chan struct{})
+	go func() { _ = server.Serve(done) }()
+	response := miciExchange(t, server.path, `{"schema":1,"action":"status"}`)
+	if response.OK || response.LastError != "request_rejected" {
+		t.Fatalf("wrong UID was not rejected: %+v", response)
+	}
+	close(done)
+	_ = server.Close()
+
+	server, controller := startMICITestServer(t)
+	serveDone := make(chan error, 1)
+	done = make(chan struct{})
+	go func() { serveDone <- server.Serve(done) }()
+	bad := []string{
+		`{"schema":2,"action":"status"}`,
+		`{"schema":1,"action":"status","enabled":true}`,
+		`{"schema":1,"action":"set_enabled"}`,
+		`{"schema":1,"action":"set_enabled","enabled":"false"}`,
+		`{"schema":1,"action":"shutdown"}`,
+		`{"schema":1,"action":"status"} {}`,
+	}
+	for _, request := range bad {
+		response := miciExchange(t, server.path, request)
+		if response.OK {
+			t.Errorf("invalid request accepted: %s", request)
+		}
+	}
+	conn, err := net.DialTimeout("unix", server.path, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(time.Second))
+	_, _ = conn.Write([]byte(strings.Repeat("x", miciMaxRequest+1) + "\n"))
+	line, err := bufio.NewReader(conn).ReadBytes('\n')
+	_ = conn.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var oversized miciStatus
+	if json.Unmarshal(line, &oversized) != nil || oversized.OK {
+		t.Fatalf("oversized request not rejected: %s", line)
+	}
+	controller.mu.Lock()
+	sets := controller.sets
+	controller.mu.Unlock()
+	if sets != 0 {
+		t.Fatal("invalid requests changed media state")
+	}
+	close(done)
+	_ = server.Close()
+	select {
+	case <-serveDone:
+	case <-time.After(time.Second):
+		t.Fatal("serve did not stop")
+	}
+}
+
+func TestMICISocketOnlyRemovesOwnedStaleSocket(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "mci-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	_ = os.Chmod(dir, 0700)
+	path := filepath.Join(dir, "mici.sock")
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if errors.Is(err, syscall.EPERM) || strings.Contains(strings.ToLower(fmt.Sprint(err)), "operation not permitted") {
+		t.Skip("sandbox denies AF_UNIX bind; Linux CI runs this stale-socket test")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener.SetUnlinkOnClose(false)
+	_ = listener.Close()
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeOwnedStaleSocket(path); err != nil {
+		t.Fatalf("owned stale socket not removed: %v", err)
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale socket remains: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeOwnedStaleSocket(path); err == nil {
+		t.Fatal("regular file at socket path was removed")
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != "keep" {
+		t.Fatal("unsafe path was modified")
+	}
+}
+
+func TestMICIReadinessFPSAndErrorsExposeOnlyObservedSanitizedValues(t *testing.T) {
+	state := &readinessState{ready: true, publisherConnected: true, interfaceName: "wlan0", bindAddress: "192.168.0.92:8769"}
+	if got := state.miciSnapshot(); got.receiveFPS != nil || got.lastFrameAgeMS != nil {
+		t.Fatalf("unobserved values must be null: %+v", got)
+	}
+	state.mu.Lock()
+	now := time.Now()
+	state.frameTimes = []time.Time{now.Add(-time.Second), now}
+	state.lastFrameAt = now
+	state.mu.Unlock()
+	state.recordError(errors.New("private token=secret 192.168.0.92"))
+	got := state.miciSnapshot()
+	if got.receiveFPS == nil || *got.receiveFPS < 0.9 || *got.receiveFPS > 1.1 || got.lastFrameAgeMS == nil || got.lastError == "" || strings.Contains(got.lastError, "secret") || strings.Contains(got.lastError, "192.168") {
+		t.Fatalf("status did not report measured/sanitized state: %+v", got)
+	}
+	state.mu.Lock()
+	state.lastFrameAt = time.Now().Add(-3 * time.Second)
+	state.mu.Unlock()
+	if stale := state.miciSnapshot(); stale.receiveFPS != nil || stale.lastFrameAgeMS == nil || *stale.lastFrameAgeMS < 2000 {
+		t.Fatalf("stale FPS should be unknown while age remains observed: %+v", stale)
+	}
+}
+
+func TestMICIRequestSchemaIsExactAndBounded(t *testing.T) {
+	valid := []string{
+		`{"schema":1,"action":"status"}` + "\n",
+		`{"schema":1,"action":"set_enabled","enabled":false}` + "\n",
+		`{"schema":1,"action":"set_enabled","enabled":true}` + "\n",
+	}
+	for _, input := range valid {
+		if _, err := readMICIRequest(strings.NewReader(input)); err != nil {
+			t.Errorf("valid request rejected: %v", err)
+		}
+	}
+	invalid := []string{
+		`{"schema":1,"action":"status","enabled":true}` + "\n",
+		`{"schema":1,"action":"set_enabled","enabled":null}` + "\n",
+		`{"schema":1,"action":"set_enabled","enabled":1}` + "\n",
+		`{"schema":1,"action":"status"}` + "\n{}",
+		strings.Repeat("x", miciMaxRequest+1) + "\n",
+	}
+	for _, input := range invalid {
+		if _, err := readMICIRequest(strings.NewReader(input)); err == nil {
+			t.Errorf("invalid request accepted: %q", input[:min(len(input), 80)])
+		}
+	}
+}
+
+func TestMediaEnabledStateIsAtomicPrivateAndFailsClosed(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "mci-state-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "mici.enabled")
+	if enabled, err := loadMediaEnabledState(path); err != nil || enabled {
+		t.Fatalf("missing state must fail closed: enabled=%t err=%v", enabled, err)
+	}
+	if err := writeMediaEnabledState(path, true); err != nil {
+		t.Fatal(err)
+	}
+	if enabled, err := loadMediaEnabledState(path); err != nil || !enabled {
+		t.Fatalf("explicit enabled state lost: enabled=%t err=%v", enabled, err)
+	}
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode().Perm() != 0600 || !ownedByUID(info, os.Geteuid()) {
+		t.Fatalf("unsafe persistent state: info=%v err=%v", info, err)
+	}
+	if err := writeMediaEnabledState(path, false); err != nil {
+		t.Fatal(err)
+	}
+	if enabled, err := loadMediaEnabledState(path); err != nil || enabled {
+		t.Fatalf("explicit disabled state lost: enabled=%t err=%v", enabled, err)
+	}
+	if err := os.WriteFile(path, []byte(`{"schema":1,"enabled":"yes"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if enabled, err := loadMediaEnabledState(path); err == nil || enabled {
+		t.Fatalf("malformed state did not fail closed: enabled=%t err=%v", enabled, err)
+	}
+	_ = os.Remove(path)
+	if err := os.Symlink("/etc/passwd", path); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeMediaEnabledState(path, true); err == nil {
+		t.Fatal("state writer accepted a symlink")
+	}
+}
+
+func TestMediaAdmissionPersistenceFailureDoesNotEnable(t *testing.T) {
+	server := &testMediaGate{enabled: true}
+	admission := newMediaAdmission(server, &readinessState{}, true, "/no/such/private/dir/mici.enabled")
+	if err := admission.SetEnabled(false); err == nil {
+		t.Fatal("state write failure was accepted")
+	}
+	if !admission.Enabled() || !server.enabled {
+		t.Fatal("failed persistence changed active admission")
+	}
+}
+
+func TestMICIProcessStartupWithSocketAndMissingStateStartsDisabled(t *testing.T) {
+	server := &testMediaGate{enabled: true}
+	state := &readinessState{}
+	dir, err := os.MkdirTemp("/tmp", "mci-default-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	_ = os.Chmod(dir, 0700)
+	statePath := filepath.Join(dir, "mici.enabled")
+	if enabled, err := loadMediaEnabledState(statePath); err != nil || enabled {
+		t.Fatalf("unset state did not resolve disabled: %t %v", enabled, err)
+	}
+	admission := newMediaAdmission(server, state, false, statePath)
+	if admission.Enabled() || server.enabled {
+		t.Fatal("Mici startup implicitly enabled media")
+	}
+}
+
+type testMediaGate struct {
+	enabled bool
+	active  int
+}
+
+func (g *testMediaGate) SetMediaEnabled(enabled bool) { g.enabled = enabled }
+func (g *testMediaGate) ActiveViewers() int           { return g.active }

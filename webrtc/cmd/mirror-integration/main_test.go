@@ -201,7 +201,39 @@ func TestCMIPPublisherPreservesRecordsAndRejectsDriver(t *testing.T) {
 	if snapshot.PublisherConnected || snapshot.FramesPublished != 1 {
 		t.Fatalf("unexpected publisher readiness after Driver rejection: %+v", snapshot)
 	}
-	if snapshot.LastError != "CMIP Driver feed is disabled in mirror integration" {
+	if snapshot.LastError != "driver_feed_rejected" {
 		t.Fatalf("Driver rejection not visible: %q", snapshot.LastError)
+	}
+}
+
+func TestCMIPPublisherDropsInputWhenMediaIsDisabled(t *testing.T) {
+	broker := webrtcmirror.NewBroker()
+	server := webrtcmirror.NewServer(broker)
+	defer server.Close()
+	state := &readinessState{}
+	admission := newMediaAdmission(server, state, true, "")
+	if err := admission.SetEnabled(false); err != nil {
+		t.Fatal(err)
+	}
+	publisher := &cmipPublisher{broker: broker, state: state, admission: admission}
+	serverSide, clientSide := net.Pipe()
+	done := make(chan struct{})
+	go func() { publisher.handleConnection(serverSide); close(done) }()
+	if _, err := clientSide.Write(cmipRecord(0, 1, 0, 0, "disabled-ui-epoch")); err != nil {
+		t.Fatal(err)
+	}
+	_ = clientSide.Close()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("publisher did not drain disabled input")
+	}
+	if got := state.snapshot().FramesPublished; got != 0 {
+		t.Fatalf("disabled media recorded %d frames", got)
+	}
+	for _, demand := range broker.DemandSnapshot() {
+		if demand.Subscribers != 0 {
+			t.Fatalf("disabled media created demand: %+v", demand)
+		}
 	}
 }

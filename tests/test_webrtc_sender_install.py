@@ -150,8 +150,18 @@ class WebRTCSenderInstallTest(unittest.TestCase):
             pristine = ("import raylib_nb as rl\n"
                         "class Gui:\n  def draw(self):\n"
                         "        rl.end_drawing()\n").encode()
-            with patch.object(install_capture, "UPSTREAM_BLOB", install_capture.blob_sha(pristine)):
+            settings = root / install_capture.SETTINGS_RELATIVE
+            settings.parent.mkdir(parents=True)
+            settings_pristine = ("from openpilot.common.params import Params\n"
+                                 "from openpilot.system.ui.lib.application import gui_app, FontWeight\n"
+                                 "class SettingsLayout:\n"
+                                 "    self._scroller.add_widgets([\n"
+                                 "      developer_btn,\n    ])\n").encode()
+            with patch.object(install_capture, "UPSTREAM_BLOB", install_capture.blob_sha(pristine)), \
+                    patch.object(install_capture, "SETTINGS_UPSTREAM_BLOB",
+                                 install_capture.blob_sha(settings_pristine)):
                 renderer.write_bytes(pristine)
+                settings.write_bytes(settings_pristine)
                 self.assertFalse(install._installed_capture_hook_matches(root))
                 install_capture.install(root)
                 self.assertTrue(install._installed_capture_hook_matches(root))

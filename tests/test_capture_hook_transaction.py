@@ -13,14 +13,31 @@ class CaptureHookTransactionTests(unittest.TestCase):
         "target_evidence_sha256": "b" * 64,
     }
 
+    def setUp(self):
+        self._settings_pristine = (
+            "from openpilot.common.params import Params\n"
+            "from openpilot.system.ui.lib.application import gui_app, FontWeight\n"
+            "class SettingsLayout:\n"
+            "    self._scroller.add_widgets([\n"
+            "      driving_btn,\n      network_btn,\n      self._device_button,\n"
+            "      software_btn,\n      firehose_btn,\n      developer_btn,\n    ])\n"
+        ).encode()
+        patcher = patch.object(install_capture, "SETTINGS_UPSTREAM_BLOB",
+                              install_capture.blob_sha(self._settings_pristine))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _root(self, base):
         root = Path(base)
         renderer = root / install_capture.RENDERER_RELATIVE
+        settings = root / install_capture.SETTINGS_RELATIVE
         renderer.parent.mkdir(parents=True)
+        settings.parent.mkdir(parents=True)
         pristine = ("import raylib_nb as rl\n"
                     "class Gui:\n  def draw(self):\n"
                     "        rl.end_drawing()\n").encode()
         renderer.write_bytes(pristine)
+        settings.write_bytes(self._settings_pristine)
         return root, renderer, pristine
 
     def test_reviewed_install_is_idempotent_and_exact_remove_restores_renderer(self):
@@ -43,6 +60,7 @@ class CaptureHookTransactionTests(unittest.TestCase):
                 remove_plan, remove_sha = transaction.make_plan(root, "remove", **self.BINDINGS)
                 self.assertEqual(remove_plan["operation"], "remove-exact-pinned-hook")
                 raw_helper = root / install_capture.RAW_IPC_RELATIVE
+                settings = root / install_capture.SETTINGS_RELATIVE
                 original_unlink = Path.unlink
                 injected = {"done": False}
 
@@ -56,10 +74,12 @@ class CaptureHookTransactionTests(unittest.TestCase):
                     with self.assertRaisesRegex(transaction.sender.InstallError, "prior installed state was restored"):
                         transaction.apply(root, "remove", remove_sha, **self.BINDINGS)
                 self.assertEqual(renderer.read_bytes(), install_capture.modified_source(pristine))
+                self.assertEqual(settings.read_bytes(), install_capture.modified_settings_source(self._settings_pristine))
                 self.assertTrue(all((root / relative).is_file()
                                     for relative, _ in install_capture.managed_helpers()))
                 self.assertEqual(transaction.apply(root, "remove", remove_sha, **self.BINDINGS), "absent")
                 self.assertEqual(renderer.read_bytes(), pristine)
+                self.assertEqual(settings.read_bytes(), self._settings_pristine)
                 self.assertTrue(all(not (root / relative).exists()
                                     for relative, _ in install_capture.managed_helpers()))
 

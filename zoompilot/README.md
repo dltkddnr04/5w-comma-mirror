@@ -23,4 +23,11 @@ the hook manually or enable its marker outside an explicitly approved parked
 test. Compatibility, capture, frame orientation, V4L2 encoding, recording
 coexistence, and display remain target-hardware acceptance items.
 
+The same exact-hash transaction adds one Comma Mirror tile to the pinned MICI
+Settings menu. Its optional native panel reads applied sender state and sends
+only a media-enable request over a same-user private Unix socket. A missing
+panel import does not prevent the stock Settings screen from loading. Pairing
+and device permissions are intentionally not shown until the Sender exposes a
+complete authenticated implementation; no PIN, token, or key is handled here.
+
 Pinned source and adapter details are in [ROAD_FEED.md](ROAD_FEED.md).

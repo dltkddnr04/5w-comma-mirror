@@ -1,0 +1,200 @@
+import importlib.util
+from pathlib import Path
+import sys
+import socket
+import struct
+import threading
+import time
+from types import ModuleType, SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from zoompilot import mici_control
+
+
+def response(**overrides):
+    value = {
+        "schema": 1, "ok": True, "enabled": False, "service_ready": True,
+        "publisher_connected": False, "active_viewers": 0,
+        "interface": None, "bind_address": None, "receive_fps": None,
+        "last_frame_age_ms": None, "last_error": None,
+    }
+    value.update(overrides)
+    return value
+
+
+class MiciControlTests(unittest.TestCase):
+    def test_strict_response_schema_and_unmeasured_values(self):
+        self.assertEqual(mici_control._validate_response(response()), response())
+        for value in (response(extra="x"), response(receive_fps=float("nan")),
+                      response(active_viewers=-1), response(last_frame_age_ms=True),
+                      response(interface="bad\nvalue")):
+            with self.subTest(value=value), self.assertRaises(mici_control.ControlError):
+                mici_control._validate_response(value)
+
+    def test_async_toggle_only_changes_applied_state_after_sender_ack(self):
+        toggle_started = threading.Event()
+        release_toggle = threading.Event()
+
+        def exchange(action, enabled=None, *, path):
+            if action == "status":
+                return response()
+            toggle_started.set()
+            if not release_toggle.wait(1.0):
+                raise TimeoutError("test response timed out")
+            return response(enabled=enabled)
+
+        client = mici_control.MiciControlClient(path="unused", clock=lambda: 10.0)
+        try:
+            with patch.object(mici_control, "_exchange", side_effect=exchange):
+                self.assertIsNone(client.poll())
+                deadline = time.monotonic() + 1
+                while time.monotonic() < deadline and client.state is None:
+                    client.poll()
+                    time.sleep(0.005)
+                self.assertEqual(client.state["enabled"], False)
+                self.assertTrue(client.set_enabled(True))
+                self.assertTrue(toggle_started.wait(1.0))
+                self.assertTrue(client.pending)
+                self.assertFalse(client.state["enabled"])
+                release_toggle.set()
+                deadline = time.monotonic() + 1
+                while time.monotonic() < deadline and client.pending:
+                    client.poll()
+                    time.sleep(0.005)
+                client.poll()
+                self.assertFalse(client.pending)
+                self.assertTrue(client.state["enabled"])
+        finally:
+            release_toggle.set()
+            client.close()
+
+    def test_unready_sender_rejects_toggle_and_operations_are_serialized(self):
+        block = threading.Event()
+        calls = []
+
+        def exchange(action, enabled=None, *, path):
+            calls.append(action)
+            if action == "status":
+                block.wait(1.0)
+                return response(service_ready=False)
+            return response(enabled=enabled)
+
+        client = mici_control.MiciControlClient(path="unused", clock=lambda: 0.0)
+        try:
+            with patch.object(mici_control, "_exchange", side_effect=exchange):
+                client.poll()
+                for _ in range(5):
+                    client.poll()
+                self.assertEqual(calls, ["status"])
+                self.assertFalse(client.set_enabled(True))
+                block.set()
+                deadline = time.monotonic() + 1
+                while time.monotonic() < deadline and client.pending:
+                    client.poll()
+                    time.sleep(0.005)
+                client.poll()
+                self.assertFalse(client.set_enabled(True))
+                self.assertEqual(calls, ["status"])
+        finally:
+            block.set()
+            client.close()
+
+    def test_peer_credentials_are_checked_on_local_socket(self):
+        class FakeConnection:
+            def getsockopt(self, _level, _option, _size):
+                return struct.pack("3i", 123, mici_control.os.getuid(), 456)
+
+        with patch.object(mici_control.socket, "SO_PEERCRED", 123, create=True):
+            self.assertEqual(mici_control._peer_uid(FakeConnection()), mici_control.os.getuid())
+
+    def test_native_panel_displays_only_sender_applied_state(self):
+        class NavScroller:
+            def __init__(self):
+                self._scroller = SimpleNamespace(add_widgets=lambda _items: None)
+
+            def _update_state(self):
+                pass
+
+            def show_event(self):
+                pass
+
+            def hide_event(self):
+                pass
+
+        class BigButton:
+            def __init__(self, text, value="", *_args, **_kwargs):
+                self.text, self.value, self.enabled = text, value, True
+                self.callback = None
+
+            def set_click_callback(self, callback): self.callback = callback
+            def set_text(self, value): self.text = value
+            def set_value(self, value): self.value = value
+            def set_enabled(self, value): self.enabled = value
+
+        class FakeClient:
+            def __init__(self):
+                self.applied = response(enabled=False)
+                self.pending = False
+                self.requested = []
+
+            @property
+            def state(self): return self.applied
+
+            @property
+            def busy(self): return self.pending
+
+            def poll(self): return self.applied
+
+            def set_enabled(self, value):
+                self.requested.append(value)
+                self.pending = True
+                return True
+
+            def close(self): pass
+
+        fake_modules = {}
+        for name in (
+            "openpilot", "openpilot.system", "openpilot.system.ui",
+            "openpilot.system.ui.widgets", "openpilot.selfdrive",
+            "openpilot.selfdrive.ui", "openpilot.selfdrive.ui.mici",
+            "openpilot.selfdrive.ui.mici.widgets",
+        ):
+            fake_modules[name] = ModuleType(name)
+            fake_modules[name].__path__ = []
+        scroller = ModuleType("openpilot.system.ui.widgets.scroller")
+        scroller.NavScroller = NavScroller
+        button = ModuleType("openpilot.selfdrive.ui.mici.widgets.button")
+        button.BigButton = BigButton
+        application = ModuleType("openpilot.system.ui.lib.application")
+        application.gui_app = SimpleNamespace()
+        control = ModuleType("openpilot.system.ui.lib.zoompilot_mici_control")
+        control.MiciControlClient = FakeClient
+        fake_modules.update({scroller.__name__: scroller, button.__name__: button,
+                             application.__name__: application, control.__name__: control,
+                             "openpilot.system.ui.lib": ModuleType("openpilot.system.ui.lib")})
+        fake_modules["openpilot.system.ui.lib"].__path__ = []
+        module_name = "mici_panel_under_test"
+        module_spec = importlib.util.spec_from_file_location(
+            module_name, Path(__file__).resolve().parents[1] / "mici_panel.py")
+        module = importlib.util.module_from_spec(module_spec)
+        with patch.dict(sys.modules, fake_modules):
+            module_spec.loader.exec_module(module)
+            panel = module.CommaMirrorLayout()
+            panel._open_client()
+            panel._update_state()
+            self.assertEqual(panel._enabled.value, "Disabled")
+            self.assertTrue(panel._enabled.enabled)
+            panel._request_toggle()
+            self.assertEqual(panel._client.requested, [True])
+            panel._update_state()
+            self.assertEqual(panel._enabled.value, "Requesting change")
+            panel._client.pending = False
+            panel._client.applied = response(enabled=True)
+            panel._update_state()
+            self.assertEqual(panel._enabled.value, "Enabled")
+            panel.hide_event()
+
+
+if __name__ == "__main__":
+    unittest.main()
