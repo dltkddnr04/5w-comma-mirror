@@ -11,8 +11,9 @@ from io import StringIO
 from unittest.mock import Mock, patch
 
 from zoompilot import feed_dispatcher
-from zoompilot.lan_supervisor import (LANAddressLost, LANConfigurationError, LANEnrollment,
-                                      owns_lan_listener, supervise_lan)
+from zoompilot.lan_supervisor import (APPROVAL_PRODUCT, LANAddressLost, LANConfigurationError,
+                                      LANEnrollment, owns_lan_listener, supervise_lan,
+                                      validate_approval_marker)
 
 
 class FakeTime:
@@ -34,7 +35,14 @@ class FakeTime:
 def enrolled(root):
     config = root / "lan.json"
     approval = root / "approved"
-    approval.touch()
+    approval.write_text(json.dumps({
+        "schema": 1, "product": APPROVAL_PRODUCT,
+        "activation_plan_sha256": "a" * 64,
+        "target_evidence_sha256": "b" * 64,
+        "unit_sha256": "c" * 64,
+        "boot_enable": False,
+    }, sort_keys=True, separators=(",", ":")) + "\n")
+    approval.chmod(0o600)
     (root / "cert.pem").write_bytes(b"synthetic certificate placeholder")
     (root / "key.pem").write_bytes(b"synthetic key placeholder")
     config.write_text(json.dumps({
@@ -45,6 +53,38 @@ def enrolled(root):
 
 
 class LANSupervisorTests(unittest.TestCase):
+    def test_approval_marker_is_canonical_owner_only_and_bound_for_lifetime(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            item = enrolled(root)
+            digest = validate_approval_marker(item.approval)
+            self.assertEqual(item.approval_digest, digest)
+            changed = json.loads(item.approval.read_text())
+            changed["activation_plan_sha256"] = "d" * 64
+            item.approval.write_text(json.dumps(changed, sort_keys=True, separators=(",", ":")) + "\n")
+            item.approval.chmod(0o600)
+            with self.assertRaisesRegex(LANConfigurationError, "approval changed"):
+                item.check_approval()
+
+    def test_approval_marker_rejects_permissions_symlink_and_unknown_fields(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            item = enrolled(root)
+            item.approval.chmod(0o640)
+            with self.assertRaisesRegex(LANConfigurationError, "unsafe"):
+                validate_approval_marker(item.approval)
+            item.approval.chmod(0o600)
+            payload = json.loads(item.approval.read_text())
+            payload["extra"] = "not allowed"
+            item.approval.write_text(json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n")
+            item.approval.chmod(0o600)
+            with self.assertRaisesRegex(LANConfigurationError, "invalid"):
+                validate_approval_marker(item.approval)
+            item.approval.unlink()
+            item.approval.symlink_to(root / "lan.json")
+            with self.assertRaisesRegex(LANConfigurationError, "unsafe"):
+                validate_approval_marker(item.approval)
+
     def test_exact_address_subnet_approval_and_required_tools(self):
         with tempfile.TemporaryDirectory() as directory:
             item = enrolled(Path(directory))
@@ -241,11 +281,22 @@ class LANSupervisorTests(unittest.TestCase):
         stop = threading.Event()
         enrollment = Mock()
         enrollment.address_status.return_value = "different registered address"
-        args = feed_dispatcher._parse_args(["--lan-config", "/fixture/lan.json", "--go-binary", "/fixture/sender"])
+        args = feed_dispatcher._parse_args([
+            "--lan-config", "/fixture/lan.json", "--go-binary", "/fixture/sender",
+            "--encoder-backend", "native-v4l2", "--encoder-binary",
+            "/data/5w-comma-mirror-webrtc/bin/msm-v4l2-encoder-helper",
+            "--approval-marker", "/data/5w-comma-mirror-webrtc/private/approved",
+        ])
         publisher = Mock()
         dispatcher = Mock()
         dispatcher.wait_for_encoder_shutdown.return_value = True
-        with patch.object(feed_dispatcher, "MirrorIntegrationProcess", FakeIntegration),                 patch.object(feed_dispatcher, "VisionIpcRoadSource", return_value=Mock()),                 patch.object(feed_dispatcher, "UnixFrameReceiver", return_value=Mock()),                 patch.object(feed_dispatcher, "CMIPPublisher", return_value=publisher),                 patch.object(feed_dispatcher, "FeedDispatcher", return_value=dispatcher),                 redirect_stderr(StringIO()):
+        with patch.object(feed_dispatcher, "validate_approval_marker", return_value=b"a" * 32), \
+                patch.object(feed_dispatcher, "MirrorIntegrationProcess", FakeIntegration), \
+                patch.object(feed_dispatcher, "VisionIpcRoadSource", return_value=Mock()), \
+                patch.object(feed_dispatcher, "UnixFrameReceiver", return_value=Mock()), \
+                patch.object(feed_dispatcher, "CMIPPublisher", return_value=publisher), \
+                patch.object(feed_dispatcher, "FeedDispatcher", return_value=dispatcher), \
+                redirect_stderr(StringIO()):
             with self.assertRaisesRegex(LANAddressLost, "different registered address"):
                 feed_dispatcher._run_generation(args, stop, enrollment)
         self.assertIsNotNone(FakeIntegration.child.poll())
@@ -256,12 +307,17 @@ class LANSupervisorTests(unittest.TestCase):
         clock = FakeTime()
         enrollment = Mock()
         enrollment.address_status.return_value = "registered address lost"
-        args = feed_dispatcher._parse_args(["--lan-config", "/fixture/lan.json"])
+        args = feed_dispatcher._parse_args([
+            "--lan-config", "/fixture/lan.json", "--encoder-backend", "native-v4l2",
+            "--encoder-binary", "/data/5w-comma-mirror-webrtc/bin/msm-v4l2-encoder-helper",
+            "--approval-marker", "/data/5w-comma-mirror-webrtc/private/approved",
+        ])
         integration = Mock()
         integration.start.return_value = ("127.0.0.1", 8768)
         media = Mock()
         media.wait_for_encoder_shutdown.return_value = False
-        with (patch.object(feed_dispatcher, "MirrorIntegrationProcess", return_value=integration) as make,
+        with (patch.object(feed_dispatcher, "validate_approval_marker", return_value=b"a" * 32),
+              patch.object(feed_dispatcher, "MirrorIntegrationProcess", return_value=integration) as make,
               patch.object(feed_dispatcher, "VisionIpcRoadSource", return_value=Mock()),
               patch.object(feed_dispatcher, "UnixFrameReceiver", return_value=Mock()),
               patch.object(feed_dispatcher, "CMIPPublisher", return_value=Mock()),

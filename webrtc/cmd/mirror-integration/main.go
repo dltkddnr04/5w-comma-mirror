@@ -216,8 +216,9 @@ func integrationHandler(server *webrtcmirror.Server, broker *webrtcmirror.Broker
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(struct {
-			Feeds []webrtcmirror.SubscriberDemand `json:"feeds"`
-		}{Feeds: feeds})
+			Feeds            []webrtcmirror.SubscriberDemand `json:"feeds"`
+			KeyframeRequests []webrtcmirror.KeyframeRequest  `json:"keyframe_requests"`
+		}{Feeds: feeds, KeyframeRequests: server.TakeKeyframeRequests()})
 	})
 	mux.Handle("/", server.DevelopmentHandler())
 	return localOnly(mux)

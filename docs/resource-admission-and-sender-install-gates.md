@@ -49,9 +49,12 @@ Implementation and local tests:
 
 The FFmpeg integration test uses synthetic UI/NV12 inputs and `libx264`; it
 checks IDR plus interframes, profile pacing, and decoded pixel identity. It is
-software evidence only. AGNOS `h264_v4l2m2m` format support, simultaneous
-hardware-encoder capacity, recording coexistence, CPU/GPU load, and actual
-20/5 FPS remain hardware acceptance gates.
+software evidence only. The production package now selects the separate
+`msm-v4l2-helper` backend, with the reported device path
+`/dev/v4l/by-path/platform-aa00000.qcom_vidc-video-index1`. Target driver
+formats/controls, constrained-baseline/CAVLC output, concurrent encoder
+capacity, recording coexistence, CPU/GPU load, and actual 20/5 FPS remain
+hardware acceptance gates.
 
 ## Sender install/update integration (not target acceptance)
 

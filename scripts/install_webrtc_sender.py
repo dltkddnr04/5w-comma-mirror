@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Plan/apply an inactive WebRTC sender tree under AGNOS /data.
+"""Install an inactive sender tree and explicitly gate manual-only activation.
 
-This entry point never registers, enables, or starts a systemd unit. Real
-application is deliberately gated on an externally reviewed bundle digest,
-target evidence digest, and a separately approved plan digest.
+Placement never registers, enables, or starts systemd. A separate operator-
+approved action can start only the exact project unit; boot enablement is not
+implemented. Real mutations require reviewed bundle/evidence and plan hashes.
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ UNIT_NAME = f"{PRODUCT}.service"
 SUPPORTED_AGNOS_RELEASE = "20.6"
 MAX_EVIDENCE_BYTES = 64 * 1024
 MAX_STATE_BYTES = 128 * 1024
-MAX_FILE_BYTES = stager.MAX_BINARY_BYTES
+MAX_FILE_BYTES = max(stager.MAX_BINARY_BYTES, stager.MAX_ENCODER_BYTES)
 MAX_TOTAL_BYTES = 96 * 1024 * 1024
 MAX_SYSTEMCTL_BYTES = 64 * 1024 * 1024
 SYSTEMCTL_CANDIDATES = ("/usr/bin/systemctl", "/bin/systemctl")
@@ -47,6 +47,11 @@ DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 SAFE_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}\Z")
 ROOT_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
 NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+APPROVAL_MARKER = "approved"
+LAN_CONFIG = "lan.json"
+SERVICE_UNIT_MODE = 0o644
+MAX_LAN_CONFIG_BYTES = 16 * 1024
+MIN_TARGET_ENCODER_SESSIONS = 1
 
 
 class InstallError(RuntimeError):
@@ -55,6 +60,10 @@ class InstallError(RuntimeError):
 
 class SimulatedCrash(BaseException):
     """Test-only hard interruption that bypasses apply's exception rollback."""
+
+
+class SimulatedServiceCrash(BaseException):
+    """Test-only interruption that leaves a service transition for recovery."""
 
 
 def _canonical(data: object) -> bytes:
@@ -349,18 +358,83 @@ class SafeRoot:
 
 
 class FakeServiceBoundary:
-    """Test-only service probe; it never starts/stops/registers a unit."""
+    """In-memory test service manager; it never invokes host service tooling."""
 
-    def __init__(self, active: bool = False, registered: bool = False):
+    def __init__(self, active: bool = False, registered: bool = False,
+                 *, fail_at: str | None = None):
         self.active = active
         self.registered = registered
         self.checks = 0
         self.mutations = 0
+        self.unit_bytes: bytes | None = None
+        self.boot_enabled = False
+        self.events: list[str] = []
+        self.fail_at = fail_at
 
     def assert_inactive_and_unregistered(self):
         self.checks += 1
         if self.active or self.registered:
             raise InstallError("sender service is active or registered")
+
+    def inspect(self, expected_unit: bytes) -> dict:
+        if self.registered and self.unit_bytes != expected_unit:
+            raise InstallError("registered sender unit differs from the exact project-owned unit")
+        if self.boot_enabled:
+            raise InstallError("sender unit is enabled for boot; only manual activation is permitted")
+        return {"registered": self.registered, "active": self.active,
+                "boot_enabled": False,
+                "state": "active" if self.active else ("inactive" if self.registered else "absent")}
+
+    def activate(self, expected_unit: bytes) -> dict:
+        state = self.inspect(expected_unit)
+        if state["registered"]:
+            if state["active"]:
+                return state
+            raise InstallError("sender unit is registered but inactive; recover or deactivate first")
+        try:
+            self.events.append("register")
+            self.registered, self.unit_bytes = True, expected_unit
+            self.mutations += 1
+            self._inject("after-register")
+            self.events.append("daemon-reload")
+            self._inject("after-reload")
+            self.events.append("start")
+            self.active = True
+            self._inject("after-start")
+            result = self.inspect(expected_unit)
+            if not result["active"] or result["boot_enabled"]:
+                raise InstallError("sender service did not become active without boot enablement")
+            return result
+        except Exception:
+            self.recover(expected_unit)
+            raise
+
+    def deactivate(self, expected_unit: bytes) -> dict:
+        return self.recover(expected_unit)
+
+    def recover(self, expected_unit: bytes) -> dict:
+        state = self.inspect(expected_unit)
+        if self.active:
+            self.events.append("stop")
+            self.active = False
+            self._inject("after-stop")
+        if self.registered:
+            if self.unit_bytes != expected_unit:
+                raise InstallError("refusing to remove a non-project unit")
+            self.events.append("unregister")
+            self.registered, self.unit_bytes = False, None
+            self.mutations += 1
+            self._inject("after-unregister")
+            self.events.append("daemon-reload")
+        return self.inspect(expected_unit)
+
+    def _inject(self, phase: str):
+        if self.fail_at != phase:
+            return
+        self.fail_at = None
+        if phase in {"after-register", "after-start", "after-stop", "after-unregister"}:
+            raise SimulatedServiceCrash(phase)
+        raise InstallError(f"simulated systemd failure at {phase}")
 
 
 def _verified_systemctl_path(path_value: str, expected_sha256: str) -> Path:
@@ -408,8 +482,8 @@ def _verified_systemctl_path(path_value: str, expected_sha256: str) -> Path:
     return resolved
 
 
-class SystemdReadOnlyBoundary:
-    """Read-only guard. This class contains no activation or unit-file writes."""
+class SystemdProjectBoundary:
+    """Bounded project-unit operations; never enables or edits other services."""
 
     def __init__(self, systemctl_path: str, systemctl_sha256: str,
                  unit_directory: Path = Path("/etc/systemd/system"), *, path_verifier=None):
@@ -434,6 +508,108 @@ class SystemdReadOnlyBoundary:
                 raise InstallError("cannot verify systemd is inactive") from exc
             if result.returncode != 0 or result.stdout.strip() != expected:
                 raise InstallError("sender unit is active, registered, or systemd state is unknown")
+
+    def _unit_fs(self):
+        path = self.unit_directory
+        try:
+            resolved = path.resolve(strict=True)
+        except OSError as exc:
+            raise InstallError("systemd unit directory is unavailable") from exc
+        if (path != Path("/etc/systemd/system") or resolved != path
+                or path.is_symlink()):
+            raise InstallError("systemd unit directory differs from the fixed trusted target")
+        return SafeRoot(path, expected_uid=0, expected_gid=0)
+
+    def _call(self, *args):
+        try:
+            result = subprocess.run(
+                [str(self.systemctl), *args], check=False, capture_output=True, text=True,
+                timeout=15, env={"LANG": "C", "LC_ALL": "C"}, cwd="/", close_fds=True,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise InstallError("fixed systemctl operation could not complete") from exc
+        if result.returncode != 0:
+            raise InstallError(f"fixed systemctl operation failed: {args[0]}")
+        return result.stdout.strip()
+
+    def _property(self, name: str) -> str:
+        return self._call("show", UNIT_NAME, f"--property={name}", "--value")
+
+    def inspect(self, expected_unit: bytes) -> dict:
+        with self._unit_fs() as unit_fs:
+            info = unit_fs.stat(UNIT_NAME)
+            if info is None:
+                load_state = self._property("LoadState")
+                active_state = self._property("ActiveState")
+                if load_state != "not-found" or active_state not in {"inactive", "failed"}:
+                    raise InstallError("sender is present in systemd without its owned unit file")
+                return {"registered": False, "active": False, "boot_enabled": False,
+                        "state": "absent"}
+            if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != SERVICE_UNIT_MODE
+                    or (info.st_uid, info.st_gid) != (0, 0)):
+                raise InstallError("registered sender unit has unsafe type, owner, or mode")
+            unit_data, _ = unit_fs.read_file(UNIT_NAME, 16 * 1024)
+            if unit_data != expected_unit:
+                raise InstallError("registered sender unit differs from the exact project-owned unit")
+        load_state = self._property("LoadState")
+        active_state = self._property("ActiveState")
+        unit_state = self._property("UnitFileState")
+        if unit_state not in {"static", "disabled"}:
+            raise InstallError("sender unit is enabled or has an unknown boot state")
+        if load_state not in {"loaded", "not-found"} or active_state not in {"active", "inactive", "failed"}:
+            raise InstallError("sender systemd state is unknown")
+        return {"registered": True, "active": active_state == "active",
+                "boot_enabled": False,
+                "state": ("needs-reload" if load_state == "not-found" else active_state)}
+
+    def activate(self, expected_unit: bytes) -> dict:
+        state = self.inspect(expected_unit)
+        if state["registered"]:
+            if state["active"]:
+                return state
+            raise InstallError("sender unit is registered but inactive; recover or deactivate first")
+        with self._unit_fs() as unit_fs:
+            unit_fs.write_new(UNIT_NAME, expected_unit, SERVICE_UNIT_MODE, 0, 0)
+        try:
+            self._call("daemon-reload")
+            self._call("start", UNIT_NAME)
+            state = self.inspect(expected_unit)
+            if not state["registered"] or not state["active"] or state["boot_enabled"]:
+                raise InstallError("sender did not start as a manual-only project service")
+            return state
+        except Exception as exc:
+            try:
+                self.recover(expected_unit)
+            except Exception as recovery_error:
+                raise InstallError("sender activation failed; exact project unit remains for recover-service") from recovery_error
+            raise InstallError("sender activation failed and the project unit was rolled back") from exc
+
+    def deactivate(self, expected_unit: bytes) -> dict:
+        return self.recover(expected_unit)
+
+    def recover(self, expected_unit: bytes) -> dict:
+        state = self.inspect(expected_unit)
+        if not state["registered"]:
+            return state
+        if state["state"] == "needs-reload":
+            self._call("daemon-reload")
+            state = self.inspect(expected_unit)
+        if state["active"] or state["state"] == "failed":
+            self._call("stop", UNIT_NAME)
+            self._call("reset-failed", UNIT_NAME)
+            if self._property("ActiveState") != "inactive":
+                raise InstallError("project service did not stop; unit registration was preserved")
+        with self._unit_fs() as unit_fs:
+            unit_data, info = unit_fs.read_file(UNIT_NAME, 16 * 1024)
+            if (unit_data != expected_unit or (info.st_uid, info.st_gid) != (0, 0)
+                    or stat.S_IMODE(info.st_mode) != SERVICE_UNIT_MODE):
+                raise InstallError("project unit changed; refusing unregister")
+            unit_fs.unlink(UNIT_NAME)
+        self._call("daemon-reload")
+        final = self.inspect(expected_unit)
+        if final["registered"] or final["active"] or final["boot_enabled"]:
+            raise InstallError("project service removal did not finish cleanly")
+        return final
 
 
 def validate_target_evidence(evidence: dict, *, allow_synthetic: bool = False) -> dict:
@@ -486,10 +662,20 @@ def validate_target_evidence(evidence: dict, *, allow_synthetic: bool = False) -
             or not DIGEST.fullmatch(evidence["systemctl_sha256"])):
         raise InstallError("fixed systemctl path and executable digest are required")
     encoder = evidence["h264_encoder"]
-    if (not isinstance(encoder, dict) or set(encoder) != {"name", "format", "available", "service_access"}
-            or encoder["name"] != "h264_v4l2m2m" or encoder["format"] != "h264"
-            or encoder["available"] is not True or encoder["service_access"] is not True):
-        raise InstallError("target H.264 V4L2 encoder capability is missing or incompatible")
+    expected_encoder = {
+        "name": "msm-v4l2-helper",
+        "device_path": "/dev/v4l/by-path/platform-aa00000.qcom_vidc-video-index1",
+        "driver": "msm_vidc_driver", "card": "msm_vidc_venc",
+        "input_format": "NV12", "output_format": "H264",
+        "requested_profile": "ConstrainedBaseline", "requested_entropy": "CAVLC",
+        "available": True, "service_access": True,
+    }
+    if (not isinstance(encoder, dict)
+            or set(encoder) != set(expected_encoder) | {"max_sessions"}
+            or any(encoder.get(key) != value for key, value in expected_encoder.items())
+            or type(encoder.get("max_sessions")) is not int
+            or encoder["max_sessions"] < MIN_TARGET_ENCODER_SESSIONS):
+        raise InstallError("target MSM VIDC node, formats, requested baseline profile, or service access is missing")
     return evidence
 
 
@@ -520,7 +706,7 @@ def _load_bundle(stage_root: Path, expected_manifest_sha256: str) -> dict:
         raise InstallError("independently reviewed sender-manifest SHA-256 is required")
     if stage_root.is_symlink() or not stage_root.is_dir():
         raise InstallError("sender stage is not a real directory")
-    expected_files = set(stager.SOURCES) | {"bin/mirror-integration", stager.MARKER, f"{PRODUCT}.service"}
+    expected_files = set(stager.SOURCES) | {"bin/mirror-integration", stager.ENCODER_PATH, stager.MARKER, f"{PRODUCT}.service"}
     expected_dirs = {"bin", "comma", "zoompilot", "private"}
     expected_inventory = expected_files | expected_dirs
     with SafeRoot(stage_root) as source:
@@ -530,7 +716,7 @@ def _load_bundle(stage_root: Path, expected_manifest_sha256: str) -> dict:
         if stat.S_IMODE(manifest_info.st_mode) != 0o644 or _sha(manifest_bytes) != expected_manifest_sha256:
             raise InstallError("sender stage manifest digest or mode mismatch")
         manifest = _strict_json(manifest_bytes, "sender manifest")
-        if (set(manifest) != {"schema", "product", "classification", "target", "activation_default", "files", "binary_sha256"}
+        if (set(manifest) != {"schema", "product", "classification", "target", "activation_default", "files", "binary_sha256", "encoder_sha256"}
                 or manifest.get("schema") != 1 or manifest.get("product") != PRODUCT
                 or manifest.get("classification") != "unsigned-stage-untrusted"
                 or manifest.get("target") != {"os": "linux", "architecture": "arm64", "cgo": False}
@@ -549,7 +735,7 @@ def _load_bundle(stage_root: Path, expected_manifest_sha256: str) -> dict:
                        f"{PRODUCT}.service", stager.MANIFEST}
         if set(source.listdir()) != allowed_top:
             raise InstallError("sender stage contains unknown top-level entries")
-        if set(source.listdir("bin")) != {"mirror-integration"}:
+        if set(source.listdir("bin")) != {"mirror-integration", Path(stager.ENCODER_PATH).name}:
             raise InstallError("sender binary directory contains unknown entries")
         if set(source.listdir("comma")) != {"media_contract.py", "media_ipc_v3.py"}:
             raise InstallError("comma source directory contains unknown entries")
@@ -559,7 +745,7 @@ def _load_bundle(stage_root: Path, expected_manifest_sha256: str) -> dict:
         total = 0
         for path in sorted(expected_files):
             data, info = source.read_file(path)
-            expected_mode = 0o755 if path == "bin/mirror-integration" else 0o644
+            expected_mode = 0o755 if path in {"bin/mirror-integration", stager.ENCODER_PATH} else 0o644
             record = files[path]
             if (not isinstance(record, dict) or set(record) != {"mode", "sha256"}
                     or record["mode"] != expected_mode or stat.S_IMODE(info.st_mode) != expected_mode
@@ -581,6 +767,12 @@ def _load_bundle(stage_root: Path, expected_manifest_sha256: str) -> dict:
             raise InstallError("sender ownership marker is invalid")
         if manifest["binary_sha256"] != _sha(payload["bin/mirror-integration"]):
             raise InstallError("sender binary digest differs from manifest")
+        if manifest["encoder_sha256"] != _sha(payload[stager.ENCODER_PATH]):
+            raise InstallError("native encoder binary digest differs from manifest")
+        try:
+            stager.validate_encoder_bytes(payload[stager.ENCODER_PATH])
+        except ValueError as exc:
+            raise InstallError(str(exc)) from exc
         if total + len(manifest_bytes) > MAX_TOTAL_BYTES:
             raise InstallError("sender payload exceeds the aggregate size limit")
         # The manifest is outside its own inventory to avoid a hash cycle, but
@@ -604,18 +796,55 @@ def _target_owned_entries(bundle: dict, fs: SafeRoot) -> dict:
         entries[path] = {"mode": info["mode"], "uid": fs.project_uid,
                          "gid": fs.project_gid, "sha256": info["sha256"]}
     for path, data in bundle["payload"].items():
-        entries[path] = {"mode": 0o755 if path == "bin/mirror-integration" else 0o644,
+        entries[path] = {"mode": 0o755 if path in {"bin/mirror-integration", stager.ENCODER_PATH} else 0o644,
                          "uid": fs.project_uid, "gid": fs.project_gid, "sha256": _sha(data)}
     return entries
+
+
+def _installed_capture_hook_matches(openpilot_root: Path) -> bool:
+    """Require the exact pinned renderer patch and helper bytes before activation."""
+    try:
+        from zoompilot import install_capture
+        root = Path(openpilot_root)
+        if root.is_symlink() or not root.is_dir():
+            return False
+        for relative in (install_capture.RENDERER_RELATIVE, *(item[0] for item in install_capture.managed_helpers())):
+            current = root
+            for component in relative.parts:
+                current = current / component
+                if current.is_symlink():
+                    return False
+        renderer = root / install_capture.RENDERER_RELATIVE
+        if renderer.is_symlink() or not renderer.is_file():
+            return False
+        source = renderer.read_bytes()
+        call, hook_import = install_capture.CALL.encode(), install_capture.IMPORT.encode()
+        if source.count(call) != 1 or source.count(hook_import) != 1:
+            return False
+        pristine = source.replace(call, b"", 1).replace(hook_import, b"", 1)
+        if (install_capture.blob_sha(pristine) != install_capture.UPSTREAM_BLOB
+                or source != install_capture.modified_source(pristine)):
+            return False
+        for relative, expected_source in install_capture.managed_helpers():
+            target = root / relative
+            if target.is_symlink() or not target.is_file():
+                return False
+            if target.read_bytes() != expected_source.read_bytes():
+                return False
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 class SenderInstaller:
     """Inactive-only transaction logic shared by the real and fake boundaries."""
 
-    def __init__(self, fs: SafeRoot, service_boundary, *, allow_synthetic: bool = False):
+    def __init__(self, fs: SafeRoot, service_boundary, *, allow_synthetic: bool = False,
+                 capture_hook_check=None):
         self.fs = fs
         self.service_boundary = service_boundary
         self.allow_synthetic = allow_synthetic
+        self.capture_hook_check = capture_hook_check or _installed_capture_hook_matches
 
     def _read_state_at(self, root_name: str) -> tuple[dict, str]:
         data, info = self.fs.read_file(f"{root_name}/{STATE}", MAX_STATE_BYTES)
@@ -673,7 +902,7 @@ class SenderInstaller:
             return state, digest
         if state["status"] != "installed" or not isinstance(state["owned_files"], dict):
             raise InstallError("managed sender manifest status is invalid")
-        expected_owned = (set(stager.SOURCES) | {"bin/mirror-integration", stager.MARKER,
+        expected_owned = (set(stager.SOURCES) | {"bin/mirror-integration", stager.ENCODER_PATH, stager.MARKER,
                                                 f"{PRODUCT}.service", stager.MANIFEST}
                           | {"bin", "comma", "zoompilot"})
         if set(state["owned_files"]) != expected_owned:
@@ -684,7 +913,7 @@ class SenderInstaller:
             expected_root.add(PRIVATE)
         if set(self.fs.listdir(root_name)) != expected_root:
             raise InstallError("managed sender root contains unknown entries")
-        for directory, expected_names in (("bin", {"mirror-integration"}),
+        for directory, expected_names in (("bin", {"mirror-integration", Path(stager.ENCODER_PATH).name}),
                                            ("comma", {"media_contract.py", "media_ipc_v3.py"}),
                                            ("zoompilot", {Path(item).name for item in stager.SOURCES if item.startswith("zoompilot/")})):
             info = self.fs.stat(f"{root_name}/{directory}")
@@ -787,7 +1016,7 @@ class SenderInstaller:
             self.fs.mkdir(f"{candidate}/{directory}", 0o755, self.fs.project_uid, self.fs.project_gid)
         self.fs.mkdir(f"{candidate}/{PRIVATE}", 0o700, evidence["service_uid"], evidence["service_gid"])
         for path, data in bundle["payload"].items():
-            mode = 0o755 if path == "bin/mirror-integration" else 0o644
+            mode = 0o755 if path in {"bin/mirror-integration", stager.ENCODER_PATH} else 0o644
             self.fs.write_new(f"{candidate}/{path}", data, mode, self.fs.project_uid, self.fs.project_gid)
         self.fs.write_new(f"{candidate}/{STATE}", _target_state_bytes(state), 0o600,
                           self.fs.project_uid, self.fs.project_gid)
@@ -1095,6 +1324,198 @@ class SenderInstaller:
                 "activation": "inactive", "version_code": state["version_code"],
                 "manifest_sha256": digest}
 
+    def _service_marker(self, data: bytes, evidence: dict, evidence_sha: str) -> dict:
+        marker, info = self.fs.read_file(f"{DEST}/{PRIVATE}/{APPROVAL_MARKER}", 4096)
+        if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+                or (info.st_uid, info.st_gid) != (evidence["service_uid"], evidence["service_gid"])):
+            raise InstallError("operator admission marker has unsafe ownership or mode")
+        value = _strict_json(marker, "operator admission marker")
+        expected_keys = {"schema", "product", "activation_plan_sha256",
+                         "target_evidence_sha256", "unit_sha256", "boot_enable"}
+        if (set(value) != expected_keys or type(value.get("schema")) is not int
+                or value.get("schema") != 1
+                or value.get("product") != PRODUCT or value.get("boot_enable") is not False
+                or value.get("target_evidence_sha256") != evidence_sha
+                or value.get("unit_sha256") != _sha(data)
+                or not isinstance(value.get("activation_plan_sha256"), str)
+                or not DIGEST.fullmatch(value["activation_plan_sha256"])
+                or _canonical(value) != marker):
+            raise InstallError("operator admission marker does not match this target and unit")
+        return value
+
+    def _activation_prerequisites(self, evidence: dict, *, require_no_marker: bool) -> tuple[dict, str, dict]:
+        current, current_sha = self._current(evidence)
+        if current is None or current["status"] != "installed":
+            raise InstallError("an intact installed sender tree is required before service activation")
+        if self.fs.stat(TXN) is not None:
+            raise InstallError("pending sender transaction exists; recover it before service activation")
+        if evidence["h264_encoder"].get("max_sessions", 0) < MIN_TARGET_ENCODER_SESSIONS:
+            raise InstallError("target MSM VIDC concurrent-session evidence is missing or below the safe minimum")
+        if not self.capture_hook_check(Path(evidence["openpilot_root"])):
+            raise InstallError("pinned raw UI capture hook is missing or changed; sender was not activated")
+        private_info = self.fs.stat(f"{DEST}/{PRIVATE}")
+        if (private_info is None or not stat.S_ISDIR(private_info.st_mode)
+                or stat.S_IMODE(private_info.st_mode) != 0o700
+                or (private_info.st_uid, private_info.st_gid)
+                    != (evidence["service_uid"], evidence["service_gid"])):
+            raise InstallError("private LAN configuration directory has unsafe ownership or mode")
+        if require_no_marker and self.fs.stat(f"{DEST}/{PRIVATE}/{APPROVAL_MARKER}") is not None:
+            raise InstallError("operator admission marker already exists; inspect or recover service state")
+        try:
+            config, config_info = self.fs.read_file(f"{DEST}/{PRIVATE}/{LAN_CONFIG}", MAX_LAN_CONFIG_BYTES)
+        except InstallError as exc:
+            raise InstallError("private lan.json enrollment is missing or unsafe") from exc
+        if (stat.S_IMODE(config_info.st_mode) != 0o600
+                or (config_info.st_uid, config_info.st_gid)
+                    != (evidence["service_uid"], evidence["service_gid"])):
+            raise InstallError("private LAN enrollment must be a mode-0600 service-owned file")
+        fields = _strict_json(config, "private LAN enrollment")
+        for name in ("certificate", "private_key"):
+            value = fields.get(name)
+            try:
+                parts = _relative(value)
+            except InstallError as exc:
+                raise InstallError("LAN certificate and key must be relative paths under private/") from exc
+            if len(parts) != 2 or parts[0] != PRIVATE:
+                raise InstallError("LAN certificate and key must stay inside private/")
+            _, info = self.fs.read_file(f"{DEST}/{value}", 128 * 1024)
+            if (stat.S_IMODE(info.st_mode) != 0o600
+                    or (info.st_uid, info.st_gid)
+                        != (evidence["service_uid"], evidence["service_gid"])):
+                raise InstallError("LAN certificate/key file has unsafe owner or mode")
+        # Use the exact runtime parser; this validates schema, private IPv4 scope,
+        # bearer length, interface and certificate presence without opening a listener.
+        try:
+            from zoompilot.lan_supervisor import LANEnrollment
+            LANEnrollment.load(self.fs.path / DEST / PRIVATE / LAN_CONFIG,
+                               self.fs.path / DEST, None)
+        except (OSError, ValueError) as exc:
+            raise InstallError("private LAN enrollment failed its startup preflight") from exc
+        return current, current_sha, fields
+
+    @staticmethod
+    def _service_plan(operation: str, current_sha: str | None, evidence_sha: str,
+                      unit_bytes: bytes, service_state: dict) -> dict:
+        return {"schema": 1, "product": PRODUCT, "operation": operation,
+                "destination": DEST, "current_manifest_sha256": current_sha,
+                "target_evidence_sha256": evidence_sha, "unit_sha256": _sha(unit_bytes),
+                "service_state": service_state, "boot_enable": False}
+
+    def plan_activate(self, evidence: dict, expected_evidence_sha256: str) -> tuple[dict, str]:
+        validate_target_evidence(evidence, allow_synthetic=self.allow_synthetic)
+        evidence_sha = _sha(_canonical(evidence))
+        if evidence_sha != expected_evidence_sha256:
+            raise InstallError("target-evidence digest mismatch")
+        _, current_sha, _ = self._activation_prerequisites(evidence, require_no_marker=True)
+        service_state = self.service_boundary.inspect(stager.UNIT.encode("utf-8"))
+        if service_state["registered"] or service_state["active"] or service_state["boot_enabled"]:
+            raise InstallError("sender unit is already registered or active")
+        plan = self._service_plan("activate", current_sha, evidence_sha,
+                                  stager.UNIT.encode("utf-8"), service_state)
+        return plan, _sha(_canonical(plan))
+
+    def _read_marker_or_none(self, evidence: dict, evidence_sha: str) -> dict | None:
+        info = self.fs.stat(f"{DEST}/{PRIVATE}/{APPROVAL_MARKER}")
+        if info is None:
+            return None
+        return self._service_marker(stager.UNIT.encode("utf-8"), evidence, evidence_sha)
+
+    def plan_deactivate(self, evidence: dict, expected_evidence_sha256: str,
+                        *, recovery: bool = False) -> tuple[dict, str]:
+        validate_target_evidence(evidence, allow_synthetic=self.allow_synthetic)
+        evidence_sha = _sha(_canonical(evidence))
+        if evidence_sha != expected_evidence_sha256:
+            raise InstallError("target-evidence digest mismatch")
+        current, current_sha = self._current(evidence)
+        if current is None or current["status"] != "installed":
+            raise InstallError("an intact installed sender tree is required to deactivate its service")
+        marker = self._read_marker_or_none(evidence, evidence_sha)
+        service_state = self.service_boundary.inspect(stager.UNIT.encode("utf-8"))
+        if marker is None and not service_state["registered"]:
+            if recovery:
+                plan = self._service_plan("recover", current_sha, evidence_sha,
+                                          stager.UNIT.encode("utf-8"), service_state)
+                return plan, _sha(_canonical(plan))
+            raise InstallError("sender has no approved activation to deactivate")
+        if marker is None and not recovery:
+            raise InstallError("registered sender has no approval marker; use explicit recovery")
+        operation = "recover" if recovery else "deactivate"
+        plan = self._service_plan(operation, current_sha, evidence_sha,
+                                  stager.UNIT.encode("utf-8"), service_state)
+        if marker is not None:
+            plan["activation_plan_sha256"] = marker["activation_plan_sha256"]
+        return plan, _sha(_canonical(plan))
+
+    def _write_service_marker(self, plan_sha: str, evidence: dict, evidence_sha: str):
+        marker = {"schema": 1, "product": PRODUCT,
+                  "activation_plan_sha256": plan_sha,
+                  "target_evidence_sha256": evidence_sha,
+                  "unit_sha256": _sha(stager.UNIT.encode("utf-8")),
+                  "boot_enable": False}
+        self.fs.write_new(f"{DEST}/{PRIVATE}/{APPROVAL_MARKER}", _canonical(marker),
+                          0o600, evidence["service_uid"], evidence["service_gid"])
+
+    def _remove_service_marker(self, evidence: dict, evidence_sha: str):
+        if self.fs.stat(f"{DEST}/{PRIVATE}/{APPROVAL_MARKER}") is None:
+            return
+        self._service_marker(stager.UNIT.encode("utf-8"), evidence, evidence_sha)
+        self.fs.unlink(f"{DEST}/{PRIVATE}/{APPROVAL_MARKER}")
+
+    def activate_service(self, evidence: dict, expected_evidence_sha256: str,
+                         approved_plan_sha256: str) -> str:
+        with self.fs.transaction_lock():
+            plan, plan_sha = self.plan_activate(evidence, expected_evidence_sha256)
+            if approved_plan_sha256 != plan_sha:
+                raise InstallError("approval digest does not match the current service activation plan")
+            evidence_sha = plan["target_evidence_sha256"]
+            self._write_service_marker(plan_sha, evidence, evidence_sha)
+            try:
+                state = self.service_boundary.activate(stager.UNIT.encode("utf-8"))
+                if not state["active"] or state["boot_enabled"]:
+                    raise InstallError("service activation state is not manual-only and active")
+            except Exception as exc:
+                try:
+                    self.service_boundary.recover(stager.UNIT.encode("utf-8"))
+                    self._remove_service_marker(evidence, evidence_sha)
+                except Exception as recovery_error:
+                    raise InstallError("service activation failed; run recover-service with the exact target evidence") from recovery_error
+                raise InstallError("service activation failed and project-only rollback completed") from exc
+            return "active-manual-only"
+
+    def deactivate_service(self, evidence: dict, expected_evidence_sha256: str,
+                           approved_plan_sha256: str, *, recovery: bool = False) -> str:
+        with self.fs.transaction_lock():
+            plan, plan_sha = self.plan_deactivate(evidence, expected_evidence_sha256,
+                                                  recovery=recovery)
+            if approved_plan_sha256 != plan_sha:
+                raise InstallError("approval digest does not match the current service removal plan")
+            self.service_boundary.deactivate(stager.UNIT.encode("utf-8"))
+            self._remove_service_marker(evidence, plan["target_evidence_sha256"])
+            return "service-inactive-unregistered"
+
+    def service_status(self, evidence: dict, expected_evidence_sha256: str) -> dict:
+        validate_target_evidence(evidence, allow_synthetic=self.allow_synthetic)
+        evidence_sha = _sha(_canonical(evidence))
+        if evidence_sha != expected_evidence_sha256:
+            raise InstallError("target-evidence digest mismatch")
+        current, current_sha = self._current(evidence)
+        if current is None or current["status"] != "installed":
+            return {"installed": False, "service": "absent", "boot_enabled": False}
+        marker = self._read_marker_or_none(evidence, evidence_sha)
+        state = self.service_boundary.inspect(stager.UNIT.encode("utf-8"))
+        if state["registered"] and marker is None:
+            service_state = "recovery-required"
+        elif marker is not None and not state["registered"]:
+            service_state = "recovery-required"
+        elif state["active"]:
+            service_state = "active"
+        else:
+            service_state = "inactive"
+        return {"installed": True, "service": service_state,
+                "registered": state["registered"], "active": state["active"],
+                "boot_enabled": state["boot_enabled"], "version_code": current["version_code"],
+                "manifest_sha256": current_sha}
+
 
 def _read_evidence_cli(path: Path, expected_digest: str) -> tuple[dict, str]:
     if not isinstance(expected_digest, str) or not DIGEST.fullmatch(expected_digest):
@@ -1155,18 +1576,43 @@ def _cli(argv=None) -> int:
     recovery = sub.add_parser("recover", help="recover an interrupted inactive transaction")
     recovery.add_argument("--target-evidence", type=Path, required=True)
     recovery.add_argument("--target-evidence-sha256", required=True)
+    plan_activate = sub.add_parser("plan-activate", help="plan manual-only project sender activation")
+    plan_activate.add_argument("--target-evidence", type=Path, required=True)
+    plan_activate.add_argument("--target-evidence-sha256", required=True)
+    activate = sub.add_parser("activate", help="register and start only the approved project unit; never enable at boot")
+    activate.add_argument("--target-evidence", type=Path, required=True)
+    activate.add_argument("--target-evidence-sha256", required=True)
+    activate.add_argument("--approve-plan-sha256", required=True)
+    service_status = sub.add_parser("status-service", help="read-only installation and project service status")
+    service_status.add_argument("--target-evidence", type=Path, required=True)
+    service_status.add_argument("--target-evidence-sha256", required=True)
+    plan_deactivate = sub.add_parser("plan-deactivate", help="plan stopping and unregistering only this project unit")
+    plan_deactivate.add_argument("--target-evidence", type=Path, required=True)
+    plan_deactivate.add_argument("--target-evidence-sha256", required=True)
+    deactivate = sub.add_parser("deactivate", help="stop and unregister only the exact project-owned unit")
+    deactivate.add_argument("--target-evidence", type=Path, required=True)
+    deactivate.add_argument("--target-evidence-sha256", required=True)
+    deactivate.add_argument("--approve-plan-sha256", required=True)
+    plan_recover_service = sub.add_parser("plan-recover-service", help="plan idempotent service interruption recovery")
+    plan_recover_service.add_argument("--target-evidence", type=Path, required=True)
+    plan_recover_service.add_argument("--target-evidence-sha256", required=True)
+    recover_service = sub.add_parser("recover-service", help="stop/remove only an exact interrupted project unit")
+    recover_service.add_argument("--target-evidence", type=Path, required=True)
+    recover_service.add_argument("--target-evidence-sha256", required=True)
+    recover_service.add_argument("--approve-plan-sha256", required=True)
     args = parser.parse_args(argv)
     if sys.platform != "linux":
         parser.error("real target operations are supported only on Linux AGNOS")
-    if args.action in {"apply", "remove", "recover"} and os.geteuid() != 0:
-        parser.error("placement changes require root; this command does not use sudo")
+    mutating = {"apply", "remove", "recover", "activate", "deactivate", "recover-service"}
+    if args.action in mutating and os.geteuid() != 0:
+        parser.error("placement/service changes require root; this command does not use sudo")
     if Path("/data").is_symlink() or not Path("/data").is_dir():
         parser.error("required AGNOS /data directory is missing or unsafe")
     try:
         evidence, evidence_sha = _read_evidence_cli(args.target_evidence, args.target_evidence_sha256)
         validate_runtime_identity(evidence)
         with SafeRoot(Path("/data"), expected_uid=0, expected_gid=0) as fs:
-            boundary = SystemdReadOnlyBoundary(evidence["systemctl_path"], evidence["systemctl_sha256"])
+            boundary = SystemdProjectBoundary(evidence["systemctl_path"], evidence["systemctl_sha256"])
             installer = SenderInstaller(fs, boundary, allow_synthetic=False)
             if args.action == "plan":
                 plan_value, plan_sha, _ = installer.plan_install(
@@ -1182,10 +1628,31 @@ def _cli(argv=None) -> int:
             elif args.action == "remove":
                 result = installer.apply_remove(evidence, evidence_sha, args.approve_plan_sha256)
                 print(json.dumps({"result": result, "private_state": "preserved"}, sort_keys=True))
-            else:
+            elif args.action == "recover":
                 installer.service_boundary.assert_inactive_and_unregistered()
                 result = installer.recover(evidence)
                 print(json.dumps({"result": result, "activation": "inactive"}, sort_keys=True))
+            elif args.action == "plan-activate":
+                plan_value, plan_sha = installer.plan_activate(evidence, evidence_sha)
+                print(json.dumps({"plan": plan_value, "approval_sha256": plan_sha}, sort_keys=True))
+            elif args.action == "activate":
+                result = installer.activate_service(evidence, evidence_sha, args.approve_plan_sha256)
+                print(json.dumps({"result": result, "boot_enabled": False}, sort_keys=True))
+            elif args.action == "status-service":
+                print(json.dumps(installer.service_status(evidence, evidence_sha), sort_keys=True))
+            elif args.action == "plan-deactivate":
+                plan_value, plan_sha = installer.plan_deactivate(evidence, evidence_sha)
+                print(json.dumps({"plan": plan_value, "approval_sha256": plan_sha}, sort_keys=True))
+            elif args.action == "deactivate":
+                result = installer.deactivate_service(evidence, evidence_sha, args.approve_plan_sha256)
+                print(json.dumps({"result": result, "boot_enabled": False}, sort_keys=True))
+            elif args.action == "plan-recover-service":
+                plan_value, plan_sha = installer.plan_deactivate(evidence, evidence_sha, recovery=True)
+                print(json.dumps({"plan": plan_value, "approval_sha256": plan_sha}, sort_keys=True))
+            else:
+                result = installer.deactivate_service(evidence, evidence_sha,
+                                                      args.approve_plan_sha256, recovery=True)
+                print(json.dumps({"result": result, "boot_enabled": False}, sort_keys=True))
     except (InstallError, OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"WebRTC sender install refused: {exc}", file=sys.stderr)
         return 1

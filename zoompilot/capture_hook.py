@@ -1,9 +1,10 @@
-"""Optional, on-demand renderer frame publisher for the ZoomPilot bridge.
+"""Optional, on-demand raw-IPC or legacy JPEG renderer bridge.
 
 This module is copied into openpilot's UI package by install_capture.py. The
-render thread only checks a cached interest flag and makes a single bounded
-copy when a receiver is waiting. JPEG encoding and HTTP I/O run in a daemon
-thread. Capture is inactive unless a bridge URL and bearer token are set.
+render thread makes at most one bounded copy when a receiver is waiting. Raw
+IPC activation is read once from the exact sender approval marker; otherwise
+the legacy JPEG publisher requires its loopback URL and bearer token. JPEG
+encoding and HTTP I/O run in a daemon thread.
 """
 
 from __future__ import annotations
@@ -23,6 +24,8 @@ from urllib.parse import urlsplit
 
 
 _MANAGED_CONFIG = Path("/data/5w-comma-mirror/capture.json")
+_RAW_UI_APPROVAL = Path("/data/5w-comma-mirror-webrtc/private/approved")
+_RAW_UI_FIXED_SOCKET = "/data/5w-comma-mirror-webrtc/private/ui.sock"
 
 
 _SETTINGS_ERROR = "configuration_missing"
@@ -94,6 +97,59 @@ _RAW_UI_ENV = "ZOOMPILOT_RAW_UI_IPC"
 _RAW_UI_SOCKET_ENV = "ZOOMPILOT_RAW_UI_IPC_SOCKET"
 _raw_adapter = None
 _raw_adapter_error = False
+
+
+def _load_managed_raw_ui_socket(marker_path: Path = _RAW_UI_APPROVAL) -> str | None:
+  """Load the installer's explicit activation marker once, never per frame."""
+  descriptor = -1
+  try:
+    descriptor = os.open(marker_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0))
+    info = os.fstat(descriptor)
+    if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+        or info.st_uid != os.getuid() or info.st_size > 4096):
+      return None
+    chunks = []
+    remaining = 4097
+    while remaining:
+      chunk = os.read(descriptor, min(4096, remaining))
+      if not chunk:
+        break
+      chunks.append(chunk)
+      remaining -= len(chunk)
+    raw = b"".join(chunks)
+    if len(raw) > 4096:
+      return None
+    value = json.loads(raw.decode("utf-8"))
+    required = {"schema", "product", "activation_plan_sha256", "target_evidence_sha256",
+                "unit_sha256", "boot_enable"}
+    digest = lambda item: isinstance(item, str) and len(item) == 64 and all(c in "0123456789abcdef" for c in item)
+    if (not isinstance(value, dict) or set(value) != required
+        or type(value.get("schema")) is not int or value["schema"] != 1
+        or value.get("product") != "5w-comma-mirror-webrtc"
+        or value.get("boot_enable") is not False
+        or not all(digest(value.get(name)) for name in
+                   ("activation_plan_sha256", "target_evidence_sha256", "unit_sha256"))
+        or raw != (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")):
+      return None
+    return _RAW_UI_FIXED_SOCKET
+  except (OSError, ValueError, TypeError):
+    return None
+  finally:
+    if descriptor >= 0:
+      os.close(descriptor)
+
+
+_MANAGED_RAW_UI_SOCKET = _load_managed_raw_ui_socket()
+
+
+def _raw_ui_socket_path() -> str | None:
+  # Environment activation remains a local development/test override. The
+  # installed sender config is fixed-path and loaded once, outside rendering.
+  if os.environ.get(_RAW_UI_ENV) == "1":
+    path = os.environ.get(_RAW_UI_SOCKET_ENV, "")
+    return path if path and os.path.isabs(path) else None
+  return _MANAGED_RAW_UI_SOCKET
 _last_diagnostic_time = 0.0
 _last_error_print_time = 0.0
 _last_printed_error = "none"
@@ -260,7 +316,7 @@ def _check_interest(now: float) -> bool:
 def capture(read_screen) -> None:
   """Queue the latest screen only while an authenticated client is waiting."""
   global _worker_started, _last_capture_time, _capture_window_start, _capture_window_count
-  if os.environ.get(_RAW_UI_ENV) == "1":
+  if _raw_ui_socket_path() is not None or os.environ.get(_RAW_UI_ENV) == "1":
     _capture_raw_ipc(read_screen)
     return
   _diag_count("calls")
@@ -342,13 +398,13 @@ def capture(read_screen) -> None:
 
 
 def _capture_raw_ipc(read_screen) -> None:
-  """Opt-in development path; default JPEG behavior above remains unchanged."""
+  """Opt-in private UI IPC path; the existing JPEG branch remains the default."""
   global _raw_adapter, _raw_adapter_error
   if _raw_adapter_error:
     return
   try:
-    path = os.environ.get(_RAW_UI_SOCKET_ENV, "")
-    if not path or not os.path.isabs(path):
+    path = _raw_ui_socket_path()
+    if not path:
       _raw_adapter_error = True
       return
     if _raw_adapter is None:

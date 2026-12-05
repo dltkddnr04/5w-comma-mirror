@@ -10,6 +10,17 @@ from scripts import stage_webrtc_sender as sender
 from zoompilot.feed_dispatcher import MirrorIntegrationProcess, _parse_args
 
 
+def _stage(root, binary):
+    helper = root.parent / f"{root.name}-encoder-fixture"
+    header = bytearray(64)
+    header[:7] = b"\x7fELF\x02\x01\x01"
+    header[16:18] = (3).to_bytes(2, "little")
+    header[18:20] = (183).to_bytes(2, "little")
+    header[20:24] = (1).to_bytes(4, "little")
+    helper.write_bytes(bytes(header) + b"synthetic native encoder fixture")
+    return sender.stage(root, binary, helper)
+
+
 class SenderStageTest(unittest.TestCase):
     def test_stage_status_no_clobber_and_remove(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -18,9 +29,9 @@ class SenderStageTest(unittest.TestCase):
             binary = base / "fixture"
             binary.write_bytes(b"synthetic binary fixture")
             with patch.object(sender, "validate_binary", return_value=None):
-                sender.stage(root, binary)
+                _stage(root, binary)
                 initial = sender.status(root)
-                self.assertEqual(sender.stage(root, binary), initial)
+                self.assertEqual(_stage(root, binary), initial)
                 self.assertEqual(sender.status(root), initial)
             self.assertTrue(initial["private_directory_empty"])
             self.assertFalse(initial["activation_default"])
@@ -42,7 +53,7 @@ class SenderStageTest(unittest.TestCase):
             self.assertFalse(any(token in unit for token in ("Bearer ", "token=", "password=")))
             (root / "private/lan.json").write_text("{}")
             with patch.object(sender, "validate_binary", return_value=None):
-                self.assertFalse(sender.stage(root, binary)["private_directory_empty"])
+                self.assertFalse(_stage(root, binary)["private_directory_empty"])
             self.assertEqual((root / "private/lan.json").read_text(), "{}")
             with self.assertRaises(ValueError):
                 sender.remove(root)
@@ -60,7 +71,7 @@ class SenderStageTest(unittest.TestCase):
             metadata = Mock(stdout="path\tother/module\nbuild\tGOOS=linux\nbuild\tGOARCH=arm64\nbuild\tCGO_ENABLED=0\n")
             with patch.object(sender.subprocess, "run", return_value=metadata):
                 with self.assertRaisesRegex(ValueError, "expected the Linux ARM64 static"):
-                    sender.stage(root, binary)
+                    _stage(root, binary)
             self.assertFalse(root.exists())
 
     def test_staging_contains_only_pinned_capture_and_sender_files(self):
@@ -69,7 +80,7 @@ class SenderStageTest(unittest.TestCase):
             root, binary = base / "staged", base / "fixture"
             binary.write_bytes(b"synthetic binary fixture")
             with patch.object(sender, "validate_binary", return_value=None):
-                sender.stage(root, binary)
+                _stage(root, binary)
             self.assertEqual((root / f"{sender.NAME}.service").read_text(), sender.UNIT)
             self.assertEqual(set(sender.SOURCES), {
                 path.relative_to(root).as_posix() for path in root.rglob("*.py")
@@ -92,7 +103,7 @@ class SenderStageTest(unittest.TestCase):
             root, binary = base / "staged", base / "fixture"
             binary.write_bytes(b"synthetic binary fixture")
             with patch.object(sender, "validate_binary", return_value=None):
-                sender.stage(root, binary)
+                _stage(root, binary)
             original_manifest_digest = sender.status(root)["manifest_sha256"]
             (root / "private/operator-fixture.txt").write_text("synthetic-private", encoding="utf-8")
             # Private files are excluded from the staged payload manifest but
@@ -118,7 +129,7 @@ class SenderStageTest(unittest.TestCase):
             root, binary = base / "staged", base / "fixture"
             binary.write_bytes(b"synthetic binary fixture")
             with patch.object(sender, "validate_binary", return_value=None):
-                sender.stage(root, binary)
+                _stage(root, binary)
             target = root / "bin/mirror-integration"
             target.chmod(0o777)
             with self.assertRaisesRegex(ValueError, "permissions"):
@@ -198,7 +209,7 @@ class SenderStageTest(unittest.TestCase):
             staged, binary = base / "staged", base / "fixture"
             binary.write_bytes(b"synthetic binary fixture")
             with patch.object(sender, "validate_binary", return_value=None):
-                sender.stage(staged, binary)
+                _stage(staged, binary)
             for failure, expected_events in (("register", ["register"]),
                                              ("start", ["register", "start"])):
                 fake_root = base / f"fake-root-{failure}"
@@ -224,8 +235,9 @@ class SenderStageTest(unittest.TestCase):
             with patch.object(sender, "validate_binary", return_value=None), \
                     patch.object(sender.shutil, "copyfile", side_effect=OSError("fixture failure")):
                 with self.assertRaisesRegex(OSError, "fixture failure"):
-                    sender.stage(base / "staged", base / "fixture")
-            self.assertEqual(list(base.iterdir()), [])
+                    _stage(base / "staged", base / "fixture")
+            self.assertFalse((base / "staged").exists())
+            self.assertTrue((base / "staged-encoder-fixture").is_file())
 
     def test_lan_config_forwarded_only_when_requested(self):
         defaults = MirrorIntegrationProcess().command()

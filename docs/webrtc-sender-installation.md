@@ -3,10 +3,11 @@
 This is a target-side placement tool for the optional WebRTC sender. It is
 separate from `comma/provision.py` and does not modify the installed JPEG
 preview, ZoomPilot checkout, renderer hook, account database, or OEM files.
-It places an exact payload and its unit template under
-`/data/5w-comma-mirror-webrtc`; it does **not** copy the unit to systemd's unit
-directory, reload systemd, enable boot startup, or start a service. The sender
-therefore remains inactive.
+Normal placement only puts an exact payload and disabled-by-default unit
+template under `/data/5w-comma-mirror-webrtc`; it does not register, reload,
+enable, or start a service. Separate explicitly approved `activate` and
+`deactivate` actions exist for a reviewed target. Activation is manual-only
+and never enables boot startup. No real activation was performed here.
 
 ## Current readiness
 
@@ -18,6 +19,9 @@ the service account's V4L2 H.264 access are installer preconditions encoded
 from the current proposed stage. They are **not verified device facts**. The
 production CLI rejects synthetic evidence and mismatches. It must remain
 unused until sanitized read-only target facts have been collected and reviewed.
+The owner-reported node path and pinned-source driver strings below are not
+substitutes for the target `QUERYCAP`, service-access, format, and profile
+checks.
 
 The stage manifest is an unsigned integrity inventory. A digest supplied
 independently can bind an install plan to exact bytes, but it is not a code
@@ -35,7 +39,14 @@ service account UID, primary GID/group and supplemental groups, Python version
 and imports, the canonical root-owned `systemctl` executable path and
 SHA-256, `/data` filesystem and same-filesystem atomic rename result, systemd
 unit search directory, and read-only H.264 V4L2 format/access probe under the
-intended service account. The CLI checks that the running OS is Linux ARM64
+intended service account. For encoding, the contract requires the exact
+`msm-v4l2-helper` backend and `/dev/v4l/by-path/platform-aa00000.qcom_vidc-video-index1`,
+`msm_vidc_driver` / `msm_vidc_venc`, NV12 input, H264 output, and requested
+Constrained Baseline/CAVLC settings. This declaration is a compatibility
+precondition only; it does not prove that the kernel accepted controls or
+produced a compliant stream. The helper must recheck the opened node,
+capabilities, negotiated formats, and emitted SPS at every runtime start and
+fail closed before publishing if any check differs. The CLI checks that the running OS is Linux ARM64
 and the local `comma` account UID/GID and groups match the reviewed evidence.
 It resolves `systemctl` only from `/usr/bin/systemctl` or `/bin/systemctl`,
 verifies the root-owned non-writable binary against the evidence digest, and
@@ -80,7 +91,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_webrtc_sender_install -
 These are filesystem/software tests. They do not show that installation,
 systemd, the service account, the capture hook, V4L2, or WebRTC works on AGNOS.
 
-## Future operator sequence (not run here)
+## Explicit manual activation sequence (not run here)
 
 Once all target evidence and release provenance are reviewed, an operator can
 stage the reviewed ARM64 sender, independently record the stage manifest
@@ -96,35 +107,102 @@ python3 scripts/install_webrtc_sender.py plan \
   --version-code 1
 ```
 
-Only after reviewing the exact plan and its `approval_sha256`, the operator
-would repeat the same inputs with `apply` and
-`--approve-plan-sha256 '<exact plan approval SHA-256>'`. `recover` accepts the
-reviewed evidence file and recovers an interrupted inactive transaction.
-`plan-remove` and `remove` remove only the owned sender payload; they retain
-`private/` as a mode-0700 tombstone so configuration is not silently erased.
-There is intentionally no private-data purge operation in this tool.
+Only after an inactive placement has been independently reviewed, the operator
+has collected real target evidence, and private enrollment has been created
+with a trusted TLS certificate/key, a 32-byte token and a specifically
+approved private interface, should the operator review `plan-activate`:
 
-All real CLI operations require Linux, a real `/data` directory with safe
+```sh
+python3 scripts/install_webrtc_sender.py plan-activate \
+  --target-evidence /path/to/sanitized-target-evidence.json \
+  --target-evidence-sha256 '<reviewed evidence file SHA-256>'
+```
+
+After reviewing the complete plan, its exact installed manifest/unit/evidence
+digests, and the parked test preconditions, activation requires the exact
+printed approval digest:
+
+```sh
+python3 scripts/install_webrtc_sender.py activate \
+  --target-evidence /path/to/sanitized-target-evidence.json \
+  --target-evidence-sha256 '<reviewed evidence file SHA-256>' \
+  --approve-plan-sha256 '<exact activation plan SHA-256>'
+```
+
+Activation checks `/data/openpilot` for the pinned renderer hook and exact
+installed helper bytes before writing the approval marker. The updated hook
+reads that mode-0600 marker once when the UI process imports it and then sends
+owned RGBA frames only to the fixed `/data/5w-comma-mirror-webrtc/private/ui.sock`.
+It does not use the sender's network endpoint, alter ZoomPilot's systemd
+environment, or edit the old capture configuration. A missing or changed hook
+blocks activation. After a successful activation, the UI process must be
+restarted through the normal supported UI lifecycle for the hook to observe
+the new marker. After deactivation, restart it again to restore the old
+loopback JPEG hook path. No legacy JPEG unit/config/source is removed or
+rewritten by these actions; the UI restart behavior itself still needs parked
+AGNOS validation. If the process cannot be restarted through the normal
+supported path, leave the sender inactive and retain the existing preview.
+
+The activation action writes the canonical private `approved` marker required
+by the sender, registers only the exact project unit, and starts it manually.
+There is no `systemctl enable` path and the unit has no `[Install]` section.
+The marker schema is `{schema, product, activation_plan_sha256,
+target_evidence_sha256, unit_sha256, boot_enable}` with `schema=1`, the fixed
+product ID, all hashes as lowercase SHA-256 hex, and `boot_enable=false`. It is
+canonical compact sorted JSON plus a newline, mode 0600 and service-owned. Its
+parent `private/` must be mode 0700 and service-owned. This is the same marker
+validated by the runtime supervisor. Activation refuses missing/stale target
+facts, an uninstalled or changing bundle, missing/invalid LAN enrollment or
+TLS files, unsafe file modes, fewer than one measured native V4L2 encoder
+session, an existing marker, or any non-exact/unknown systemd registration.
+It never changes ZoomPilot, the legacy service, stock system files, camera
+recording or vehicle controls.
+
+Status is read-only:
+
+```sh
+python3 scripts/install_webrtc_sender.py status-service \
+  --target-evidence /path/to/sanitized-target-evidence.json \
+  --target-evidence-sha256 '<reviewed evidence file SHA-256>'
+```
+
+For normal shutdown/reversal, review `plan-deactivate`, then apply `deactivate`
+with its exact approval digest. An interrupted activation or deactivation
+reports recovery-required; review `plan-recover-service`, then run
+`recover-service` with that exact digest. Recovery stops and unregisters only
+the exact project-owned unit, and removes only the matching approval marker.
+If the unit, marker, digest, ownership or mode is unexpected, it refuses and
+leaves state for operator review. No boot enablement is ever undone or
+modified. The existing `recover` action is only for interrupted payload
+placement. `plan-remove` and `remove` remove only the owned sender payload;
+they retain `private/` as a mode-0700 tombstone so configuration is not
+silently erased. There is intentionally no private-data purge operation.
+
+All real CLI operations require Linux ARM64, a real `/data` directory with safe
 ownership/mode, matching target evidence, a non-symlink bundle, and an
-inactive/unregistered sender unit. `plan` and `plan-remove` are read-only;
-`apply`, `remove` and `recover` require root and never invoke `sudo`. The
-systemd check is read-only. An existing
-or unknown destination, active/registered unit, symlink, unreviewed digest,
-unsupported target, or unrecognized tree is refused before placement. No
-real CLI operation was run during this change.
+inactive/unregistered sender unit for placement. Plan actions are read-only;
+placement, service activation/deactivation and recovery require root and never
+invoke `sudo`. The real systemd boundary resolves and verifies the fixed,
+root-owned `/usr/bin/systemctl` or `/bin/systemctl` against target evidence,
+uses an explicit minimal environment, and accepts only the exact project unit.
+Service actions are not executed by the tests or on this Mac. Unknown units,
+symlinks, unreviewed digests, missing capacity evidence, unsupported targets,
+or unrecognized trees are refused.
 
 ## Still required before activation or release
 
 - Collect and review real target evidence while parked; confirm the `comma`
   account and its access to the existing UI socket and camera/encoder nodes.
-- Verify the staged Python imports and target FFmpeg/V4L2 H.264 profile on the
+- Verify the staged Python imports and target MSM VIDC H.264 profile on the
   exact AGNOS build without starting ZoomPilot or affecting recordings.
 - Review a trusted signed release bundle and maintain the production signing
   continuity; the current local stage is unsigned.
-- Separately implement and review unit registration, enable/start readiness,
-  DHCP rebinding and service health only after the target facts support them.
+- Verify systemd registration/start readiness, DHCP rebinding and service
+  health on the exact parked target; software fakes do not establish AGNOS
+  behavior.
 - Perform parked install/update/interruption rollback/removal and then Gen5W
   LAN, OEM overlay priority, decoder, resource and freshness acceptance.
 
-Until those gates pass, this is an offline-tested inactive placement mechanism,
-not a deployable or hardware-accepted installer.
+Until those gates pass, the activation lifecycle is only fake-boundary tested;
+this is not a deployable or hardware-accepted installer. No target service,
+network listener, capture hook, or V4L2 session has been started in this work.

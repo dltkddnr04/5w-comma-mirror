@@ -32,7 +32,8 @@ ROOT = Path(__file__).resolve().parents[1]
 VIEWER_ASSETS = ("CommaMirror.apk", "comma.mirror.zip", "comma.mirror-usb.zip")
 SENDER_ASSETS = (
     "BUILD-INFO.txt", "ELF-HEADER.txt", "README.txt", "SOURCE-SHA", "SHA256SUMS",
-    "STAGE-MANIFEST-SHA256", "comma-mirror-webrtc-sender-unsigned.tar.gz",
+    "STAGE-MANIFEST-SHA256", "ENCODER-BUILD-INFO.txt", "ENCODER-ELF-HEADER.txt",
+    "ENCODER-ELF-NEEDED.txt", "comma-mirror-webrtc-sender-unsigned.tar.gz",
     "comma-mirror-webrtc-installer-sources.tar.gz",
 )
 SENDER_ARCHIVE = "comma-mirror-webrtc-sender-unsigned.tar.gz"
@@ -280,6 +281,77 @@ def validate_linux_arm64_sender(binary: Path, source_sha: str) -> dict[str, str]
             "go_build_source_sha": source_sha}
 
 
+def validate_native_encoder(stage: Path, data: dict[str, bytes], source_sha: str) -> dict[str, str]:
+    """Bind the native V4L2 helper bytes and build evidence to this exact source.
+
+    These checks prove package shape and CI provenance fields, not that the
+    MSM VIDC driver or the target's C runtime will run the helper.
+    """
+    helper = stage / sender_stager.ENCODER_PATH
+    helper_bytes = _read_limited(helper, sender_stager.MAX_ENCODER_BYTES,
+                                 "staged native V4L2 helper")
+    sender_stager.validate_encoder_bytes(helper_bytes)
+
+    build_raw = data["ENCODER-BUILD-INFO.txt"]
+    try:
+        build_lines = build_raw.decode("ascii").splitlines()
+    except UnicodeError as error:
+        raise ValueError("Native helper build information must be ASCII") from error
+    build_info = {}
+    for line in build_lines:
+        if "=" not in line:
+            raise ValueError("Native helper build information is malformed")
+        key, value = line.split("=", 1)
+        if key in build_info or not value:
+            raise ValueError("Native helper build information has duplicate or empty fields")
+        build_info[key] = value
+    expected_keys = {"source_sha", "compiler", "compiler_version",
+                     "encoder_source_sha256", "helper_sha256"}
+    if set(build_info) != expected_keys:
+        raise ValueError("Native helper build information has an unexpected field inventory")
+    if (build_info["source_sha"] != source_sha
+            or build_info["compiler"] != "aarch64-linux-gnu-g++"
+            or not re.fullmatch(r"[0-9][A-Za-z0-9.+~:-]{0,63}", build_info["compiler_version"])):
+        raise ValueError("Native helper build information does not match the pinned target toolchain/source")
+    expected_source_hash = sha256_file(ROOT / "native/v4l2_encoder_helper.cc")
+    if build_info["encoder_source_sha256"] != expected_source_hash:
+        raise ValueError("Native helper source digest differs from the exact source checkout")
+    helper_hash = hashlib.sha256(helper_bytes).hexdigest()
+    if build_info["helper_sha256"] != helper_hash:
+        raise ValueError("Native helper build digest differs from the staged executable")
+    manifest = json.loads((stage / sender_stager.MANIFEST).read_text(encoding="utf-8"))
+    if manifest.get("encoder_sha256") != helper_hash:
+        raise ValueError("Native helper digest differs from its stage ownership manifest")
+
+    header = data["ENCODER-ELF-HEADER.txt"].decode("utf-8", errors="strict")
+    if (not re.search(r"(?m)^\s*Class:\s*ELF64\s*$", header)
+            or not re.search(r"(?m)^\s*Machine:\s*AArch64\s*$", header)):
+        raise ValueError("Native helper build is not a verified ELF64/AArch64 target")
+    needed = data["ENCODER-ELF-NEEDED.txt"].decode("utf-8", errors="strict")
+    allowed_libraries = {"libc.so.6", "libm.so.6", "librt.so.1", "libpthread.so.0",
+                         "ld-linux-aarch64.so.1"}
+    parsed_dependencies = []
+    for line in needed.splitlines():
+        if "NEEDED" not in line:
+            continue
+        match = re.search(r"\(NEEDED\).*Shared library: \[([^\]]+)\]", line)
+        if not match:
+            raise ValueError("Native helper ELF dependency report is malformed")
+        library = match.group(1)
+        if library not in allowed_libraries:
+            raise ValueError(f"Native helper has an unsupported ELF dependency: {library}")
+        parsed_dependencies.append(library)
+    if len(parsed_dependencies) != len(set(parsed_dependencies)):
+        raise ValueError("Native helper ELF dependency report contains duplicates")
+    if re.search(r"libstdc\+\+|libgcc_s", needed):
+        raise ValueError("Native helper must not depend on dynamic C++ runtime libraries")
+    return {"helper_sha256": helper_hash, "compiler": build_info["compiler"],
+            "compiler_version": build_info["compiler_version"],
+            "source_sha": source_sha, "encoder_source_sha256": expected_source_hash,
+            "elf_class": "ELF64", "elf_machine": "AArch64",
+            "needed_libraries": parsed_dependencies}
+
+
 def validate_sender_artifact(artifact: Path, expected_digest: str, run_id: str, source_sha: str) -> dict:
     if not SOURCE_SHA.fullmatch(source_sha):
         raise ValueError("Expected an externally supplied exact source SHA")
@@ -341,6 +413,7 @@ def validate_sender_artifact(artifact: Path, expected_digest: str, run_id: str, 
         executable_facts = validate_linux_arm64_sender(
             stage / "bin/mirror-integration", source_sha,
         )
+        encoder_facts = validate_native_encoder(stage, data, source_sha)
         stage_manifest_sha = sha256_file(stage / sender_stager.MANIFEST)
         manifest_line = data["STAGE-MANIFEST-SHA256"].decode("ascii").strip().splitlines()
         if manifest_line != [f"{stage_manifest_sha}  manifest.json"]:
@@ -354,6 +427,7 @@ def validate_sender_artifact(artifact: Path, expected_digest: str, run_id: str, 
             "binary_sha256": observed_stage["binary_sha256"],
             "stage_manifest_sha256": stage_manifest_sha,
             "executable": executable_facts,
+            "native_encoder": encoder_facts,
             "classification": "unsigned-stage-untrusted",
             "activation_default": False,
             "hardware_acceptance": "separately-bound-by-release-evidence",

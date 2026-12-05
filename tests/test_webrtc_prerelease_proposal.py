@@ -211,6 +211,42 @@ class PreviewProposalTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "not a valid Linux ELF64/AArch64"):
                 proposal.validate_linux_arm64_sender(binary, SOURCE_SHA)
 
+    def test_native_encoder_provenance_binds_helper_source_abi_and_dependencies(self):
+        with tempfile.TemporaryDirectory(prefix="comma-preview-native-elf-") as temp:
+            stage = Path(temp) / "stage"
+            helper = stage / proposal.sender_stager.ENCODER_PATH
+            helper.parent.mkdir(parents=True)
+            header = bytearray(64)
+            header[:7] = b"\x7fELF\x02\x01\x01"
+            struct.pack_into("<HHI", header, 16, 2, 183, 1)
+            helper.write_bytes(header + b"test-only fake target ELF")
+            (stage / proposal.sender_stager.MANIFEST).write_text(json.dumps({
+                "encoder_sha256": sha(helper.read_bytes()),
+            }), encoding="utf-8")
+            source_hash = sha((proposal.ROOT / "native/v4l2_encoder_helper.cc").read_bytes())
+            build = (f"source_sha={SOURCE_SHA}\ncompiler=aarch64-linux-gnu-g++\n"
+                     "compiler_version=13.3.0\n"
+                     f"encoder_source_sha256={source_hash}\n"
+                     f"helper_sha256={sha(helper.read_bytes())}\n").encode("ascii")
+            data = {
+                "ENCODER-BUILD-INFO.txt": build,
+                "ENCODER-ELF-HEADER.txt": b"  Class: ELF64\n  Machine: AArch64\n",
+                "ENCODER-ELF-NEEDED.txt": b"There is no dynamic section in this file.\n",
+            }
+            facts = proposal.validate_native_encoder(stage, data, SOURCE_SHA)
+            self.assertEqual(facts["elf_machine"], "AArch64")
+            self.assertEqual(facts["needed_libraries"], [])
+
+            data["ENCODER-ELF-NEEDED.txt"] = (
+                b" 0x00000001 (NEEDED) Shared library: [libstdc++.so.6]\n")
+            with self.assertRaisesRegex(ValueError, "unsupported ELF dependency"):
+                proposal.validate_native_encoder(stage, data, SOURCE_SHA)
+            data["ENCODER-ELF-NEEDED.txt"] = b"There is no dynamic section in this file.\n"
+            data["ENCODER-BUILD-INFO.txt"] = build.replace(
+                source_hash.encode("ascii"), b"0" * 64)
+            with self.assertRaisesRegex(ValueError, "source digest"):
+                proposal.validate_native_encoder(stage, data, SOURCE_SHA)
+
     def test_explicit_synthetic_hardware_receipt_never_passes(self):
         with tempfile.TemporaryDirectory(prefix="comma-preview-evidence-") as temp:
             root = Path(temp)

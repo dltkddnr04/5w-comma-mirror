@@ -20,7 +20,7 @@ func encodeFixtureEnvelope(kind byte, feed byte, profile byte, clock byte, epoch
 }
 
 func TestSourceEnvelopeV3PreservesClockEpochAndBrokerBoundary(t *testing.T) {
-	config := annexB([]byte{0x67, 0x42}, []byte{0x68, 0xce})
+	config := annexB([]byte{0x67, 0x42, 0xe0, 0x1f}, []byte{0x68, 0xce})
 	idr := annexB([]byte{0x65, 0xaa})
 	record := encodeFixtureEnvelope(1, 1, 0, 1, "boot-A", config, idr, 987654321)
 	envelope, err := ReadSourceEnvelope(bytes.NewReader(record))
@@ -69,7 +69,7 @@ func TestSourceEpochTransitionRequiresIDRAndRejectsOldEpoch(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sub.Close()
-	config := annexB([]byte{0x67, 0x42}, []byte{0x68, 0xce})
+	config := annexB([]byte{0x67, 0x42, 0xe0, 0x1f}, []byte{0x68, 0xce})
 	unit := AccessUnit{Feed: "wide", Profile: Primary, SourceEpoch: "a", ClockDomain: string(ClockBoottime), Timestamp: 10, Config: config, Payload: annexB([]byte{0x65, 1}), Keyframe: true}
 	if err = broker.Publish(unit); err != nil {
 		t.Fatal(err)

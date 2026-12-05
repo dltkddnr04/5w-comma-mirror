@@ -47,11 +47,21 @@ class SenderTransactionRehearsalTest(unittest.TestCase):
     def test_cli_rejects_unreviewed_artifact_before_staging(self):
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory) / "artifact"
+            encoder = Path(directory) / "encoder"
             binary.write_bytes(b"fixture")
+            header = bytearray(64)
+            header[:7] = b"\x7fELF\x02\x01\x01"
+            header[16:18] = (3).to_bytes(2, "little")
+            header[18:20] = (183).to_bytes(2, "little")
+            header[20:24] = (1).to_bytes(4, "little")
+            encoder.write_bytes(bytes(header) + b"synthetic")
             wrong_digest = hashlib.sha256(b"different").hexdigest()
+            encoder_digest = hashlib.sha256(encoder.read_bytes()).hexdigest()
             result = subprocess.run(
                 [sys.executable, str(ENTRY), "--candidate-binary", str(binary),
-                 "--expected-candidate-sha256", wrong_digest],
+                 "--expected-candidate-sha256", wrong_digest,
+                 "--candidate-encoder-binary", str(encoder),
+                 "--expected-encoder-sha256", encoder_digest],
                 capture_output=True, text=True, check=False, timeout=10,
             )
             self.assertEqual(result.returncode, 1)
@@ -84,7 +94,7 @@ class FakeRootTransactions(unittest.TestCase):
         self.apply(**self.first)
         approval = self.proposed(**self.next)
         baseline = self.snapshot()
-        for field in ("encoder_available", "service_account"):
+        for field in ("encoder_available", "encoder_max_sessions", "service_account"):
             with self.subTest(field=field):
                 changed = copy.deepcopy(self.environment)
                 changed["observed"]["comma4"].pop(field)
@@ -125,6 +135,19 @@ class FakeRootTransactions(unittest.TestCase):
         self.assertEqual(report["system_manager_invocations"], 0)
         self.assertFalse(report["release_eligible"])
         self.assertEqual(transaction._managed_files(candidate, empty_private=True), before)
+
+    def test_native_helper_is_part_of_fake_root_inventory_and_cannot_be_tampered(self):
+        candidate = self.next["candidate"]
+        helper = candidate / transaction.sender.ENCODER_PATH
+        self.assertTrue(helper.is_file())
+        self.assertEqual(helper.stat().st_mode & 0o777, 0o755)
+        manifest_sha = transaction.sender.status(candidate)["manifest_sha256"]
+        original = helper.read_bytes()
+        helper.write_bytes(original + b"tamper")
+        with self.assertRaisesRegex(ValueError, "manifest|staged"):
+            transaction.rehearse(candidate_stage=candidate,
+                                 expected_stage_manifest=manifest_sha, version=14)
+        helper.write_bytes(original)
 
     def test_reviewed_staged_bundle_rejects_bad_external_digest_and_private_activation(self):
         candidate = self.next["candidate"]

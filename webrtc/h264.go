@@ -5,6 +5,27 @@ import (
 	"errors"
 )
 
+var negotiatedH264ProfileLevelID = [3]byte{0x42, 0xe0, 0x1f}
+
+// matchesNegotiatedH264Profile validates the SPS bytes against the exact
+// profile-level-id advertised by the receive-only clients. An encoder's
+// requested controls are not evidence of its resulting bitstream profile.
+func matchesNegotiatedH264Profile(nals [][]byte) bool {
+	for _, nal := range nals {
+		// RFC 6184 Table 5 defines profile_idc=42/profile-iop=x1xx0000 as
+		// Constrained Baseline. Both 42e01f and 42c01f therefore map to the
+		// receiver's constrained-baseline level-3.1 offer. Validate the SPS;
+		// never modify it or infer profile from requested encoder controls.
+		if len(nal) >= 4 && nal[0]&0x1f == 7 &&
+			nal[1] == negotiatedH264ProfileLevelID[0] &&
+			(nal[2]&0x4f) == 0x40 &&
+			nal[3] == negotiatedH264ProfileLevelID[2] {
+			return true
+		}
+	}
+	return false
+}
+
 const (
 	maxAccessUnitBytes  = 8 << 20 // parser safety cap for standalone parsing
 	maxCodecConfigBytes = 64 << 10

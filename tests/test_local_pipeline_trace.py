@@ -45,8 +45,13 @@ class LocalPipelineTraceTests(unittest.TestCase):
                               capture_output=True, text=True, timeout=5)
 
     def test_opt_in_is_not_allowed_in_lan_passive_or_probe_runs(self):
-        self.assertIsNone(_parse_args([]).local_performance_dir)
-        base = ["--go-binary", "/fixture/mirror-integration", "--local-performance-dir", str(self.out / "new")]
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            _parse_args([])
+        base = ["--go-binary", "/fixture/mirror-integration",
+                "--encoder-backend", "native-v4l2",
+                "--encoder-binary", "/data/5w-comma-mirror-webrtc/bin/msm-v4l2-encoder-helper",
+                "--approval-marker", "/data/5w-comma-mirror-webrtc/private/approved",
+                "--local-performance-dir", str(self.out / "new")]
         for change in (["--lan-config", "/fixture/lan.json"],
                        ["--road-source", "passive-h264"], ["--probe-only"]):
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit):

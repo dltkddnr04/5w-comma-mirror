@@ -14,7 +14,7 @@ import (
 )
 
 func cmipRecord(feed, kind, profile, clock byte, epoch string) []byte {
-	config := annexB([]byte{0x67, 0x42, 0x00, 0x1f}, []byte{0x68, 0xce})
+	config := annexB([]byte{0x67, 0x42, 0xe0, 0x1f}, []byte{0x68, 0xce})
 	payload := annexB([]byte{0x65, 0x01})
 	if kind == 2 {
 		payload = annexB([]byte{0x41, 0x02})
@@ -126,13 +126,17 @@ func TestIntegrationReadinessAndDemandAreLoopbackOnlyAndDriverFiltered(t *testin
 		t.Fatalf("demand status = %d", response.Code)
 	}
 	var demandResponse struct {
-		Feeds []webrtcmirror.SubscriberDemand `json:"feeds"`
+		Feeds            []webrtcmirror.SubscriberDemand `json:"feeds"`
+		KeyframeRequests []webrtcmirror.KeyframeRequest  `json:"keyframe_requests"`
 	}
 	if err := json.Unmarshal(response.Body.Bytes(), &demandResponse); err != nil {
 		t.Fatal(err)
 	}
 	if len(demandResponse.Feeds) != 6 {
 		t.Fatalf("demand should contain three feeds × two profiles; got %d", len(demandResponse.Feeds))
+	}
+	if len(demandResponse.KeyframeRequests) != 0 {
+		t.Fatalf("unexpected startup feedback: %#v", demandResponse.KeyframeRequests)
 	}
 	for _, demand := range demandResponse.Feeds {
 		if demand.Feed == "driver" {

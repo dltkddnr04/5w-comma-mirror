@@ -1,0 +1,217 @@
+#define NATIVE_V4L2_NO_MAIN
+#include "../v4l2_encoder_helper.cc"
+
+#include <cassert>
+#include <map>
+#include <unistd.h>
+
+namespace {
+std::vector<unsigned long> seen;
+std::map<uint32_t, int32_t> controls;
+unsigned int poll_calls=0, capture_eagain=0;
+uint32_t fake_rate_num=2, fake_rate_den=40;
+uint32_t fake_buffer_count=3;
+int fake_ioctl(int, unsigned long req, void *arg) {
+  seen.push_back(req);
+  if (req == VIDIOC_QUERYCAP) {
+    auto *c = static_cast<v4l2_capability *>(arg);
+    strcpy(reinterpret_cast<char *>(c->driver), "msm_vidc_driver");
+    strcpy(reinterpret_cast<char *>(c->card), "msm_vidc_venc");
+    c->capabilities = V4L2_CAP_STREAMING | V4L2_CAP_VIDEO_M2M_MPLANE;
+  } else if (req == VIDIOC_S_FMT) {
+    auto *f = static_cast<v4l2_format *>(arg);
+    assert(f->fmt.pix_mp.num_planes == 1);
+    assert(f->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_NV12 || f->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_H264);
+    assert(f->fmt.pix_mp.width == 640 && f->fmt.pix_mp.height == 360);
+    // Accept only exact source/coded dimensions. Deliberately no mock scaling.
+    if (f->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_NV12) {
+      f->fmt.pix_mp.plane_fmt[0].bytesperline = 640;
+      f->fmt.pix_mp.plane_fmt[0].sizeimage = 640*360*3/2;
+    } else {
+      f->fmt.pix_mp.plane_fmt[0].sizeimage = 1024*1024;
+    }
+  } else if (req == VIDIOC_S_PARM) {
+    auto *p = static_cast<v4l2_streamparm *>(arg);
+    assert(p->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+    assert(p->parm.output.timeperframe.numerator == 1);
+    assert(p->parm.output.timeperframe.denominator == 20);
+    p->parm.output.timeperframe.numerator = fake_rate_num;
+    p->parm.output.timeperframe.denominator = fake_rate_den;
+  } else if (req == VIDIOC_S_CTRL) {
+    auto *c = static_cast<v4l2_control *>(arg); controls[c->id] = c->value;
+  } else if (req == VIDIOC_G_CTRL) {
+    auto *c = static_cast<v4l2_control *>(arg); c->value = controls[c->id];
+  } else if (req == VIDIOC_REQBUFS) {
+    auto *r = static_cast<v4l2_requestbuffers *>(arg);
+    assert(r->memory == V4L2_MEMORY_USERPTR); if (r->count) r->count = fake_buffer_count;
+  } else if (req == VIDIOC_QBUF) {
+    auto *b = static_cast<v4l2_buffer *>(arg);
+    assert(b->memory == V4L2_MEMORY_USERPTR);
+    assert(b->length == 1);
+    assert(b->m.planes[0].m.userptr != 0);
+    assert(b->m.planes[0].reserved[0] > 0);
+    if (b->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
+      assert(b->m.planes[0].bytesused == b->m.planes[0].length); // contiguous NV12 Y+UV
+  } else if (req == VIDIOC_STREAMON) {
+    auto *type = static_cast<v4l2_buf_type *>(arg);
+    assert(*type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE || *type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+  } else if (req == VIDIOC_STREAMOFF) {
+    auto *type = static_cast<v4l2_buf_type *>(arg);
+    assert(*type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE || *type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+  } else if (req == VIDIOC_DQBUF) {
+    auto *b = static_cast<v4l2_buffer *>(arg);
+    assert(b->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+    ++capture_eagain; errno=EAGAIN; return -1;
+  } else {
+    assert(false && "unexpected ioctl in fake driver");
+  }
+  return 0;
+}
+int fake_poll(pollfd *fds, nfds_t count, int) {
+  assert(count==1 && (fds[0].events&POLLIN)); ++poll_calls; fds[0].revents=POLLIN; return 1;
+}
+}
+
+int main() {
+  ioctl_hook = fake_ioctl;
+  Args a; a.feed="wide"; a.format=Format::kNv12; a.profile=Profile::kPrimary;
+  a.width=640; a.height=360; a.stride=640; a.uv_offset=640*360;
+  a.out_width=640; a.out_height=360; a.fps=20; a.bitrate=1000000;
+  Device d; d.fd=9;
+  d.check_driver();
+  d.configure(a);
+  d.start();
+  assert(seen.front() == VIDIOC_QUERYCAP);
+  assert(std::count(seen.begin(), seen.end(), VIDIOC_S_FMT) == 2);
+  assert(std::count(seen.begin(), seen.end(), VIDIOC_REQBUFS) == 2);
+  assert(std::count(seen.begin(), seen.end(), VIDIOC_QBUF) == 3); // capture buffers prequeued
+  assert(std::count(seen.begin(), seen.end(), VIDIOC_STREAMON) == 2);
+  assert(controls[V4L2_CID_MPEG_VIDEO_H264_PROFILE] == V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE);
+  assert(controls[V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE] == V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CAVLC);
+  assert(controls[V4L2_CID_MPEG_VIDC_VIDEO_NUM_B_FRAMES] == 0);
+  assert(controls[V4L2_CID_MPEG_VIDEO_BITRATE] == 1000000);
+  d.request_keyframe();
+  assert(controls[V4L2_CID_MPEG_VIDC_VIDEO_REQUEST_IFRAME] == 1);
+  const std::vector<uint8_t> sps_pps={0,0,1,0x67,0x42,0xc0,0x1f,0xdc,0x0a,0x02,0xff,0x97,
+    0x01,0x10,0,0,0x03,0,0x10,0,0,0x03,0x02,0x80,0xf1,0x83,0x38,
+    0,0,1,0x68,0xce,0x0f,0x2c,0x80};
+  const uint8_t idr_bytes[]={0,0,1,0x65,0x80};
+  // The first source input carries a single contiguous USERPTR+reserved-fd
+  // descriptor as in the pinned V4LEncoder contract.
+  d.queue(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,d.inputs[0],0,1,d.in_bytes,123456789000ULL,1,true);
+  assert(std::count(seen.begin(), seen.end(), VIDIOC_QBUF) == 4);
+  auto capture_sfmt=std::find(seen.begin(),seen.end(),VIDIOC_S_FMT);
+  assert(capture_sfmt!=seen.end() && std::distance(capture_sfmt,std::find(capture_sfmt,seen.end(),VIDIOC_S_PARM))==1);
+  auto rate=std::find(seen.begin(),seen.end(),VIDIOC_S_PARM);
+  assert(rate!=seen.end() && std::distance(rate,std::find(rate,seen.end(),VIDIOC_S_FMT))==1);
+  d.stop(); d.fd=-1;
+  InputFrame black; black.pixels.assign(16, 0);
+  uint8_t yuv[6]{}; rgba_to_nv12(black,2,2,2,4,8,yuv);
+  assert(yuv[0]==16 && yuv[1]==16 && yuv[2]==16 && yuv[3]==16 && yuv[4]==128 && yuv[5]==128);
+  InputFrame white; white.pixels.assign(16,255);
+  rgba_to_nv12(white,2,2,2,4,8,yuv);
+  assert(yuv[0]==235 && yuv[4]==128 && yuv[5]==128);
+  const uint8_t au[] = {0,0,0,1,0x67,0x42,0xe0,0x1f,0x80,0,0,1,0x68,0x80,0,0,1,0x65,0x80};
+  bool idr=false,p=false; std::vector<uint8_t> config;
+  assert(parse_annexb(au,sizeof(au),idr,p,config));
+  assert(idr && !p && !config.empty());
+  const uint8_t final_sps[] = {0,0,1,0x67,0x42,0xe0,0x1f,0x80};
+  idr=false;p=false;config.clear();
+  assert(!parse_annexb(final_sps,sizeof(final_sps),idr,p,config)); // PPS absent
+  assert(config.size()==sizeof(final_sps) && config.back()==0x80); // final NAL not truncated
+  const uint8_t p_au[] = {0,0,1,0x41,0x80}; idr=false;p=false;config.clear();
+  assert(parse_annexb(p_au,sizeof(p_au),idr,p,config));
+  assert(!idr && p && config.empty());
+  OutputValidator validator(640,360);
+  auto events=validator.accept(true,sps_pps.data(),sps_pps.size()); // separate CODECCONFIG output
+  assert(events.size()==1 && events[0].kind==OutKind::kConfig);
+  assert(validator.accept(false,p_au,sizeof(p_au)).empty()); // no P before initial IDR
+  bool rejected=false;
+  OutputValidator wrong_dimensions(320,180);
+  try { wrong_dimensions.accept(false,sps_pps.data(),sps_pps.size()); } catch (const std::runtime_error &) { rejected=true; }
+  assert(rejected);
+  events=validator.accept(false,idr_bytes,sizeof(idr_bytes));
+  assert(events.size()==1 && events[0].kind==OutKind::kIdr && events[0].config.empty());
+  events=validator.accept(false,p_au,sizeof(p_au));
+  assert(events.size()==1 && events[0].kind==OutKind::kP);
+  events=validator.accept(false,p_au,sizeof(p_au)); // verified config persists across frames
+  assert(events.size()==1 && events[0].kind==OutKind::kP);
+  validator.require_idr(); // PLI/FIR recovery gate
+  assert(validator.accept(false,p_au,sizeof(p_au)).empty());
+  // The cached SPS/PPS must be repeated before a config-free recovery IDR.
+  events=validator.accept(false,idr_bytes,sizeof(idr_bytes));
+  assert(events.size()==2 && events[0].kind==OutKind::kConfig &&
+         events[0].config==sps_pps && events[1].kind==OutKind::kIdr);
+  assert(events[1].config.empty());
+  validator.require_idr();
+  events=validator.accept(true,sps_pps.data(),sps_pps.size()); // a new CODECCONFIG event
+  assert(events.size()==1 && events[0].kind==OutKind::kConfig);
+  events=validator.accept(false,idr_bytes,sizeof(idr_bytes));
+  assert(events.size()==1 && events[0].kind==OutKind::kIdr); // no redundant duplicate
+  const uint8_t partial[]={0,0,1,0x67,0x42}; rejected=false;
+  try { validator.accept(false,partial,sizeof(partial)); } catch (const std::runtime_error &) { rejected=true; }
+  assert(rejected);
+  OutputValidator no_config_validator(640,360); rejected=false;
+  try { no_config_validator.accept(false,p_au,sizeof(p_au)); } catch (const std::runtime_error &) { rejected=true; }
+  assert(rejected);
+
+  // A pending or slow V4L2 dequeue may not spin forever on EAGAIN.
+  poll_hook=fake_poll;
+  Device timeout_device; timeout_device.fd=10; timeout_device.check_driver(); timeout_device.configure(a);
+  timeout_device.capture_timeout=std::chrono::milliseconds(3); timeout_device.start();
+  InputFrame timeout_frame; timeout_frame.sequence=8; timeout_frame.captured_ns=9000000000ULL;
+  timeout_frame.epoch="epoch"; timeout_frame.pixels.assign(640*360*3/2,128);
+  OutputValidator timeout_validator(640,360); rejected=false;
+  try { capture_one(timeout_device,a,timeout_device.inputs[0],0,timeout_frame,timeout_validator); } catch (const std::runtime_error &) { rejected=true; }
+  assert(rejected && poll_calls>0 && capture_eagain>0);
+  timeout_device.stop(); timeout_device.fd=-1; poll_hook=real_poll;
+
+  // The driver may return an equivalent exact rate as 2/40; any mismatch is
+  // refused before buffer allocation rather than rounded/assumed.
+  fake_rate_num=2; fake_rate_den=40;
+  Device equivalent_rate; equivalent_rate.fd=11; equivalent_rate.check_driver(); equivalent_rate.configure(a);
+  equivalent_rate.stop(); equivalent_rate.fd=-1;
+  fake_rate_den=39;
+  Device wrong_rate; wrong_rate.fd=12; wrong_rate.check_driver(); rejected=false;
+  try { wrong_rate.configure(a); } catch (const std::runtime_error &) { rejected=true; }
+  assert(rejected);
+  wrong_rate.fd=-1; fake_rate_num=2; fake_rate_den=40;
+  fake_buffer_count=4;
+  Device excessive_buffers; excessive_buffers.fd=13; excessive_buffers.check_driver(); rejected=false;
+  try { excessive_buffers.configure(a); } catch (const std::runtime_error &) { rejected=true; }
+  assert(rejected); // never accept driver-requested pools above the helper's 3-buffer bound
+  excessive_buffers.fd=-1; fake_buffer_count=3;
+
+  // Round-trip the CMRI fixed header through the same bounded reader used by
+  // the executable (2x2 contiguous NV12 test bytes only).
+  Args input_args; input_args.feed="wide"; input_args.format=Format::kNv12; input_args.profile=Profile::kPrimary;
+  input_args.width=2; input_args.height=2; input_args.stride=2; input_args.uv_offset=4;
+  std::vector<uint8_t> input={'C','M','R','I',1,2,0,0};
+  put32(input,2); put32(input,2); put32(input,2); put32(input,4); put64(input,7); put64(input,9000000001ULL); put16(input,3); put32(input,6);
+  input.insert(input.end(),{'e','p','1'}); input.insert(input.end(),{16,16,16,16,128,128});
+  int fds[2]; assert(pipe(fds)==0); int saved_stdin=dup(STDIN_FILENO); assert(saved_stdin>=0);
+  write_all(fds[1],input.data(),input.size()); close(fds[1]); assert(dup2(fds[0],STDIN_FILENO)>=0); close(fds[0]);
+  bool eof=false; InputFrame parsed=read_frame(input_args,eof);
+  assert(!eof && parsed.sequence==7 && parsed.captured_ns==9000000001ULL && parsed.epoch=="ep1" && parsed.pixels.size()==6);
+  assert(dup2(saved_stdin,STDIN_FILENO)>=0); close(saved_stdin);
+
+  // Verify the byte-for-byte CMRO event contract with a config record followed
+  // by a video record; no network, V4L2 device or synthetic decoder is involved.
+  int old_stdout=dup(STDOUT_FILENO); assert(old_stdout>=0); assert(pipe(fds)==0);
+  assert(dup2(fds[1],STDOUT_FILENO)>=0); close(fds[1]);
+  InputFrame meta; meta.sequence=9; meta.captured_ns=123456789000ULL; meta.epoch="epoch";
+  emit(OutKind::kConfig,meta,640,360,sps_pps,nullptr,0);
+  std::vector<uint8_t> no_config;
+  emit(OutKind::kIdr,meta,640,360,no_config,idr_bytes,sizeof(idr_bytes));
+  assert(dup2(old_stdout,STDOUT_FILENO)>=0); close(old_stdout);
+  uint8_t records[512]{}; ssize_t n=read(fds[0],records,sizeof(records)); close(fds[0]); assert(n>4);
+  uint32_t body_len=be32(records); assert(body_len==42+5+sps_pps.size());
+  const uint8_t *body=records+4;
+  assert(memcmp(body,"CMRO",4)==0 && body[4]==1 && body[5]==0 && body[6]==0 && body[7]==0);
+  assert(be32(body+8)==640 && be32(body+12)==360 && be64(body+16)==9 && be64(body+24)==meta.captured_ns);
+  assert(be16(body+32)==5 && be32(body+34)==sps_pps.size() && be32(body+38)==0);
+  assert(memcmp(body+42,"epoch",5)==0 && memcmp(body+47,sps_pps.data(),sps_pps.size())==0);
+  uint32_t second_len=be32(records+4+body_len); const uint8_t *second=records+8+body_len;
+  assert(second_len==42+5+sizeof(idr_bytes) && second[5]==1 && be32(second+34)==0 && be32(second+38)==sizeof(idr_bytes));
+  std::puts("FAKE_V4L2_USERPTR_RESERVED_FD_SEQUENCE_PASS");
+}

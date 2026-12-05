@@ -12,8 +12,12 @@ def synthetic_manifest():
     comma = {
         "agnos_release": "20.6", "architecture": "aarch64", "init_system": "systemd",
         "service_account": "comma", "openpilot_root": "/data/openpilot",
-        "python_executable": "/usr/local/venv/bin/python", "encoder_backend": "v4l2",
-        "encoder_format": "h264", "encoder_available": True,
+        "python_executable": "/usr/local/venv/bin/python", "encoder_backend": "msm-v4l2-helper",
+        "encoder_device_path": "/dev/v4l/by-path/platform-aa00000.qcom_vidc-video-index1",
+        "encoder_driver": "msm_vidc_driver", "encoder_card": "msm_vidc_venc",
+        "encoder_input_format": "NV12", "encoder_output_format": "H264",
+        "encoder_requested_profile": "ConstrainedBaseline", "encoder_requested_entropy": "CAVLC",
+        "encoder_available": True, "encoder_service_access": True, "encoder_max_sessions": 1,
     }
     return {
         "schema_version": 1,
@@ -51,6 +55,21 @@ class StaticCompatibilityEvidenceTests(unittest.TestCase):
         self.assertEqual(report["result"], "incompatible")
         row = next(row for row in report["checks"] if row["item"] == "comma4 init_system")
         self.assertEqual(row["status"], "incompatible")
+
+    def test_old_ffmpeg_or_wrong_device_format_profile_is_rejected(self):
+        for field, value in (
+            ("encoder_backend", "h264_v4l2m2m"),
+            ("encoder_device_path", "/dev/video33"),
+            ("encoder_input_format", "RGBA"),
+            ("encoder_output_format", "MJPEG"),
+            ("encoder_requested_profile", "High"),
+            ("encoder_requested_entropy", "CABAC"),
+        ):
+            with self.subTest(field=field):
+                manifest = synthetic_manifest()
+                manifest["observed"]["comma4"][field] = value
+                with self.assertRaisesRegex(ValueError, "incompatible|reviewed MSM VIDC"):
+                    evidence.evaluate(manifest)
 
     def test_rejects_unknown_or_sensitive_fields_and_malformed_types(self):
         manifest = synthetic_manifest()

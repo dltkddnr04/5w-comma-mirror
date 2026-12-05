@@ -98,6 +98,11 @@ jobs:
           python-version: '3.12'
       - name: Sender-stage package contract
         run: python3 -m unittest tests.test_webrtc_sender_ci_artifact -v
+      - name: Install ARM64 native helper cross compiler
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends g++-aarch64-linux-gnu binutils file
       - name: Build and verify exact-source Linux ARM64 sender
         shell: bash
         run: |
@@ -108,10 +113,12 @@ jobs:
           command -v readelf
           command -v tar
           command -v sha256sum
+          command -v aarch64-linux-gnu-g++
           (cd webrtc && go mod verify)
           workspace="$RUNNER_TEMP/comma-webrtc-sender-work"
           artifact="$RUNNER_TEMP/comma-webrtc-sender-artifact"
           binary="$workspace/mirror-integration"
+          encoder_binary="$workspace/msm-v4l2-encoder-helper"
           stage="$workspace/stage/5w-comma-mirror-webrtc"
           mkdir -p "$workspace/stage" "$artifact"
           (
@@ -128,7 +135,22 @@ jobs:
           readelf -h "$binary" > "$artifact/ELF-HEADER.txt"
           grep -Eq '^[[:space:]]*Class:[[:space:]]+ELF64$' "$artifact/ELF-HEADER.txt"
           grep -Eq '^[[:space:]]*Machine:[[:space:]]+AArch64$' "$artifact/ELF-HEADER.txt"
-          python3 -m scripts.stage_webrtc_sender stage "$stage" --binary "$binary"
+          CXX=aarch64-linux-gnu-g++ bash native/build_v4l2_encoder.sh --target-only --output "$encoder_binary"
+          readelf -h "$encoder_binary" > "$artifact/ENCODER-ELF-HEADER.txt"
+          readelf -d "$encoder_binary" > "$artifact/ENCODER-ELF-NEEDED.txt"
+          grep -Eq '^[[:space:]]*Class:[[:space:]]+ELF64$' "$artifact/ENCODER-ELF-HEADER.txt"
+          grep -Eq '^[[:space:]]*Machine:[[:space:]]+AArch64$' "$artifact/ENCODER-ELF-HEADER.txt"
+          ! grep -Eq 'NEEDED.*(libstdc\+\+|libgcc_s)' "$artifact/ENCODER-ELF-NEEDED.txt"
+          {
+            printf 'source_sha=%s\n' "$GITHUB_SHA"
+            printf 'compiler=aarch64-linux-gnu-g++\n'
+            printf 'compiler_version=%s\n' "$(aarch64-linux-gnu-g++ -dumpfullversion -dumpversion)"
+            printf 'encoder_source_sha256='
+            sha256sum native/v4l2_encoder_helper.cc | cut -d' ' -f1
+            printf 'helper_sha256='
+            sha256sum "$encoder_binary" | cut -d' ' -f1
+          } > "$artifact/ENCODER-BUILD-INFO.txt"
+          python3 -m scripts.stage_webrtc_sender stage "$stage" --binary "$binary" --encoder-binary "$encoder_binary"
           python3 -m scripts.stage_webrtc_sender status "$stage" > "$workspace/stage-status.json"
           manifest_sha="$(sha256sum "$stage/manifest.json" | cut -d' ' -f1)"
           printf '%s\n' "$GITHUB_SHA" > "$artifact/SOURCE-SHA"
@@ -221,7 +243,8 @@ jobs:
           PY
           (
             cd "$artifact"
-            sha256sum BUILD-INFO.txt ELF-HEADER.txt README.txt SOURCE-SHA \
+            sha256sum BUILD-INFO.txt ELF-HEADER.txt ENCODER-BUILD-INFO.txt \
+              ENCODER-ELF-HEADER.txt ENCODER-ELF-NEEDED.txt README.txt SOURCE-SHA \
               STAGE-MANIFEST-SHA256 comma-mirror-webrtc-sender-unsigned.tar.gz \
               comma-mirror-webrtc-installer-sources.tar.gz > SHA256SUMS
             sha256sum --strict -c SHA256SUMS

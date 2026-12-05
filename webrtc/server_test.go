@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,12 +16,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media"
 )
 
 func testIDR() AccessUnit {
-	return AccessUnit{Feed: "ui", Profile: Primary, Sequence: 1, Timestamp: time.Second, Config: annexB([]byte{0x67, 0x42, 0x00, 0x1f, 0xe5, 0x88, 0x68}, []byte{0x68, 0xce, 0x06, 0xe2}), Payload: annexB([]byte{0x65, 0x88, 0x84}), Keyframe: true}
+	return AccessUnit{Feed: "ui", Profile: Primary, Sequence: 1, Timestamp: time.Second, Config: annexB([]byte{0x67, 0x42, 0xe0, 0x1f, 0xe5, 0x88, 0x68}, []byte{0x68, 0xce, 0x06, 0xe2}), Payload: annexB([]byte{0x65, 0x88, 0x84}), Keyframe: true}
 }
 
 func testDriverIDR(grant DriverGrant) AccessUnit {
@@ -133,6 +135,71 @@ func TestH264FramingAndAccessUnitValidation(t *testing.T) {
 	unit.Config = annexB([]byte{0x67, 1})
 	if err := NewBroker().Publish(unit); err == nil {
 		t.Fatal("accepted SPS without PPS")
+	}
+}
+
+func TestBrokerRejectsEncoderProfileThatWasNotNegotiated(t *testing.T) {
+	broker := NewBroker()
+	unit := testIDR()
+	if err := broker.Publish(unit); err != nil {
+		t.Fatalf("accepted baseline fixture rejected: %v", err)
+	}
+	unit.Config = annexB([]byte{0x67, 0x64, 0x00, 0x1f, 0x01}, []byte{0x68, 0xce}) // High
+	if err := broker.Publish(unit); err == nil || !strings.Contains(err.Error(), "Constrained Baseline level 3.1") {
+		t.Fatalf("unnegotiated High profile accepted: %v", err)
+	}
+	unit.Config = annexB([]byte{0x67, 0x42, 0xc0, 0x1f}, []byte{0x68, 0xce}) // RFC-equivalent constrained baseline
+	if err := broker.Publish(unit); err != nil {
+		t.Fatalf("compatible constrained-baseline SPS rejected: %v", err)
+	}
+	unit.Config = annexB([]byte{0x67, 0x42, 0xa0, 0x1f}, []byte{0x68, 0xce}) // incompatible constraints
+	if err := broker.Publish(unit); err == nil {
+		t.Fatal("SPS outside the negotiated Constrained Baseline sub-profile accepted")
+	}
+	unit.Config = annexB([]byte{0x67, 0x42, 0xe0}, []byte{0x68, 0xce}) // truncated SPS
+	if err := broker.Publish(unit); err == nil {
+		t.Fatal("truncated SPS accepted")
+	}
+}
+
+func TestKeyframeRequestsAreCoalescedBoundedAndPublicOnly(t *testing.T) {
+	server := NewServer(NewBroker())
+	server.requestKeyframe("wide", Primary)
+	server.requestKeyframe("wide", Primary)
+	server.requestKeyframe("narrow", Secondary)
+	server.requestKeyframe("driver", Primary)
+	server.requestKeyframe("bogus", Primary)
+	got := server.TakeKeyframeRequests()
+	want := []KeyframeRequest{{Feed: "wide", Profile: Primary}, {Feed: "narrow", Profile: Secondary}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("TakeKeyframeRequests() = %#v, want %#v", got, want)
+	}
+	if got := server.TakeKeyframeRequests(); len(got) != 0 {
+		t.Fatalf("keyframe requests were not drained: %#v", got)
+	}
+	server.requestKeyframe("ui", Primary)
+	server.Close()
+	if got := server.TakeKeyframeRequests(); len(got) != 0 {
+		t.Fatalf("closed server retained keyframe requests: %#v", got)
+	}
+}
+
+func TestPLIAndFIRBecomePerFeedProfileRequests(t *testing.T) {
+	server := NewServer(NewBroker())
+	peer := &peerSession{server: server}
+	wide := &peerFeed{request: requestFeed{ID: "wide", Profile: Primary}}
+	peer.handleRTCPFeedback(wide, []rtcp.Packet{
+		&rtcp.PictureLossIndication{SenderSSRC: 1, MediaSSRC: 2},
+		&rtcp.FullIntraRequest{SenderSSRC: 1, MediaSSRC: 2, FIR: []rtcp.FIREntry{{SSRC: 2, SequenceNumber: 1}}},
+	})
+	public := server.TakeKeyframeRequests()
+	if !reflect.DeepEqual(public, []KeyframeRequest{{Feed: "wide", Profile: Primary}}) {
+		t.Fatalf("PLI/FIR feedback = %#v", public)
+	}
+	driver := &peerFeed{request: requestFeed{ID: "driver", Profile: Primary}}
+	peer.handleRTCPFeedback(driver, []rtcp.Packet{&rtcp.PictureLossIndication{SenderSSRC: 1, MediaSSRC: 2}})
+	if requests := server.TakeKeyframeRequests(); len(requests) != 0 {
+		t.Fatalf("Driver feedback entered sender bridge: %#v", requests)
 	}
 }
 

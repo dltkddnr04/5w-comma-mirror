@@ -22,6 +22,17 @@ def _sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def _fake_aarch64_elf(payload=b"test-helper"):
+    """Minimal test-only ELF header accepted by the offline ABI preflight."""
+    header = bytearray(64)
+    header[:7] = b"\x7fELF\x02\x01\x01"
+    header[7] = 0  # ELFOSABI_NONE; Linux toolchains commonly use SYSV.
+    header[16:18] = (3).to_bytes(2, "little")  # ET_DYN
+    header[18:20] = (183).to_bytes(2, "little")  # EM_AARCH64
+    header[20:24] = (1).to_bytes(4, "little")
+    return bytes(header) + payload
+
+
 def _snapshot_tree(root):
     """Capture names, ownership, mode, symlink target and regular-file bytes."""
     snapshot = {}
@@ -58,8 +69,14 @@ def _evidence():
                        "writable": True, "atomic_rename": True},
         "unit_directory": "/etc/systemd/system",
         "systemctl_path": "/usr/bin/systemctl", "systemctl_sha256": "0" * 64,
-        "h264_encoder": {"name": "h264_v4l2m2m", "format": "h264",
-                          "available": True, "service_access": True},
+        "h264_encoder": {
+            "name": "msm-v4l2-helper",
+            "device_path": "/dev/v4l/by-path/platform-aa00000.qcom_vidc-video-index1",
+            "driver": "msm_vidc_driver", "card": "msm_vidc_venc",
+            "input_format": "NV12", "output_format": "H264",
+            "requested_profile": "ConstrainedBaseline", "requested_entropy": "CAVLC",
+            "available": True, "service_access": True, "max_sessions": 1,
+        },
     }
 
 
@@ -71,9 +88,11 @@ class WebRTCSenderInstallTest(unittest.TestCase):
         self.data.mkdir(mode=0o700)
         self.stage = self.base / "stage"
         self.binary = self.base / "sender-fixture"
+        self.encoder_binary = self.base / "encoder-fixture"
         self.binary.write_bytes(b"synthetic sender executable fixture")
+        self.encoder_binary.write_bytes(_fake_aarch64_elf())
         with patch.object(stager, "validate_binary", return_value=None):
-            stager.stage(self.stage, self.binary)
+            stager.stage(self.stage, self.binary, self.encoder_binary)
         self.manifest_sha = stager.status(self.stage)["manifest_sha256"]
         self.evidence = _evidence()
         self.evidence_sha = _sha(_canonical(self.evidence))
@@ -82,10 +101,11 @@ class WebRTCSenderInstallTest(unittest.TestCase):
     def tearDown(self):
         self.temporary.cleanup()
 
-    def _app(self):
+    def _app(self, *, capture_hook_check=lambda _root: True):
         fs = install.SafeRoot(self.data)
         self.addCleanup(fs.close)
-        return install.SenderInstaller(fs, self.boundary, allow_synthetic=True)
+        return install.SenderInstaller(fs, self.boundary, allow_synthetic=True,
+                                       capture_hook_check=capture_hook_check)
 
     def _install(self, app, version):
         plan, approved, _ = app.plan_install(
@@ -94,13 +114,50 @@ class WebRTCSenderInstallTest(unittest.TestCase):
         return app.apply_install(self.stage, self.manifest_sha, self.evidence,
                                  self.evidence_sha, version, approved)
 
+    def _installed_with_private_lan(self):
+        app = self._app()
+        self._install(app, 1)
+        private = self.data / stager.NAME / "private"
+        (private / "cert.pem").write_bytes(b"synthetic certificate bytes")
+        (private / "key.pem").write_bytes(b"synthetic private key bytes")
+        (private / "cert.pem").chmod(0o600)
+        (private / "key.pem").chmod(0o600)
+        config = {
+            "bind": "192.168.25.43:8769", "scope": "192.168.25.0/24",
+            "interface": "wlan0", "certificate": "private/cert.pem",
+            "private_key": "private/key.pem", "token": "t" * 32,
+        }
+        (private / "lan.json").write_bytes(_canonical(config))
+        (private / "lan.json").chmod(0o600)
+        return app
+
     def _stage_version(self, name, payload):
         binary = self.base / f"{name}-binary"
         binary.write_bytes(payload)
+        encoder_binary = self.base / f"{name}-encoder"
+        encoder_binary.write_bytes(_fake_aarch64_elf(payload))
         stage = self.base / name
         with patch.object(stager, "validate_binary", return_value=None):
-            stager.stage(stage, binary)
+            stager.stage(stage, binary, encoder_binary)
         return stage, stager.status(stage)["manifest_sha256"]
+
+    def test_pinned_capture_preflight_accepts_exact_reversible_install_and_rejects_edit(self):
+        from zoompilot import install_capture
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            renderer = root / install_capture.RENDERER_RELATIVE
+            renderer.parent.mkdir(parents=True)
+            pristine = ("import raylib_nb as rl\n"
+                        "class Gui:\n  def draw(self):\n"
+                        "        rl.end_drawing()\n").encode()
+            with patch.object(install_capture, "UPSTREAM_BLOB", install_capture.blob_sha(pristine)):
+                renderer.write_bytes(pristine)
+                self.assertFalse(install._installed_capture_hook_matches(root))
+                install_capture.install(root)
+                self.assertTrue(install._installed_capture_hook_matches(root))
+                helper = root / install_capture.HOOK_RELATIVE
+                helper.write_bytes(helper.read_bytes() + b"# changed\n")
+                self.assertFalse(install._installed_capture_hook_matches(root))
 
     def _no_real_service_manager(self):
         return patch.object(install.subprocess, "run",
@@ -163,6 +220,211 @@ class WebRTCSenderInstallTest(unittest.TestCase):
             self.assertFalse(app.status(self.evidence)["installed"])
             self.assertEqual((legacy / "legacy-service-sentinel").read_bytes(), b"keep legacy preview")
             self.assertEqual(self.boundary.mutations, 0)
+
+    def test_manual_service_activation_status_deactivation_and_recovery(self):
+        app = self._installed_with_private_lan()
+        plan, digest = app.plan_activate(self.evidence, self.evidence_sha)
+        self.assertEqual(plan["operation"], "activate")
+        self.assertFalse(plan["boot_enable"])
+        self.assertFalse(self.boundary.registered)
+        self.assertFalse((self.data / stager.NAME / "private/approved").exists())
+        with self.assertRaisesRegex(install.InstallError, "activation plan"):
+            app.activate_service(self.evidence, self.evidence_sha, "0" * 64)
+        self.assertFalse(self.boundary.registered)
+        self.assertEqual(app.activate_service(self.evidence, self.evidence_sha, digest),
+                         "active-manual-only")
+        self.assertTrue(self.boundary.active)
+        self.assertTrue(self.boundary.registered)
+        self.assertFalse(self.boundary.boot_enabled)
+        self.assertNotIn("enable", self.boundary.events)
+        marker = self.data / stager.NAME / "private/approved"
+        self.assertEqual(stat.S_IMODE(marker.stat().st_mode), 0o600)
+        marker_data = json.loads(marker.read_text())
+        self.assertEqual(set(marker_data), {"schema", "product", "activation_plan_sha256",
+                                            "target_evidence_sha256", "unit_sha256", "boot_enable"})
+        self.assertFalse(marker_data["boot_enable"])
+        self.assertEqual(marker.read_bytes(), _canonical(marker_data))
+        self.assertEqual((marker.stat().st_uid, marker.stat().st_gid),
+                         (self.evidence["service_uid"], self.evidence["service_gid"]))
+        self.assertEqual((stat.S_IMODE(marker.parent.stat().st_mode),
+                          marker.parent.stat().st_uid, marker.parent.stat().st_gid),
+                         (0o700, self.evidence["service_uid"], self.evidence["service_gid"]))
+        from zoompilot import lan_supervisor
+        with patch.object(lan_supervisor, "APPROVAL_MARKER_PATH", marker):
+            self.assertEqual(
+                lan_supervisor.validate_approval_marker(
+                    marker, expected_uid=self.evidence["service_uid"],
+                    expected_gid=self.evidence["service_gid"]),
+                hashlib.sha256(marker.read_bytes()).digest(),
+            )
+        self.assertEqual(app.service_status(self.evidence, self.evidence_sha)["service"], "active")
+
+        deactivate_plan, deactivate_sha = app.plan_deactivate(self.evidence, self.evidence_sha)
+        self.assertEqual(deactivate_plan["operation"], "deactivate")
+        with self.assertRaisesRegex(install.InstallError, "removal plan"):
+            app.deactivate_service(self.evidence, self.evidence_sha, "0" * 64)
+        self.assertTrue(self.boundary.active)
+        self.assertEqual(app.deactivate_service(self.evidence, self.evidence_sha, deactivate_sha),
+                         "service-inactive-unregistered")
+        self.assertFalse(self.boundary.registered)
+        self.assertFalse(self.boundary.active)
+        self.assertFalse(marker.exists())
+        status = app.service_status(self.evidence, self.evidence_sha)
+        self.assertEqual(status["service"], "inactive")
+        self.assertFalse(status["boot_enabled"])
+
+    def test_service_interruption_requires_recover_action_and_recovers_only_owned_unit(self):
+        app = self._installed_with_private_lan()
+        _, approval = app.plan_activate(self.evidence, self.evidence_sha)
+        self.boundary.fail_at = "after-start"
+        with self.assertRaises(install.SimulatedServiceCrash):
+            app.activate_service(self.evidence, self.evidence_sha, approval)
+        self.assertTrue(self.boundary.active)
+        self.assertTrue(self.boundary.registered)
+        self.assertEqual(app.service_status(self.evidence, self.evidence_sha)["service"], "active")
+        plan, recover_sha = app.plan_deactivate(self.evidence, self.evidence_sha, recovery=True)
+        self.assertEqual(plan["operation"], "recover")
+        self.assertEqual(app.deactivate_service(self.evidence, self.evidence_sha, recover_sha,
+                                                recovery=True), "service-inactive-unregistered")
+        self.assertFalse(self.boundary.active)
+        self.assertFalse(self.boundary.registered)
+        self.assertFalse((self.data / stager.NAME / "private/approved").exists())
+
+        # A power loss after stop leaves only this exact unit registered; retry
+        # must unregister it without touching the existing JPEG tree.
+        _, approval = app.plan_activate(self.evidence, self.evidence_sha)
+        app.activate_service(self.evidence, self.evidence_sha, approval)
+        _, deactivate_sha = app.plan_deactivate(self.evidence, self.evidence_sha)
+        self.boundary.fail_at = "after-stop"
+        with self.assertRaises(install.SimulatedServiceCrash):
+            app.deactivate_service(self.evidence, self.evidence_sha, deactivate_sha)
+        self.assertFalse(self.boundary.active)
+        self.assertTrue(self.boundary.registered)
+        _, recover_sha = app.plan_deactivate(self.evidence, self.evidence_sha, recovery=True)
+        app.deactivate_service(self.evidence, self.evidence_sha, recover_sha, recovery=True)
+        self.assertFalse(self.boundary.registered)
+        self.assertEqual(self.boundary.mutations, 4)
+
+    def test_activation_rejects_missing_config_marker_conflict_and_target_encoder_capacity(self):
+        app = self._app()
+        self._install(app, 1)
+        with self.assertRaisesRegex(install.InstallError, "lan.json"):
+            app.plan_activate(self.evidence, self.evidence_sha)
+        private = self.data / stager.NAME / "private"
+        (private / "lan.json").write_bytes(b"{}")
+        (private / "lan.json").chmod(0o600)
+        with self.assertRaisesRegex(install.InstallError, "certificate and key"):
+            app.plan_activate(self.evidence, self.evidence_sha)
+
+        missing_capacity = dict(self.evidence, h264_encoder={
+            key: value for key, value in self.evidence["h264_encoder"].items()
+            if key != "max_sessions"})
+        with self.assertRaisesRegex(install.InstallError, "schema|MSM VIDC"):
+            validate = install.validate_target_evidence
+            validate(missing_capacity, allow_synthetic=True)
+
+        bad = dict(self.evidence, h264_encoder={**self.evidence["h264_encoder"], "max_sessions": 0})
+        with self.assertRaisesRegex(install.InstallError, "MSM VIDC"):
+            install.validate_target_evidence(bad, allow_synthetic=True)
+
+        # A foreign registration is not adopted, stopped, or removed.
+        (private / "cert.pem").write_bytes(b"synthetic cert")
+        (private / "key.pem").write_bytes(b"synthetic key")
+        (private / "cert.pem").chmod(0o600)
+        (private / "key.pem").chmod(0o600)
+        valid_config = {
+            "bind": "192.168.25.43:8769", "scope": "192.168.25.0/24",
+            "interface": "wlan0", "certificate": "private/cert.pem",
+            "private_key": "private/key.pem", "token": "t" * 32,
+        }
+        (private / "lan.json").write_bytes(_canonical(valid_config))
+        (private / "lan.json").chmod(0o600)
+        self.boundary.registered = True
+        self.boundary.unit_bytes = b"foreign unit"
+        with self.assertRaisesRegex(install.InstallError, "differs from the exact"):
+            app.plan_activate(self.evidence, self.evidence_sha)
+        self.assertEqual(self.boundary.unit_bytes, b"foreign unit")
+        self.assertEqual(self.boundary.events, [])
+
+    def test_activation_refuses_when_pinned_capture_hook_is_not_installed(self):
+        app = self._app(capture_hook_check=lambda _root: False)
+        self._install(app, 1)
+        private = self.data / stager.NAME / "private"
+        (private / "cert.pem").write_bytes(b"synthetic cert")
+        (private / "key.pem").write_bytes(b"synthetic key")
+        (private / "cert.pem").chmod(0o600)
+        (private / "key.pem").chmod(0o600)
+        (private / "lan.json").write_bytes(_canonical({
+            "bind": "192.168.25.43:8769", "scope": "192.168.25.0/24",
+            "interface": "wlan0", "certificate": "private/cert.pem",
+            "private_key": "private/key.pem", "token": "t" * 32,
+        }))
+        (private / "lan.json").chmod(0o600)
+        with self.assertRaisesRegex(install.InstallError, "capture hook is missing"):
+            app.plan_activate(self.evidence, self.evidence_sha)
+        self.assertFalse((private / "approved").exists())
+        self.assertFalse(self.boundary.registered)
+        self.assertEqual(self.boundary.events, [])
+
+    def test_deactivation_requires_matching_approval_marker_or_explicit_recovery(self):
+        from zoompilot import capture_hook
+        app = self._installed_with_private_lan()
+        legacy = self.data / "5w-comma-mirror"
+        legacy.mkdir()
+        legacy_sentinel = legacy / "legacy-capture-config"
+        legacy_sentinel.write_bytes(b"preserve legacy JPEG configuration")
+        _, activation_sha = app.plan_activate(self.evidence, self.evidence_sha)
+        app.activate_service(self.evidence, self.evidence_sha, activation_sha)
+        marker = self.data / stager.NAME / "private/approved"
+        self.assertEqual(capture_hook._load_managed_raw_ui_socket(marker),
+                         "/data/5w-comma-mirror-webrtc/private/ui.sock")
+        marker.unlink()
+        before_events = list(self.boundary.events)
+        with self.assertRaisesRegex(install.InstallError, "explicit recovery"):
+            app.plan_deactivate(self.evidence, self.evidence_sha)
+        self.assertEqual(self.boundary.events, before_events)
+        recovery_plan, recovery_sha = app.plan_deactivate(
+            self.evidence, self.evidence_sha, recovery=True)
+        self.assertEqual(recovery_plan["operation"], "recover")
+        self.assertEqual(app.deactivate_service(self.evidence, self.evidence_sha,
+                                                recovery_sha, recovery=True),
+                         "service-inactive-unregistered")
+        self.assertFalse(self.boundary.active)
+        self.assertFalse(self.boundary.registered)
+        self.assertIsNone(capture_hook._load_managed_raw_ui_socket(marker))
+        self.assertEqual(legacy_sentinel.read_bytes(), b"preserve legacy JPEG configuration")
+
+    def test_tampered_approval_marker_refuses_status_and_deactivation_without_mutation(self):
+        app = self._installed_with_private_lan()
+        _, activation_sha = app.plan_activate(self.evidence, self.evidence_sha)
+        app.activate_service(self.evidence, self.evidence_sha, activation_sha)
+        marker = self.data / stager.NAME / "private/approved"
+        value = json.loads(marker.read_text())
+        value["target_evidence_sha256"] = "f" * 64
+        marker.write_bytes(_canonical(value))
+        before_events = list(self.boundary.events)
+        with self.assertRaisesRegex(install.InstallError, "does not match"):
+            app.service_status(self.evidence, self.evidence_sha)
+        with self.assertRaisesRegex(install.InstallError, "does not match"):
+            app.plan_deactivate(self.evidence, self.evidence_sha, recovery=True)
+        self.assertEqual(self.boundary.events, before_events)
+        self.assertTrue(self.boundary.active)
+        self.assertTrue(self.boundary.registered)
+
+    def test_activation_runtime_failure_rolls_back_only_sender_registration(self):
+        app = self._installed_with_private_lan()
+        legacy = self.data / "5w-comma-mirror"
+        legacy.mkdir()
+        sentinel = legacy / "sentinel"
+        sentinel.write_bytes(b"preserve")
+        _, activation_sha = app.plan_activate(self.evidence, self.evidence_sha)
+        self.boundary.fail_at = "after-reload"
+        with self.assertRaisesRegex(install.InstallError, "rollback completed"):
+            app.activate_service(self.evidence, self.evidence_sha, activation_sha)
+        self.assertFalse(self.boundary.active)
+        self.assertFalse(self.boundary.registered)
+        self.assertFalse((self.data / stager.NAME / "private/approved").exists())
+        self.assertEqual(sentinel.read_bytes(), b"preserve")
 
     def test_update_crash_at_each_precommit_checkpoint_recovers_exact_old_tree(self):
         with self._no_real_service_manager():
@@ -445,6 +707,26 @@ class WebRTCSenderInstallTest(unittest.TestCase):
                 app.plan_install(self.stage, self.manifest_sha, changed, changed_sha, 2)
             self.assertEqual(app.status(self.evidence)["version_code"], 1)
 
+    def test_native_encoder_target_facts_reject_old_ffmpeg_or_incompatible_v4l2_claims(self):
+        app = self._app()
+        expected = self.evidence["h264_encoder"]
+        bad_cases = (
+            {**expected, "name": "h264_v4l2m2m"},
+            {**expected, "device_path": "/dev/video33"},
+            {**expected, "input_format": "RGBA"},
+            {**expected, "output_format": "MJPEG"},
+            {**expected, "requested_profile": "High"},
+            {**expected, "requested_entropy": "CABAC"},
+            {**expected, "service_access": False},
+            {key: value for key, value in expected.items() if key != "max_sessions"},
+            {**expected, "max_sessions": 0},
+        )
+        for encoder in bad_cases:
+            with self.subTest(encoder=encoder):
+                evidence = dict(self.evidence, h264_encoder=encoder)
+                with self.assertRaisesRegex(install.InstallError, "MSM VIDC"):
+                    install.validate_target_evidence(evidence, allow_synthetic=True)
+
     def test_tampered_stage_bad_digest_synthetic_release_evidence_and_bad_approval_fail_before_write(self):
         app = self._app()
         self.assertFalse((self.data / stager.NAME).exists())
@@ -466,6 +748,50 @@ class WebRTCSenderInstallTest(unittest.TestCase):
         self.assertNotEqual(approval, "0" * 64)
         self.assertFalse((self.data / stager.NAME).exists())
 
+    def test_native_encoder_is_required_and_target_abi_digest_and_unit_are_bound(self):
+        manifest = json.loads((self.stage / stager.MANIFEST).read_text())
+        native = self.stage / stager.ENCODER_PATH
+        self.assertEqual(manifest["encoder_sha256"], _sha(native.read_bytes()))
+        self.assertEqual(stat.S_IMODE(native.stat().st_mode), 0o755)
+        self.assertIn("--encoder-backend native-v4l2", stager.UNIT)
+        self.assertIn(f"--encoder-binary {stager.DEVICE_PATH}/{stager.ENCODER_PATH}", stager.UNIT)
+        self.assertNotIn("[Install]", stager.UNIT)
+        self.assertFalse((self.stage / "private" / "approved").exists())
+
+        original = native.read_bytes()
+        native.write_bytes(_fake_aarch64_elf(b"tampered"))
+        app = self._app()
+        with self.assertRaises(install.InstallError):
+            app.plan_install(self.stage, self.manifest_sha, self.evidence,
+                             self.evidence_sha, 1)
+        self.assertFalse((self.data / stager.NAME).exists())
+        native.write_bytes(original)
+
+    def test_native_encoder_stage_rejects_wrong_arch_symlink_and_omission(self):
+        wrong = bytearray(_fake_aarch64_elf())
+        wrong[18:20] = (62).to_bytes(2, "little")  # EM_X86_64
+        bad = self.base / "wrong-arch"
+        bad.write_bytes(wrong)
+        with patch.object(stager, "validate_binary", return_value=None), \
+                self.assertRaisesRegex(ValueError, "ELF64/AArch64"):
+            stager.stage(self.base / "wrong-stage", self.binary, bad)
+        self.assertFalse((self.base / "wrong-stage").exists())
+
+        link = self.base / "encoder-link"
+        link.symlink_to(self.encoder_binary)
+        with patch.object(stager, "validate_binary", return_value=None), \
+                self.assertRaisesRegex(ValueError, "regular native"):
+            stager.stage(self.base / "link-stage", self.binary, link)
+        self.assertFalse((self.base / "link-stage").exists())
+
+        from contextlib import redirect_stderr
+        import io
+        err = io.StringIO()
+        with patch("sys.argv", ["stage_webrtc_sender.py", "stage", str(self.base / "missing-stage"),
+                                 "--binary", str(self.binary)]), redirect_stderr(err), self.assertRaises(SystemExit) as raised:
+            stager.main()  # argparse requires --encoder-binary for every stage.
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("--binary and --encoder-binary", err.getvalue())
     def test_registered_service_or_destination_symlink_is_refused(self):
         registered = install.SenderInstaller(
             install.SafeRoot(self.data), install.FakeServiceBoundary(registered=True), allow_synthetic=True)
@@ -485,7 +811,7 @@ class WebRTCSenderInstallTest(unittest.TestCase):
         unit_dir = self.base / "systemd"
         unit_dir.mkdir()
         executable = Path("/usr/bin/systemctl")
-        guard = install.SystemdReadOnlyBoundary(
+        guard = install.SystemdProjectBoundary(
             str(executable), self.evidence["systemctl_sha256"], unit_dir,
             path_verifier=lambda path, digest: executable)
         replies = [SimpleNamespace(returncode=0, stdout="not-found\n"),

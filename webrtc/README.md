@@ -68,6 +68,13 @@ cached SPS/PPS restores its decoder chain. Demand removal, source epoch reset,
 staleness, and shutdown retire that process. Production remains explicitly
 `h264_v4l2m2m`; there is no software-encoder fallback. Synthetic checks opt in
 to `libx264` and do not establish V4L2 availability or device performance.
+This dispatcher still invokes FFmpeg; it is **not** the native Qualcomm V4L2
+backend. The reported target FFmpeg build lacks the persistent framing and
+encoder capabilities required here, so its real-source service must fail
+closed. The pinned upstream Qualcomm encoder requests High/CABAC while the
+viewer offer is Constrained Baseline. See
+[`ADR 0003`](../docs/adr/0003-native-v4l2-profile-and-buffer-gates.md) for the
+specific profile, USERPTR/fd lifetime, node-path, and parked verification gates.
 Wide and Narrow use read-only VisionIPC NV12 by default. The sender packs
 visible luma and UV rows using the source stride and UV offset. Road primary
 requests 20 FPS at source size and secondary requests 5 FPS at roughly one

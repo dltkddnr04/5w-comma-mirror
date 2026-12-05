@@ -15,8 +15,10 @@ MAX_MANIFEST_BYTES = 64 * 1024
 TOP_KEYS = {"schema_version", "synthetic", "expected", "observed"}
 COMMA_FIELDS = (
     "agnos_release", "architecture", "init_system", "service_account",
-    "openpilot_root", "python_executable", "encoder_backend", "encoder_format",
-    "encoder_available",
+    "openpilot_root", "python_executable", "encoder_backend",
+    "encoder_device_path", "encoder_driver", "encoder_card", "encoder_input_format",
+    "encoder_output_format", "encoder_requested_profile", "encoder_requested_entropy",
+    "encoder_available", "encoder_service_access", "encoder_max_sessions",
 )
 SAFE_TEXT = re.compile(r"[A-Za-z0-9._+/-]{1,160}\Z")
 SAFE_ACCOUNT = re.compile(r"[a-z_][a-z0-9_-]{0,31}\Z")
@@ -42,9 +44,13 @@ def _safe_string(value, label, pattern=SAFE_TEXT):
 
 
 def _check_comma_value(field, value, label):
-    if field == "encoder_available":
+    if field in {"encoder_available", "encoder_service_access"}:
         if not isinstance(value, bool):
             raise ValueError(f"{label} must be boolean")
+        return value
+    if field == "encoder_max_sessions":
+        if type(value) is not int or not 1 <= value <= 16:
+            raise ValueError(f"{label} must be an observed positive bounded integer")
         return value
     if field == "architecture":
         if value not in ARCHES:
@@ -58,6 +64,25 @@ def _check_comma_value(field, value, label):
         return _safe_string(value, label, SAFE_ACCOUNT)
     if field in {"openpilot_root", "python_executable"}:
         return _safe_string(value, label, SAFE_PATH)
+    if field == "encoder_device_path":
+        checked = _safe_string(value, label, SAFE_PATH)
+        if checked != "/dev/v4l/by-path/platform-aa00000.qcom_vidc-video-index1":
+            raise ValueError(f"{label} is not the reviewed MSM VIDC device path")
+        return checked
+    expected = {
+        "encoder_backend": {"msm-v4l2-helper"},
+        "encoder_driver": {"msm_vidc_driver"},
+        "encoder_card": {"msm_vidc_venc"},
+        "encoder_input_format": {"NV12"},
+        "encoder_output_format": {"H264"},
+        "encoder_requested_profile": {"ConstrainedBaseline"},
+        "encoder_requested_entropy": {"CAVLC"},
+    }
+    if field in expected:
+        checked = _safe_string(value, label)
+        if checked not in expected[field]:
+            raise ValueError(f"{label} is incompatible with the reviewed MSM VIDC profile")
+        return checked
     return _safe_string(value, label)
 
 

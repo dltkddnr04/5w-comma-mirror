@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media"
 )
@@ -219,6 +220,9 @@ func (b *Broker) Publish(unit AccessUnit) error {
 	if err != nil || !containsType(config, 7) || !containsType(config, 8) {
 		return errors.New("codec config must contain SPS and PPS")
 	}
+	if !matchesNegotiatedH264Profile(config) {
+		return errors.New("H.264 SPS is outside negotiated Constrained Baseline level 3.1")
+	}
 	frames, err := parseNALs(unit.Payload)
 	if err != nil {
 		return err
@@ -414,21 +418,66 @@ func (g *driverGate) revoke(token DriverGrant) bool {
 }
 
 type Server struct {
-	broker  *Broker
-	lan     *lanICEPolicy
-	gate    driverGate
-	mu      sync.Mutex
-	peers   map[uint64]*peerSession
-	pending int
-	next    atomic.Uint64
-	closed  bool
+	broker           *Broker
+	lan              *lanICEPolicy
+	gate             driverGate
+	mu               sync.Mutex
+	peers            map[uint64]*peerSession
+	keyframeRequests map[keyframeKey]struct{}
+	pending          int
+	next             atomic.Uint64
+	closed           bool
+}
+
+type keyframeKey struct {
+	feed    string
+	profile Profile
+}
+
+// KeyframeRequest is a coalesced request from an authorized public viewer.
+// The local producer consumes it through the existing loopback demand API.
+type KeyframeRequest struct {
+	Feed    string  `json:"feed"`
+	Profile Profile `json:"profile"`
 }
 
 func NewServer(broker *Broker) *Server {
 	if broker == nil {
 		broker = NewBroker()
 	}
-	return &Server{broker: broker, peers: make(map[uint64]*peerSession)}
+	return &Server{
+		broker: broker, peers: make(map[uint64]*peerSession),
+		keyframeRequests: make(map[keyframeKey]struct{}),
+	}
+}
+
+// TakeKeyframeRequests returns and clears the bounded canonical request set.
+// Driver feedback is intentionally excluded from the sender control bridge.
+func (s *Server) TakeKeyframeRequests() []KeyframeRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]KeyframeRequest, 0, len(s.keyframeRequests))
+	for _, feed := range canonicalFeedIDs[:3] {
+		for _, profile := range []Profile{Primary, Secondary} {
+			key := keyframeKey{feed: feed, profile: profile}
+			if _, ok := s.keyframeRequests[key]; ok {
+				out = append(out, KeyframeRequest{Feed: feed, Profile: profile})
+				delete(s.keyframeRequests, key)
+			}
+		}
+	}
+	return out
+}
+
+func (s *Server) requestKeyframe(feed string, profile Profile) {
+	if feed == "driver" || !validFeed(feed) || !validProfile(profile) {
+		return
+	}
+	s.mu.Lock()
+	if !s.closed {
+		s.keyframeRequests[keyframeKey{feed: feed, profile: profile}] = struct{}{}
+	}
+	s.mu.Unlock()
 }
 
 func (s *Server) GrantDriver(id string) (DriverGrant, error) { return s.gate.grant(id) }
@@ -972,8 +1021,23 @@ func (p *peerSession) startEstablishTimeout(timeout time.Duration) {
 func (p *peerSession) readRTCP(feed *peerFeed) {
 	buf := make([]byte, 1500)
 	for {
-		if _, _, err := feed.sender.Read(buf); err != nil {
+		n, _, err := feed.sender.Read(buf)
+		if err != nil {
 			return
+		}
+		packets, err := rtcp.Unmarshal(buf[:n])
+		if err != nil {
+			continue
+		}
+		p.handleRTCPFeedback(feed, packets)
+	}
+}
+
+func (p *peerSession) handleRTCPFeedback(feed *peerFeed, packets []rtcp.Packet) {
+	for _, packet := range packets {
+		switch packet.(type) {
+		case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
+			p.server.requestKeyframe(feed.request.ID, feed.request.Profile)
 		}
 	}
 }
@@ -1013,6 +1077,7 @@ func (s *Server) Close() {
 		return
 	}
 	s.closed = true
+	clear(s.keyframeRequests)
 	peers := make([]*peerSession, 0, len(s.peers))
 	for _, p := range s.peers {
 		peers = append(peers, p)

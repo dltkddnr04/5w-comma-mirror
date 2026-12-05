@@ -25,6 +25,7 @@ import uuid
 from comma.media_contract import ClockDomain, PRIMARY, SECONDARY, CapturedFrame
 from comma.media_ipc_v3 import EncodedEnvelope
 from zoompilot.feed_coordinator import BackendUnavailable, FeedCoordinator, MediaInput, SourceFormat
+from zoompilot.h264_profile import matches_negotiated_profile
 from zoompilot.ffmpeg_backend import (
     FFmpegBackendError,
     MAX_WIDTH, MAX_HEIGHT, MAX_RAW_BYTES,
@@ -33,9 +34,16 @@ from zoompilot.ffmpeg_backend import (
     SYNTHETIC_ENCODER,
     probe_backend,
 )
+from zoompilot.native_v4l2_backend import (
+    NativeV4L2Error,
+    NativeV4L2Session,
+    PRODUCT_DEVICE,
+    target_bitrate_bps,
+    validate_helper_runtime,
+)
 from zoompilot.lan_supervisor import (
-    ADDRESS_POLL_SECONDS, LANAddressLost, LANConfigurationError, LANEnrollment,
-    owns_lan_listener, supervise_lan,
+    ADDRESS_POLL_SECONDS, APPROVAL_MARKER_PATH, LANAddressLost, LANConfigurationError, LANEnrollment,
+    owns_lan_listener, supervise_lan, validate_approval_marker,
 )
 from zoompilot.road_source import DEFAULT_MAX_FRAME_AGE_NS, H264CerealSource, VisionIpcRoadSource
 from zoompilot.ui_source import UnixFrameReceiver
@@ -44,6 +52,7 @@ from zoompilot.ui_source import UnixFrameReceiver
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_UI_SOCKET = "/data/5w-comma-mirror/ui.sock"
 MAX_ENCODER_PROCESSES = 3
+MAX_NATIVE_ENCODER_PROCESSES = 1
 MAX_CMIP_RECORD_BYTES = 8 * 1024 * 1024
 POLL_INTERVAL_SECONDS = 0.01
 DEMAND_POLL_SECONDS = 0.20
@@ -155,10 +164,16 @@ def pack_nv12(sample: MediaInput) -> tuple[bytes, int, int]:
 
 
 def secondary_size(width: int, height: int) -> tuple[int, int]:
-    # Prefer exact display aspect with square pixels for older decoders.
-    factor = math.gcd(width, height) // 2
-    scale = max(1, round(factor / 3))
-    return width * scale // factor, height * scale // factor
+    """Return an even, approximately one-third linear-resolution profile."""
+    if width < 2 or height < 2 or width % 2 or height % 2:
+        raise ValueError("secondary source dimensions must be even")
+    if width < 64 or height < 64:
+        # Tiny synthetic/diagnostic frames cannot represent a useful 1/3
+        # profile while preserving an even 4:2:0 coded size and aspect ratio.
+        return width, height
+    out_width = max(2, 2 * round(width / 6))
+    out_height = max(2, 2 * round(out_width * height / width / 2))
+    return out_width, out_height
 
 
 class CMIPPublisher:
@@ -398,24 +413,30 @@ class FeedDispatcher:
 
     def __init__(self, coordinator: FeedCoordinator, publisher: CMIPPublisher, *, encoder: str,
                  ffmpeg: str = "ffmpeg", synthetic_test: bool = False, road_encoded: bool = False,
-                 performance: LocalFrameTrace | None = None) -> None:
+                 performance: LocalFrameTrace | None = None, encoder_backend: str | None = None,
+                 encoder_binary: str | Path | None = None, v4l2_device: str = PRODUCT_DEVICE) -> None:
         self.coordinator = coordinator
         self.publisher = publisher
         self.encoder = encoder
         self.ffmpeg = ffmpeg
         self.synthetic_test = synthetic_test
+        self.encoder_backend = encoder_backend or ("ffmpeg-synthetic" if synthetic_test else "native-v4l2")
+        self.encoder_binary = encoder_binary
+        self.v4l2_device = v4l2_device
         self.road_encoded = road_encoded
         self.performance = performance
         self.active: dict[str, _ActiveFeed] = {}
         self.last_errors: dict[str, str] = {}
         self._retry_after: dict[str, float] = {}
         self._retry_count: dict[str, int] = {}
-        self._retiring_encoders: dict[tuple[str, object], PersistentH264Session] = {}
+        self._retiring_encoders: dict[tuple[str, object], object] = {}
         self._profile_decisions: dict[tuple[str, object], str] = {}
         self._profile_subscribers: dict[tuple[str, object], int] = {}
+        self._pending_keyframes: set[tuple[str, object]] = set()
 
     def reconcile(self, demand: dict) -> None:
         requested = _parse_demand(demand)
+        keyframe_requests = _parse_keyframe_requests(demand)
         admitted, decisions = self._plan_admission(requested)
         self._profile_decisions = decisions
         self._profile_subscribers = {
@@ -423,6 +444,12 @@ class FeedDispatcher:
             for feed_id, profiles in requested.items()
             for profile, count in profiles.items()
         }
+        active_demands = {
+            (feed_id, profile) for feed_id, profiles in requested.items() for profile in profiles
+        }
+        self._pending_keyframes.intersection_update(active_demands)
+        self._pending_keyframes.update(keyframe_requests & active_demands)
+        self._deliver_pending_keyframes()
         for feed_id in PUBLIC_FEEDS:
             profiles = {
                 profile: count for profile, count in requested.get(feed_id, {}).items()
@@ -439,6 +466,7 @@ class FeedDispatcher:
                 removed = set(current.profiles) - set(profiles)
                 added = set(profiles) - set(current.profiles)
                 for profile in removed:
+                    self._pending_keyframes.discard((feed_id, profile))
                     self._close_encoder(feed_id, current, profile)
                     current.ready_profiles.discard(profile)
                     current.last_sent.pop(profile, None)
@@ -471,6 +499,28 @@ class FeedDispatcher:
                 )
                 self.last_errors.pop(feed_id, None)
                 self._retry_after.pop(feed_id, None)
+        self._deliver_pending_keyframes()
+
+    def _deliver_pending_keyframes(self) -> None:
+        """Pass coalesced PLI/FIR requests only to live, matching encoders."""
+        for feed_id, profile in tuple(self._pending_keyframes):
+            state = self.active.get(feed_id)
+            if state is None or profile not in state.profiles:
+                continue
+            session = state.encoders.get(profile)
+            if session is None:
+                continue
+            request = getattr(session, "request_keyframe", None)
+            if not callable(request):
+                self.last_errors[feed_id] = "encoder_keyframe_request_unsupported"
+                self._pending_keyframes.discard((feed_id, profile))
+                continue
+            try:
+                request()
+            except (FFmpegBackendError, OSError, RuntimeError) as exc:
+                self.last_errors[feed_id] = _error_name(exc)
+                continue
+            self._pending_keyframes.discard((feed_id, profile))
 
     def _plan_admission(
         self, requested: dict[str, dict]
@@ -503,16 +553,38 @@ class FeedDispatcher:
                     else:
                         decisions[key] = "source_profile_unavailable"
                     continue
-                if self.encoder is None:
+                backend_available = (
+                    self.encoder_backend == "native-v4l2" and self.encoder_binary is not None
+                ) or (
+                    self.encoder_backend == "ffmpeg-synthetic" and self.synthetic_test
+                    and self.encoder is not None
+                )
+                if not backend_available:
                     decisions[key] = "encoder_unavailable"
                     continue
                 candidate = (feed_id, profile, count)
                 (primary if profile == PRIMARY else secondary).append(candidate)
 
-        primary.sort(key=lambda row: PUBLIC_FEEDS.index(row[0]))
+        if self.encoder_backend == "native-v4l2":
+            # Until the target encoder has been measured, one hardware
+            # session is the admission ceiling. Keep an already-running
+            # demanded primary stable; otherwise use shared demand, then the
+            # fixed canonical order as a deterministic tie break.
+            running = {
+                (feed_id, profile)
+                for feed_id, state in self.active.items()
+                for profile, session in state.encoders.items()
+                if not session.reaped
+            }
+            primary.sort(key=lambda row: (
+                0 if (row[0], row[1]) in running else 1,
+                -row[2], PUBLIC_FEEDS.index(row[0]),
+            ))
+        else:
+            primary.sort(key=lambda row: PUBLIC_FEEDS.index(row[0]))
         secondary.sort(key=lambda row: (-row[2], PUBLIC_FEEDS.index(row[0])))
         budgeted = primary + secondary
-        selected = budgeted[:MAX_ENCODER_PROCESSES]
+        selected = budgeted[:self._encoder_capacity()]
         admitted.update((feed_id, profile) for feed_id, profile, _ in selected)
         for feed_id, profile, _ in budgeted:
             decisions[(feed_id, profile)] = (
@@ -523,6 +595,7 @@ class FeedDispatcher:
     def admission_snapshot(self) -> dict:
         """Return bounded admission state; target FPS is not an achieved rate."""
         self._prune_retiring_encoders()
+        capacity = self._encoder_capacity()
         process_count = self._encoder_process_count(prune=False)
         pending_primaries = self._pending_primary_slots()
         profiles = []
@@ -543,11 +616,11 @@ class FeedDispatcher:
                 elif key in self._retiring_encoders:
                     encoder_state = "retiring"
                 elif (profile == SECONDARY and pending_primaries
-                      and process_count + 1 + pending_primaries > MAX_ENCODER_PROCESSES):
+                      and process_count + 1 + pending_primaries > capacity):
                     encoder_state = "waiting_for_primary"
-                elif process_count >= MAX_ENCODER_PROCESSES:
+                elif process_count >= capacity:
                     encoder_state = "waiting_for_reap"
-                elif process_count + pending_primaries > MAX_ENCODER_PROCESSES:
+                elif process_count + pending_primaries > capacity:
                     encoder_state = "waiting_for_reap"
                 else:
                     encoder_state = "pending"
@@ -561,10 +634,16 @@ class FeedDispatcher:
                     "encoder_state": encoder_state,
                 })
         return {
-            "max_encoder_processes": MAX_ENCODER_PROCESSES,
+            "max_encoder_processes": capacity,
             "encoder_processes": process_count,
             "profiles": profiles,
         }
+
+    def _encoder_capacity(self) -> int:
+        # Three concurrent FFmpeg processes are synthetic host coverage only;
+        # Qualcomm target concurrency remains one until parked evidence says
+        # otherwise.
+        return MAX_NATIVE_ENCODER_PROCESSES if self.encoder_backend == "native-v4l2" else MAX_ENCODER_PROCESSES
 
     def _prune_retiring_encoders(self) -> None:
         for key, session in tuple(self._retiring_encoders.items()):
@@ -646,6 +725,11 @@ class FeedDispatcher:
                     continue
                 if output is None:
                     continue
+                if not matches_negotiated_profile(output.config):
+                    self._close_encoder(feed_id, state, profile)
+                    state.profile_retry[profile] = time.monotonic() + 0.5
+                    self.last_errors[feed_id] = "encoder_profile_incompatible"
+                    continue
                 clock = state.raw_signature[-1]
                 if output.epoch != state.epochs[profile] or not self._fresh(output.captured_at_ns, clock):
                     self._close_encoder(feed_id, state, profile)
@@ -684,8 +768,11 @@ class FeedDispatcher:
                         continue
                     if now < state.profile_retry.get(profile, 0.0):
                         continue
-                    if self.encoder is None:
+                    if self.encoder_backend == "ffmpeg-synthetic" and self.encoder is None:
                         self.last_errors[feed_id] = "raw_source_encoder_unavailable"
+                        continue
+                    if self.encoder_backend == "native-v4l2" and not self.encoder_binary:
+                        self.last_errors[feed_id] = "native_encoder_binary_unavailable"
                         continue
                     session = state.encoders.get(profile)
                     try:
@@ -696,37 +783,72 @@ class FeedDispatcher:
                             count = self._encoder_process_count()
                             pending_primaries = self._pending_primary_slots()
                             other_pending_primaries = pending_primaries - (profile == PRIMARY)
-                            if count + 1 + other_pending_primaries > MAX_ENCODER_PROCESSES:
+                            if count + 1 + other_pending_primaries > self._encoder_capacity():
                                 # Selected but not-yet-running primaries reserve
                                 # their slots before any secondary can start.
                                 # Retiring processes count until actually reaped.
                                 continue
-                        if pixels is None:
+                        if self.encoder_backend == "native-v4l2":
+                            if sample.layout.visible_crop not in (None, (0, 0, sample.width, sample.height)):
+                                raise NativeV4L2Error("native encoder cannot honor the source visible crop")
+                            if pixels is None:
+                                if raw_format == SourceFormat.NV12 and feed_id in ("wide", "narrow"):
+                                    pixels, width, height = sample.payload, sample.width, sample.height
+                                elif raw_format == SourceFormat.RGBA and feed_id == "ui":
+                                    pixels, width, height = sample.payload, sample.width, sample.height
+                                else:
+                                    raise ValueError("raw format does not belong to this feed")
+                        elif pixels is None:
                             if raw_format == SourceFormat.NV12 and feed_id in ("wide", "narrow"):
                                 pixels, width, height = pack_nv12(sample)
                             elif raw_format == SourceFormat.RGBA and feed_id == "ui":
                                 pixels, width, height = sample.payload, sample.width, sample.height
                             else:
                                 raise ValueError("raw format does not belong to this feed")
+                        output_size = None
+                        if raw_format == SourceFormat.NV12 and profile == SECONDARY:
+                            profile_input_size = ((sample.width, sample.height)
+                                                  if self.encoder_backend == "native-v4l2"
+                                                  else (width, height))
+                            output_size = secondary_size(*profile_input_size)
                         if session is None:
                             timing = ({"completion_clock": self.performance.source_clock(sample.clock_domain)}
                                       if self.performance is not None else {})
-                            session = PersistentH264Session(
-                                width=width, height=height, fps=profile.fps,
-                                pixel_format=raw_format.value,
-                                output_size=(secondary_size(width, height)
-                                             if raw_format == SourceFormat.NV12 and profile == SECONDARY else None),
-                                encoder=self.encoder, ffmpeg=self.ffmpeg,
-                                synthetic_test=self.synthetic_test,
-                                **timing,
-                            )
+                            if self.encoder_backend == "native-v4l2":
+                                raw_stride = (sample.layout.stride if raw_format == SourceFormat.NV12
+                                              else sample.width * 4)
+                                raw_uv = sample.layout.uv_offset if raw_format == SourceFormat.NV12 else 0
+                                coded_size = output_size or (sample.width, sample.height)
+                                session = NativeV4L2Session(
+                                    helper=self.encoder_binary, device=self.v4l2_device,
+                                    feed_id=feed_id, profile=profile, input_format=raw_format.value,
+                                    width=sample.width, height=sample.height,
+                                    stride=raw_stride, uv_offset=raw_uv,
+                                    output_size=output_size,
+                                    bitrate_bps=target_bitrate_bps(
+                                        coded_size[0], coded_size[1], profile.fps),
+                                    **timing,
+                                )
+                            elif self.encoder_backend == "ffmpeg-synthetic" and self.synthetic_test:
+                                session = PersistentH264Session(
+                                    width=width, height=height, fps=profile.fps,
+                                    pixel_format=raw_format.value, output_size=output_size,
+                                    encoder=self.encoder, ffmpeg=self.ffmpeg,
+                                    synthetic_test=True, **timing,
+                                )
+                            else:
+                                raise NativeV4L2Error("software encoding is restricted to synthetic fixtures")
                             state.encoders[profile] = session
                             state.epochs[profile] = uuid.uuid4().hex
                             session.start()
-                        admitted = session.submit(
-                            pixels, sequence=sample.sequence,
-                            captured_at_ns=sample.captured_at_ns, epoch=state.epochs[profile],
-                        )
+                            self._deliver_pending_keyframes()
+                        if self.encoder_backend == "native-v4l2":
+                            admitted = session.submit_frame(sample, epoch=state.epochs[profile])
+                        else:
+                            admitted = session.submit(
+                                pixels, sequence=sample.sequence,
+                                captured_at_ns=sample.captured_at_ns, epoch=state.epochs[profile],
+                            )
                         if self.performance is not None and admitted:
                             self.performance.record("capture_admitted", feed_id, profile, state.epochs[profile],
                                                     sample.sequence, sample.captured_at_ns,
@@ -741,6 +863,9 @@ class FeedDispatcher:
                 elif sample.layout.pixel_format == SourceFormat.H264:
                     if not source_epoch or sample.clock_domain not in (ClockDomain.MONOTONIC_NS, ClockDomain.BOOTTIME_NS):
                         self.last_errors[feed_id] = "encoded_source_metadata_invalid"
+                        continue
+                    if not matches_negotiated_profile(sample.codec_config):
+                        self.last_errors[feed_id] = "encoded_source_profile_incompatible"
                         continue
                     if not sample.keyframe and profile not in state.ready_profiles:
                         continue
@@ -784,6 +909,9 @@ class FeedDispatcher:
 
     def _release(self, feed_id: str) -> None:
         state = self.active.pop(feed_id, None)
+        self._pending_keyframes = {
+            key for key in self._pending_keyframes if key[0] != feed_id
+        }
         if state is None:
             return
         state.ready_profiles.clear()
@@ -844,6 +972,25 @@ def _parse_demand(value: dict) -> dict[str, dict]:
     return parsed
 
 
+def _parse_keyframe_requests(value: dict) -> set[tuple[str, object]]:
+    """Read only the bounded public feed/profile set from the loopback bridge."""
+    if not isinstance(value, dict):
+        return set()
+    rows = value.get("keyframe_requests", [])
+    if not isinstance(rows, list):
+        return set()
+    profiles = {"primary": PRIMARY, "secondary": SECONDARY}
+    result = set()
+    for row in rows[:6]:
+        if not isinstance(row, dict):
+            continue
+        feed_id = row.get("feed")
+        profile = profiles.get(row.get("profile"))
+        if feed_id in ("ui", "wide", "narrow") and profile is not None:
+            result.add((feed_id, profile))
+    return result
+
+
 def _http_json(address: tuple[str, int], path: str, timeout: float) -> dict:
     connection = http.client.HTTPConnection(*address, timeout=timeout)
     try:
@@ -894,7 +1041,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--http-listen", default=DEFAULT_HTTP_LISTEN)
     parser.add_argument("--publisher-listen", default=DEFAULT_PUBLISHER_LISTEN)
     parser.add_argument("--ui-socket", default=os.environ.get("ZOOMPILOT_RAW_UI_IPC_SOCKET", DEFAULT_UI_SOCKET))
-    parser.add_argument("--encoder", default=PRODUCT_ENCODER)
+    parser.add_argument("--encoder-backend", choices=("native-v4l2", "ffmpeg-synthetic"),
+                        default=None)
+    parser.add_argument("--encoder-binary", type=Path,
+                        help="installed Linux/ARM64 Qualcomm V4L2 helper; required for real sources")
+    parser.add_argument("--v4l2-device", default=PRODUCT_DEVICE)
+    parser.add_argument("--encoder", default=None,
+                        help="FFmpeg codec name; only explicit synthetic mode accepts libx264")
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--approval-marker", type=Path, help="require this local approval marker for LAN operation")
     parser.add_argument("--lan-config", type=Path, help="explicit private-LAN HTTPS configuration")
@@ -911,20 +1064,30 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--local-performance-dir", type=Path,
                         help="new private directory for bounded loopback RAW timing traces")
     args = parser.parse_args(argv)
+    if args.encoder_backend is None:
+        args.encoder_backend = "ffmpeg-synthetic" if args.synthetic and args.encoder == SYNTHETIC_ENCODER else "native-v4l2"
     if args.local_performance_dir is not None and (
             args.lan_config is not None or args.road_source != "nv12" or args.probe_only or args.probe_encode
             or Path(args.go_binary).name == "go"):
         parser.error("performance traces require the prebuilt bridge and a local RAW sender without LAN signaling")
-    if args.synthetic and args.encoder != SYNTHETIC_ENCODER:
+    if args.synthetic and (args.encoder_backend != "ffmpeg-synthetic"
+                           or args.encoder != SYNTHETIC_ENCODER or args.encoder_binary is not None):
         parser.error("--synthetic requires explicit --encoder libx264")
     if args.synthetic and args.road_source != "nv12":
         parser.error("--synthetic requires the raw NV12 road source")
-    if args.approval_marker is not None and args.lan_config is None:
-        parser.error("--approval-marker requires --lan-config")
+    if args.synthetic and args.approval_marker is not None:
+        parser.error("synthetic fixtures cannot consume a production approval marker")
     if args.lan_config is not None and args.synthetic:
         parser.error("synthetic dispatcher cannot open LAN signaling")
-    if not args.synthetic and args.encoder != PRODUCT_ENCODER:
-        parser.error("real-source mode requires --encoder h264_v4l2m2m")
+    if not args.synthetic and (args.encoder_backend != "native-v4l2" or args.encoder is not None
+                               or args.encoder_binary is None):
+        parser.error("real-source mode requires --encoder-backend native-v4l2 and --encoder-binary")
+    if not args.synthetic and args.approval_marker is None:
+        parser.error("real-source native encoding requires explicit local operator admission")
+    if args.encoder_backend == "native-v4l2" and args.v4l2_device != PRODUCT_DEVICE:
+        parser.error("native backend accepts only the verified Qualcomm V4L2 by-path")
+    if args.encoder_backend == "ffmpeg-synthetic" and not args.synthetic:
+        parser.error("FFmpeg encoder is restricted to explicit synthetic fixtures")
     if not all(math.isfinite(value) and value > 0
                for value in (args.ready_timeout, args.poll_interval, args.demand_poll_interval)):
         parser.error("timeouts and poll intervals must be finite and positive")
@@ -941,6 +1104,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def _run_generation(args, stop, enrollment, performance=None):
     if stop.is_set():
         return 0
+    approval_digest = None
+    if not args.synthetic:
+        if args.approval_marker != APPROVAL_MARKER_PATH:
+            raise LANConfigurationError("native sender approval must use the installed private marker")
+        approval_digest = validate_approval_marker(args.approval_marker)
     integration = MirrorIntegrationProcess(
         go_binary=args.go_binary,
         workdir=args.go_workdir,
@@ -974,6 +1142,9 @@ def _run_generation(args, stop, enrollment, performance=None):
         if not publisher.connect():
             raise DispatchError("Go CMIP listener refused loopback connection")
         dispatcher = FeedDispatcher(coordinator, publisher, encoder=args.encoder, ffmpeg=args.ffmpeg,
+                                    encoder_backend=args.encoder_backend,
+                                    encoder_binary=args.encoder_binary,
+                                    v4l2_device=args.v4l2_device,
                                     synthetic_test=args.synthetic, road_encoded=road_encoded,
                                     performance=performance)
         print("feed dispatcher ready; awaiting local viewer demand", file=sys.stderr)
@@ -981,6 +1152,9 @@ def _run_generation(args, stop, enrollment, performance=None):
         last_admission_report = None
         while not stop.is_set():
             now = time.monotonic()
+            if (approval_digest is not None
+                    and validate_approval_marker(args.approval_marker) != approval_digest):
+                raise LANConfigurationError("local sender approval changed; native encoding stopped")
             if lan_health is not None and now >= next_network_check:
                 issue = lan_health()
                 if issue is not None:
@@ -1051,21 +1225,32 @@ def main(argv: list[str] | None = None) -> int:
     report = lambda message: print(f"feed dispatcher: {message}", file=sys.stderr)
     try:
         enrollment = None
+        approval_digest = None
+        if not args.synthetic:
+            if args.approval_marker != APPROVAL_MARKER_PATH:
+                raise LANConfigurationError("native sender approval must use the installed private marker")
+            approval_digest = validate_approval_marker(args.approval_marker)
         if args.lan_config is not None:
             if Path(args.go_binary).name == "go":
                 raise LANConfigurationError("LAN startup requires the staged mirror-integration executable")
             enrollment = LANEnrollment.load(args.lan_config.resolve(), Path(args.go_workdir),
                                             args.approval_marker)
-        probe_backend(
-            ffmpeg=args.ffmpeg,
-            encoder=args.encoder,
-            synthetic_test=args.synthetic,
-            run_synthetic_frame=args.synthetic or args.probe_encode or not args.probe_only,
-            persistent=not args.probe_encode,
-        )
-        if args.probe_only:
-            print(f"FFmpeg backend ready: {args.encoder}")
-            return 0
+        if args.synthetic:
+            probe_backend(
+                ffmpeg=args.ffmpeg,
+                encoder=args.encoder,
+                synthetic_test=True,
+                run_synthetic_frame=True,
+                persistent=True,
+            )
+            if args.probe_only:
+                print(f"synthetic FFmpeg backend ready: {args.encoder}")
+                return 0
+        else:
+            helper = validate_helper_runtime(args.encoder_binary)
+            if args.probe_only:
+                print(f"native helper staged: {helper}; V4L2 capability not opened")
+                return 0
         if args.local_performance_dir is not None:
             try:
                 directory = args.local_performance_dir.resolve()

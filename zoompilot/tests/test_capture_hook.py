@@ -49,6 +49,53 @@ class SyntheticFrameTests(unittest.TestCase):
         capture_hook._DIAGNOSTICS.update(self.metrics)
         capture_hook._last_error_print_time, capture_hook._last_printed_error = self.error_print_state
 
+    def test_sender_approval_marker_selects_only_fixed_private_ui_socket(self):
+        marker = {
+            "schema": 1, "product": "5w-comma-mirror-webrtc",
+            "activation_plan_sha256": "a" * 64,
+            "target_evidence_sha256": "b" * 64,
+            "unit_sha256": "c" * 64, "boot_enable": False,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "approved"
+            path.write_text(json.dumps(marker, sort_keys=True, separators=(",", ":")) + "\n")
+            path.chmod(0o600)
+            self.assertEqual(
+                capture_hook._load_managed_raw_ui_socket(path),
+                "/data/5w-comma-mirror-webrtc/private/ui.sock")
+
+            marker["product"] = "legacy-preview"
+            path.write_text(json.dumps(marker, sort_keys=True, separators=(",", ":")) + "\n")
+            path.chmod(0o600)
+            self.assertIsNone(capture_hook._load_managed_raw_ui_socket(path))
+
+            marker["product"] = "5w-comma-mirror-webrtc"
+            marker["boot_enable"] = True
+            path.write_text(json.dumps(marker, sort_keys=True, separators=(",", ":")) + "\n")
+            path.chmod(0o600)
+            self.assertIsNone(capture_hook._load_managed_raw_ui_socket(path))
+
+            marker["boot_enable"] = False
+            path.write_text(json.dumps(marker, sort_keys=True, separators=(",", ":")) + "\n")
+            path.chmod(0o644)
+            self.assertIsNone(capture_hook._load_managed_raw_ui_socket(path))
+
+    def test_active_sender_marker_selects_raw_ipc_without_renderer_environment(self):
+        class Screen:
+            shape = (1, 1, 4)
+            dtype = "uint8"
+
+            def tobytes(self, order="C"):
+                return b"RGBA"
+
+        with patch.dict(os.environ, {}, clear=True), \
+             patch.object(capture_hook, "_MANAGED_RAW_UI_SOCKET",
+                          "/data/5w-comma-mirror-webrtc/private/ui.sock"), \
+             patch.object(capture_hook, "_capture_raw_ipc") as raw_capture, \
+             patch.object(capture_hook, "_worker_started", False):
+            capture_hook.capture(lambda: Screen())
+        raw_capture.assert_called_once()
+
     def test_renderer_hook_opt_in_copies_rgba_through_private_unix_receiver(self):
         from zoompilot.ui_source import UnixFrameReceiver
 

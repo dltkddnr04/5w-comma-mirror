@@ -152,8 +152,13 @@ def synthetic_environment():
     comma = {
         "agnos_release": "fixture", "architecture": "aarch64", "init_system": "systemd",
         "service_account": "comma", "openpilot_root": "/data/openpilot",
-        "python_executable": "/usr/local/venv/bin/python", "encoder_backend": "h264_v4l2m2m",
-        "encoder_format": "h264", "encoder_available": True,
+        "python_executable": "/usr/local/venv/bin/python", "encoder_backend": "msm-v4l2-helper",
+        "encoder_device_path": "/dev/v4l/by-path/platform-aa00000.qcom_vidc-video-index1",
+        "encoder_driver": "msm_vidc_driver", "encoder_card": "msm_vidc_venc",
+        "encoder_input_format": "NV12", "encoder_output_format": "H264",
+        "encoder_requested_profile": "ConstrainedBaseline", "encoder_requested_entropy": "CAVLC",
+        "encoder_available": True, "encoder_service_access": True,
+        "encoder_max_sessions": 1,
     }
     return {
         "schema_version": 1, "synthetic": True,
@@ -174,7 +179,8 @@ def _preflight_environment(environment):
 
 def _managed_files(root, *, empty_private=False):
     # Check members' types before status() reads the marker and unit.
-    for relative in (*sender.SOURCES, sender.MARKER, "bin/mirror-integration", UNIT_REL.name):
+    for relative in (*sender.SOURCES, sender.MARKER, "bin/mirror-integration",
+                     sender.ENCODER_PATH, UNIT_REL.name):
         path = root / relative
         if any(parent.is_symlink() for parent in (root, path.parent, path)) or not path.is_file():
             raise ValueError("stage contains an unsafe or missing project file")
@@ -198,7 +204,7 @@ def _managed_files(root, *, empty_private=False):
             if mode & 0o7022:
                 raise ValueError("unsafe staged directory permissions")
         else:
-            expected_mode = 0o755 if relative == "bin/mirror-integration" else 0o644
+            expected_mode = 0o755 if relative in {"bin/mirror-integration", sender.ENCODER_PATH} else 0o644
             if mode != expected_mode:
                 raise ValueError("unexpected staged file permissions")
         files[relative] = {"mode": mode, "sha256": None if path.is_dir() else _hash(path)}
@@ -481,19 +487,30 @@ def recover(fake):
 def _stage_fixture(fake, index):
     binary = fake.home / f"fixture-{index}"
     binary.write_bytes(f"SYNTHETIC-NONEXECUTABLE-SENDER-{index}".encode())
+    encoder = fake.home / f"fixture-encoder-{index}"
+    header = bytearray(64)
+    header[:7] = b"\x7fELF\x02\x01\x01"
+    header[16:18] = (3).to_bytes(2, "little")
+    header[18:20] = (183).to_bytes(2, "little")
+    header[20:24] = (1).to_bytes(4, "little")
+    encoder.write_bytes(bytes(header) + f"SYNTHETIC-ENCODER-{index}".encode())
     stage = fake.home / f"staged-{index}"
     with mock.patch.object(sender, "validate_binary", return_value=None):
-        sender.stage(stage, binary)
+        sender.stage(stage, binary, encoder)
     return {"candidate": stage, "version": index, "binary_sha256": _hash(binary)}
 
 
-def _stage_reviewed_binary(fake, binary, expected):
+def _stage_reviewed_binary(fake, binary, expected, encoder_binary, expected_encoder):
     if (not isinstance(expected, str) or not DIGEST.fullmatch(expected)
             or binary.is_symlink() or not binary.is_file()
             or not 0 < binary.stat().st_size <= 64 * 1024 * 1024 or _hash(binary) != expected):
         raise ValueError("reviewed candidate binary digest mismatch")
+    if (not isinstance(expected_encoder, str) or not DIGEST.fullmatch(expected_encoder)
+            or encoder_binary is None or encoder_binary.is_symlink() or not encoder_binary.is_file()
+            or _hash(encoder_binary) != expected_encoder):
+        raise ValueError("reviewed native encoder binary and its independent digest are required")
     stage = fake.home / "staged-artifact"
-    sender.stage(stage, binary)
+    sender.stage(stage, binary, encoder_binary)
     if _hash(stage / "bin/mirror-integration") != expected:
         raise ValueError("reviewed candidate changed during staging")
     return {"candidate": stage, "version": 13, "binary_sha256": expected}
@@ -525,19 +542,23 @@ def _stage_reviewed_tree(fake, candidate_stage, expected_manifest, version):
 
 
 def rehearse(binary=None, expected=None, candidate_stage=None, expected_stage_manifest=None,
-             version=None):
+             version=None, encoder_binary=None, expected_encoder=None):
     with FakeRoot() as fake:
         if binary is not None and candidate_stage is not None:
             raise ValueError("choose either a reviewed binary or a reviewed staged tree")
         if (binary is None) != (expected is None):
             raise ValueError("reviewed candidate and its independently supplied digest are both required")
+        if binary is not None and ((encoder_binary is None) != (expected_encoder is None)):
+            raise ValueError("native encoder candidate and its independently supplied digest are both required")
+        if binary is None and (encoder_binary is not None or expected_encoder is not None):
+            raise ValueError("native encoder is accepted only with a reviewed sender binary")
         if (candidate_stage is None) != (expected_stage_manifest is None):
             raise ValueError("reviewed stage and its independently supplied manifest digest are both required")
         if candidate_stage is not None and version is None:
             raise ValueError("reviewed staged tree requires an externally supplied version code")
         if candidate_stage is None and version is not None:
             raise ValueError("version code is accepted only with a reviewed staged tree")
-        artifact = (_stage_reviewed_binary(fake, binary, expected) if binary is not None else
+        artifact = (_stage_reviewed_binary(fake, binary, expected, encoder_binary, expected_encoder) if binary is not None else
                     _stage_reviewed_tree(fake, candidate_stage, expected_stage_manifest, version)
                     if candidate_stage is not None else None)
         with mock.patch.object(subprocess, "run", side_effect=AssertionError("fake installation cannot run subprocesses")), \
@@ -614,6 +635,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate-binary", type=Path, help="read-only Linux ARM64 build artifact")
     parser.add_argument("--expected-candidate-sha256", help="digest from independent artifact review")
+    parser.add_argument("--candidate-encoder-binary", type=Path,
+                        help="read-only Linux ARM64 native V4L2 helper")
+    parser.add_argument("--expected-encoder-sha256", help="independent native helper digest")
     parser.add_argument("--candidate-stage", type=Path, help="read-only staged sender tree")
     parser.add_argument("--expected-stage-manifest-sha256",
                         help="manifest digest supplied independently of the candidate tree")
@@ -622,7 +646,8 @@ def main(argv=None):
     try:
         print(json.dumps(rehearse(args.candidate_binary, args.expected_candidate_sha256,
                                   args.candidate_stage, args.expected_stage_manifest_sha256,
-                                  args.version_code), sort_keys=True))
+                                  args.version_code, args.candidate_encoder_binary,
+                                  args.expected_encoder_sha256), sort_keys=True))
     except (OSError, ValueError, SimulatedPowerLoss, subprocess.SubprocessError) as error:
         print(f"sender transaction rehearsal failed: {error}", file=sys.stderr)
         return 1

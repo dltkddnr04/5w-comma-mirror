@@ -39,6 +39,15 @@ def apk_bytes(dex):
     return output.getvalue()
 
 
+def fake_arm64_elf():
+    header = bytearray(64)
+    header[:7] = b"\x7fELF\x02\x01\x01"
+    header[16:18] = (3).to_bytes(2, "little")
+    header[18:20] = (183).to_bytes(2, "little")
+    header[20:24] = (1).to_bytes(4, "little")
+    return bytes(header) + b"synthetic native helper"
+
+
 def package_bytes(apk, version="0.2.0.1"):
     manager = io.BytesIO()
     with zipfile.ZipFile(manager, "w") as archive:
@@ -164,9 +173,11 @@ class ProductPackagePreflightTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "sender"
             binary = Path(directory) / "sender-bin"
+            encoder_binary = Path(directory) / "encoder-bin"
             binary.write_bytes(b"test placeholder")
+            encoder_binary.write_bytes(fake_arm64_elf())
             with patch.object(sender, "validate_binary", return_value=None):
-                sender.stage(root, binary)
+                sender.stage(root, binary, encoder_binary)
             state = sender.status(root)
             unit = (root / f"{sender.NAME}.service").read_text()
             self.assertTrue(state["staged"])

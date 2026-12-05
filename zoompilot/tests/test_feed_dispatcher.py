@@ -13,7 +13,7 @@ from comma.media_contract import ClockDomain, PRIMARY, SECONDARY
 from comma.media_ipc_v3 import EncodedEnvelope
 from zoompilot.feed_coordinator import FeedCoordinator, MediaInput, RawLayout, SourceFormat
 from zoompilot.feed_dispatcher import (FeedDispatcher, LocalFrameTrace, SyntheticRoadClient, SyntheticUiReader,
-                                       pack_nv12, secondary_size)
+                                       _ActiveFeed, _parse_keyframe_requests, pack_nv12, secondary_size)
 from zoompilot.road_source import VisionIpcRoadSource
 from zoompilot.ffmpeg_backend import FFmpegBackendError, _EncodedOutput
 
@@ -54,7 +54,7 @@ def h264_wide(sequence=1):
     return MediaInput(
         "wide", sequence, time.monotonic_ns(), ClockDomain.BOOTTIME_NS,
         128, 72, b"\x00\x00\x00\x01\x65\x88", RawLayout(SourceFormat.H264),
-        codec_config=b"\x00\x00\x00\x01\x67\x42\x00\x1e\x00\x00\x00\x01\x68\xce\x06\xe2",
+        codec_config=b"\x00\x00\x00\x01\x67\x42\xe0\x1f\x00\x00\x00\x01\x68\xce\x06\xe2",
         keyframe=True, source_epoch="road-epoch-1",
     )
 
@@ -101,6 +101,7 @@ class FakePersistentSession:
         self.outputs = deque()
         self.closed = False
         self.started = False
+        self.keyframe_requests = 0
         self.instances.append(self)
 
     def start(self):
@@ -111,7 +112,8 @@ class FakePersistentSession:
     def submit(self, rgba, *, sequence, captured_at_ns, epoch):
         self.pixels = rgba
         self.outputs.append(_EncodedOutput(sequence, captured_at_ns, epoch,
-                                           "idr", b"synthetic-sps-pps", b"synthetic-idr",
+                                           "idr", b"\x00\x00\x00\x01\x67\x42\xe0\x1f\x00\x00\x00\x01\x68\xce",
+                                           b"\x00\x00\x00\x01\x65\x01",
                                            self.completion_clock() if self.completion_clock else None))
         return True
 
@@ -121,9 +123,74 @@ class FakePersistentSession:
     def close(self):
         self.closed = True
 
+    def request_keyframe(self):
+        self.keyframe_requests += 1
+
     @property
     def reaped(self):
         return self.is_reaped
+
+
+class KeyframeFeedbackTests(unittest.TestCase):
+    def test_parse_and_deliver_only_matching_public_feed_demand(self):
+        self.assertEqual(_parse_keyframe_requests({"keyframe_requests": [
+            {"feed": "wide", "profile": "primary"},
+            {"feed": "driver", "profile": "primary"},
+            {"feed": "ui", "profile": "unknown"},
+            {"feed": "narrow", "profile": "secondary"},
+        ]}), {("wide", PRIMARY), ("narrow", SECONDARY)})
+
+        session = FakePersistentSession(width=64, height=64, fps=20, encoder="fake", ffmpeg="",
+                                        synthetic_test=True, pixel_format="rgba", output_size=None)
+        dispatcher = FeedDispatcher(FakeCoordinator({}), object(), encoder="test-backend",
+                                    encoder_backend="ffmpeg-synthetic", synthetic_test=True)
+        dispatcher.active["wide"] = _ActiveFeed(
+            lease=("wide", PRIMARY, 1), profiles={PRIMARY: 1}, last_sent={},
+            last_submitted={}, ready_profiles=set(), encoders={PRIMARY: session},
+            epochs={}, profile_retry={},
+        )
+        dispatcher.reconcile({
+            "feeds": [{"id": "wide", "profile": "primary", "subscribers": 1}],
+            "keyframe_requests": [{"feed": "wide", "profile": "primary"}],
+        })
+        self.assertEqual(session.keyframe_requests, 1)
+        self.assertFalse(dispatcher._pending_keyframes)
+
+    def test_keyframe_request_waits_for_encoder_and_drops_after_demand_off(self):
+        dispatcher = FeedDispatcher(FakeCoordinator({}), object(), encoder="test-backend",
+                                    encoder_backend="ffmpeg-synthetic", synthetic_test=True)
+        state = _ActiveFeed(
+            lease=("ui", PRIMARY, 1), profiles={PRIMARY: 1}, last_sent={},
+            last_submitted={}, ready_profiles=set(), encoders={}, epochs={}, profile_retry={},
+        )
+        dispatcher.active["ui"] = state
+        dispatcher.reconcile({
+            "feeds": [{"id": "ui", "profile": "primary", "subscribers": 1}],
+            "keyframe_requests": [{"feed": "ui", "profile": "primary"}],
+        })
+        self.assertIn(("ui", PRIMARY), dispatcher._pending_keyframes)
+        dispatcher.reconcile({"feeds": [], "keyframe_requests": []})
+        self.assertFalse(dispatcher._pending_keyframes)
+
+    def test_encoder_without_keyframe_control_is_not_reported_as_recovered(self):
+        class NoKeyframeControl(FakePersistentSession):
+            request_keyframe = None
+
+        dispatcher = FeedDispatcher(FakeCoordinator({}), object(), encoder="test-backend",
+                                    encoder_backend="ffmpeg-synthetic", synthetic_test=True)
+        dispatcher.active["wide"] = _ActiveFeed(
+            lease=("wide", PRIMARY, 1), profiles={PRIMARY: 1}, last_sent={},
+            last_submitted={}, ready_profiles=set(), encoders={PRIMARY: NoKeyframeControl(
+                width=64, height=64, fps=20, encoder="test-backend", ffmpeg="",
+                synthetic_test=True, pixel_format="nv12", output_size=None,
+            )}, epochs={}, profile_retry={},
+        )
+        dispatcher.reconcile({
+            "feeds": [{"id": "wide", "profile": "primary", "subscribers": 1}],
+            "keyframe_requests": [{"feed": "wide", "profile": "primary"}],
+        })
+        self.assertEqual(dispatcher.last_errors["wide"], "encoder_keyframe_request_unsupported")
+        self.assertFalse(dispatcher._pending_keyframes)
 
 
 class FeedDispatcherTests(unittest.TestCase):
@@ -159,6 +226,29 @@ class FeedDispatcherTests(unittest.TestCase):
             self.assertEqual(dispatcher.dispatch_once(), 1)
         self.assertEqual([unit.feed_id for unit in publisher.records], ["wide"])
         self.assertEqual(dispatcher.last_errors["ui"], "FFmpegBackendError")
+        self.assertFalse(dispatcher.active["ui"].encoders)
+
+    def test_unnegotiated_encoder_sps_is_closed_before_cmip_publication(self):
+        class HighProfileSession(FakePersistentSession):
+            def submit(self, pixels, *, sequence, captured_at_ns, epoch):
+                super().submit(pixels, sequence=sequence, captured_at_ns=captured_at_ns, epoch=epoch)
+                output = self.outputs.pop()
+                self.outputs.append(replace(
+                    output,
+                    config=b"\x00\x00\x00\x01\x67\x64\x00\x1f"
+                           b"\x00\x00\x00\x01\x68\xce",
+                ))
+                return True
+
+        coordinator = FakeCoordinator({"ui": [raw_ui()]})
+        publisher = FakePublisher()
+        dispatcher = FeedDispatcher(coordinator, publisher, encoder="libx264", synthetic_test=True)
+        with patch("zoompilot.feed_dispatcher.PersistentH264Session", HighProfileSession):
+            dispatcher.reconcile(demand("ui"))
+            dispatcher.dispatch_once()
+            self.assertEqual(dispatcher.dispatch_once(), 0)
+        self.assertFalse(publisher.records)
+        self.assertEqual(dispatcher.last_errors["ui"], "encoder_profile_incompatible")
         self.assertFalse(dispatcher.active["ui"].encoders)
 
     def test_ui_sequence_epoch_reset_closes_old_encoder_before_draining(self):
@@ -402,7 +492,7 @@ class FeedDispatcherTests(unittest.TestCase):
             pack_nv12(replace(frame, payload=frame.payload[:-1]))
         with self.assertRaisesRegex(ValueError, "crop"):
             pack_nv12(replace(frame, layout=replace(frame.layout, visible_crop=(1, 0, 2, 2))))
-        self.assertEqual(secondary_size(1344, 760), (336, 190))
+        self.assertEqual(secondary_size(1344, 760), (448, 254))
         self.assertEqual(secondary_size(14, 10), (14, 10))
         coordinator = FakeCoordinator({"wide": [frame]})
         publisher = FakePublisher()

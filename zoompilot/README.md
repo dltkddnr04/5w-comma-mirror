@@ -1,11 +1,14 @@
 # Experimental ZoomPilot renderer capture
 
 > **Lifecycle note:** this page describes the legacy preview hook and its
-> loopback JPEG publisher. M2's raw RGBA `AF_UNIX` producer/receiver and the
-> renderer opt-in are wired through `install_capture.py`, but remain off
-> unless `ZOOMPILOT_RAW_UI_IPC=1` is set. They are not connected to a deployed
-> sender, WebRTC peer, or viewer. The road/driver adapters are coordinated in
-> software only and are not connected to a media server.
+> loopback JPEG publisher. Raw RGBA `AF_UNIX` remains off by default. An
+> explicitly activated WebRTC sender uses its mode-0600 `private/approved`
+> marker to select the fixed `private/ui.sock`; no renderer environment edit
+> is needed. The sender installer refuses activation unless the exact pinned
+> renderer patch and helper bytes are present. Creating or removing that marker
+> takes effect when the ZoomPilot UI process next imports the hook. The legacy
+> JPEG service and its files are left installed and unchanged. The road/driver
+> adapters remain software-only; Driver stays unavailable by default.
 > Do not treat this experimental hook or the adapter unit tests as a verified
 > 4-feed/WebRTC product path. See [architecture status](../docs/architecture.md)
 > and [source evidence](ROAD_FEED.md).

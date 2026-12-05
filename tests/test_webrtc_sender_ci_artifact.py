@@ -27,6 +27,15 @@ def _sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _fake_aarch64_elf(payload=b"test-helper"):
+    header = bytearray(64)
+    header[:7] = b"\x7fELF\x02\x01\x01"
+    header[16:18] = (3).to_bytes(2, "little")
+    header[18:20] = (183).to_bytes(2, "little")
+    header[20:24] = (1).to_bytes(4, "little")
+    return bytes(header) + payload
+
+
 class WebRTCSenderCIArtifactTests(unittest.TestCase):
     def test_sender_stage_job_is_trusted_main_read_only_unsigned_and_provenanced(self):
         workflow = WORKFLOW.read_text(encoding="utf-8")
@@ -43,6 +52,13 @@ class WebRTCSenderCIArtifactTests(unittest.TestCase):
         self.assertIn("readelf -h", job)
         self.assertRegex(job, r"(?i)AArch64")
         self.assertIn("scripts/stage_webrtc_sender.py", job)
+        self.assertIn("g++-aarch64-linux-gnu", job)
+        self.assertIn("aarch64-linux-gnu-g++", job)
+        self.assertIn("native/build_v4l2_encoder.sh --target-only", job)
+        self.assertIn("--encoder-binary \"$encoder_binary\"", job)
+        self.assertIn("ENCODER-BUILD-INFO.txt", job)
+        self.assertIn("ENCODER-ELF-HEADER.txt", job)
+        self.assertIn("ENCODER-ELF-NEEDED.txt", job)
         self.assertIn("stage", job)
         self.assertIn("status", job)
         self.assertIn("tar", job)
@@ -67,13 +83,15 @@ class WebRTCSenderCIArtifactTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="sender-ci-archive-test-") as temp:
             root = Path(temp)
             binary = root / "mirror-integration"
+            encoder_binary = root / "msm-v4l2-encoder-helper"
             binary.write_bytes(b"synthetic ARM64 sender fixture; build validation is patched")
+            encoder_binary.write_bytes(_fake_aarch64_elf())
             stage = root / stager.NAME
             archive = root / "comma-mirror-webrtc-sender.tar.gz"
             sums = root / "SHA256SUMS"
 
             with patch.object(stager, "validate_binary", return_value=None):
-                stager.stage(stage, binary)
+                stager.stage(stage, binary, encoder_binary)
                 staged = stager.status(stage)
                 with tarfile.open(archive, "w:gz") as output:
                     output.add(stage, arcname=stager.NAME, recursive=True)
@@ -133,10 +151,12 @@ class WebRTCSenderCIArtifactTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="sender-ci-tamper-test-") as temp:
             root = Path(temp)
             binary = root / "mirror-integration"
+            encoder_binary = root / "msm-v4l2-encoder-helper"
             binary.write_bytes(b"synthetic sender")
+            encoder_binary.write_bytes(_fake_aarch64_elf())
             stage = root / stager.NAME
             with patch.object(stager, "validate_binary", return_value=None):
-                stager.stage(stage, binary)
+                stager.stage(stage, binary, encoder_binary)
                 manifest_sha = stager.status(stage)["manifest_sha256"]
                 target = stage / "bin/mirror-integration"
                 target.write_bytes(target.read_bytes() + b"tamper")

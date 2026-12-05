@@ -23,9 +23,17 @@ synthetic; it must not be used as device evidence:
       "service_account": "comma",
       "openpilot_root": "/data/openpilot",
       "python_executable": "/usr/local/venv/bin/python",
-      "encoder_backend": "v4l2",
-      "encoder_format": "h264",
-      "encoder_available": true
+      "encoder_backend": "msm-v4l2-helper",
+      "encoder_device_path": "/dev/v4l/by-path/platform-aa00000.qcom_vidc-video-index1",
+      "encoder_driver": "msm_vidc_driver",
+      "encoder_card": "msm_vidc_venc",
+      "encoder_input_format": "NV12",
+      "encoder_output_format": "H264",
+      "encoder_requested_profile": "ConstrainedBaseline",
+      "encoder_requested_entropy": "CAVLC",
+      "encoder_available": true,
+      "encoder_service_access": true,
+      "encoder_max_sessions": 1
     }
   },
   "observed": {
@@ -37,9 +45,17 @@ synthetic; it must not be used as device evidence:
       "service_account": "comma",
       "openpilot_root": "/data/openpilot",
       "python_executable": "/usr/local/venv/bin/python",
-      "encoder_backend": "v4l2",
-      "encoder_format": "h264",
-      "encoder_available": true
+      "encoder_backend": "msm-v4l2-helper",
+      "encoder_device_path": "/dev/v4l/by-path/platform-aa00000.qcom_vidc-video-index1",
+      "encoder_driver": "msm_vidc_driver",
+      "encoder_card": "msm_vidc_venc",
+      "encoder_input_format": "NV12",
+      "encoder_output_format": "H264",
+      "encoder_requested_profile": "ConstrainedBaseline",
+      "encoder_requested_entropy": "CAVLC",
+      "encoder_available": true,
+      "encoder_service_access": true,
+      "encoder_max_sessions": 1
     }
   }
 }
@@ -52,6 +68,13 @@ authoritative or that a source is genuine. Even a complete non-synthetic match
 is reported as “hardware compatibility unverified.” A synthetic manifest is
 always marked `synthetic-only` and is never release-grade. Do not add device
 serials, addresses, credentials, camera/driver data, or CAN data to an export.
+
+The MSM VIDC rows identify the reported by-path node, driver/card names, NV12
+input, H264 output, and requested Constrained Baseline/CAVLC configuration.
+They are inventory declarations only. `encoder_max_sessions` is a required
+hardware measurement, not the software admission limit. Runtime `QUERYCAP`, `S_FMT`, control
+acceptance, and actual emitted SPS verification remain separate mandatory
+gates before any stream can be sent.
 
 The expected AGNOS service layout and encoder capability still need parked,
 read-only target evidence. This checklist does not install, start, or test a

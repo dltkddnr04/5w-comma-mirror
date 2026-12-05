@@ -19,10 +19,14 @@ MARKER = ".staged-webrtc-sender"
 MANIFEST = "manifest.json"
 MAX_MANIFEST_BYTES = 64 * 1024
 MAX_BINARY_BYTES = 64 * 1024 * 1024
+MAX_ENCODER_BYTES = 32 * 1024 * 1024
 BUILD_PATH = "github.com/dltkddnr04/5w-comma-mirror/webrtc/cmd/mirror-integration"
+ENCODER_PATH = "bin/msm-v4l2-encoder-helper"
 SOURCES = (
     "comma/media_contract.py", "comma/media_ipc_v3.py",
-    "zoompilot/feed_dispatcher.py", "zoompilot/ffmpeg_backend.py", "zoompilot/lan_supervisor.py",
+    "zoompilot/feed_dispatcher.py", "zoompilot/ffmpeg_backend.py", "zoompilot/h264_profile.py",
+    "zoompilot/native_v4l2_backend.py",
+    "zoompilot/lan_supervisor.py",
     "zoompilot/feed_coordinator.py", "zoompilot/passive_encoded.py",
     "zoompilot/road_source.py", "zoompilot/ui_source.py", "zoompilot/driver_source.py",
 )
@@ -41,7 +45,7 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 NoNewPrivileges=true
 Restart=no
 TimeoutStopSec=15s
-ExecStart=/usr/local/venv/bin/python -m zoompilot.feed_dispatcher --go-binary {DEVICE_PATH}/bin/mirror-integration --go-workdir {DEVICE_PATH} --ui-socket {DEVICE_PATH}/private/ui.sock --lan-config {DEVICE_PATH}/private/lan.json --approval-marker {DEVICE_PATH}/private/approved
+ExecStart=/usr/local/venv/bin/python -m zoompilot.feed_dispatcher --go-binary {DEVICE_PATH}/bin/mirror-integration --go-workdir {DEVICE_PATH} --ui-socket {DEVICE_PATH}/private/ui.sock --lan-config {DEVICE_PATH}/private/lan.json --approval-marker {DEVICE_PATH}/private/approved --encoder-backend native-v4l2 --encoder-binary {DEVICE_PATH}/{ENCODER_PATH}
 """
 
 
@@ -54,6 +58,30 @@ def validate_binary(binary):
     required = {f"path\t{BUILD_PATH}", "build\tGOOS=linux", "build\tGOARCH=arm64", "build\tCGO_ENABLED=0"}
     if not required <= records:
         raise ValueError("expected the Linux ARM64 static mirror-integration build")
+
+
+def validate_encoder_bytes(data):
+    """Validate ELF target ABI without executing or trusting the target binary."""
+    if not 64 <= len(data) <= MAX_ENCODER_BYTES:
+        raise ValueError("native encoder helper has an invalid size")
+    header = data[:64]
+    # ELF64, little-endian, current version, Linux/SYSV ABI, AArch64. This is
+    # only a package preflight: the approved build provenance and the target's
+    # runtime V4L2 capability gate remain separate acceptance requirements.
+    if (len(header) != 64 or header[:4] != b"\x7fELF" or header[4] != 2
+            or header[5] != 1 or header[6] != 1 or header[7] not in (0, 3)
+            or int.from_bytes(header[18:20], "little") != 183
+            or int.from_bytes(header[16:18], "little") not in (2, 3)):
+        raise ValueError("native encoder helper is not a Linux-compatible ELF64/AArch64 binary")
+
+
+def validate_encoder_binary(binary):
+    """Validate a regular target ELF without attempting to execute ARM64 code."""
+    if binary.is_symlink() or not binary.is_file():
+        raise ValueError("a regular native V4L2 encoder helper is required")
+    if not 64 <= binary.stat().st_size <= MAX_ENCODER_BYTES:
+        raise ValueError("native encoder helper has an invalid size")
+    validate_encoder_bytes(binary.read_bytes())
 
 
 def _sha256(path):
@@ -80,11 +108,13 @@ def _inventory(root):
                 raise ValueError("staged directory permissions are invalid")
             inventory[relative] = {"mode": mode, "sha256": None}
         elif path.is_file():
-            expected_mode = 0o755 if relative == "bin/mirror-integration" else 0o644
+            expected_mode = 0o755 if relative in {"bin/mirror-integration", ENCODER_PATH} else 0o644
             if mode != expected_mode:
                 raise ValueError("staged file permissions are invalid")
             if relative == "bin/mirror-integration" and path.stat().st_size > MAX_BINARY_BYTES:
                 raise ValueError("staged sender binary exceeds the size limit")
+            if relative == ENCODER_PATH and path.stat().st_size > MAX_ENCODER_BYTES:
+                raise ValueError("staged native encoder helper exceeds the size limit")
             inventory[relative] = {"mode": mode, "sha256": _sha256(path)}
         else:
             raise ValueError("staged inventory contains an unsupported file type")
@@ -101,6 +131,7 @@ def _manifest(root):
         "activation_default": False,
         "files": files,
         "binary_sha256": files["bin/mirror-integration"]["sha256"],
+        "encoder_sha256": files[ENCODER_PATH]["sha256"],
     }
 
 
@@ -108,8 +139,9 @@ def _manifest_bytes(root):
     return (json.dumps(_manifest(root), sort_keys=True, separators=(",", ":")) + "\n").encode()
 
 
-def stage(root, binary):
+def stage(root, binary, encoder_binary):
     validate_binary(binary)
+    validate_encoder_binary(encoder_binary)
     if root.exists() or root.is_symlink():
         staged = status(root)
         if (root / f"{NAME}.service").read_text(encoding="utf-8") != UNIT:
@@ -121,6 +153,8 @@ def stage(root, binary):
                 raise ValueError(f"staged source changed: {source}")
         if (root / "bin/mirror-integration").read_bytes() != binary.read_bytes():
             raise ValueError("staged sender binary differs; refusing to overwrite")
+        if (root / ENCODER_PATH).read_bytes() != encoder_binary.read_bytes():
+            raise ValueError("staged native encoder helper differs; refusing to overwrite")
         # A retry with the same reviewed bundle is a no-op and preserves private
         # operator configuration. Changed or unrecognized files fail closed.
         return staged
@@ -136,6 +170,9 @@ def stage(root, binary):
             target.chmod(0o644)
         target = payload / "bin/mirror-integration"
         shutil.copyfile(binary, target)
+        target.chmod(0o755)
+        target = payload / ENCODER_PATH
+        shutil.copyfile(encoder_binary, target)
         target.chmod(0o755)
         (payload / f"{NAME}.service").write_text(UNIT, encoding="utf-8")
         (payload / MARKER).write_text(NAME + "\n", encoding="utf-8")
@@ -165,7 +202,7 @@ def status(root):
     if private.is_symlink() or not private.is_dir():
         raise ValueError("invalid private staging directory")
     expected = set(SOURCES) | {
-        "bin", "bin/mirror-integration", "comma", "zoompilot", "private",
+        "bin", "bin/mirror-integration", ENCODER_PATH, "comma", "zoompilot", "private",
         MARKER, f"{NAME}.service", MANIFEST,
     }
     observed = {path.relative_to(root).as_posix() for path in root.rglob("*")
@@ -188,6 +225,7 @@ def status(root):
                 and observed_manifest.get("binary_sha256") != computed_manifest["binary_sha256"]):
             raise ValueError("staged sender binary digest differs from the ownership manifest")
         raise ValueError("staged files do not match the ownership manifest")
+    validate_encoder_binary(root / ENCODER_PATH)
     if (manifest_path.read_bytes() != _manifest_bytes(root)
             or stat.S_IMODE(manifest_path.stat().st_mode) != 0o644):
         raise ValueError("staged ownership manifest is not canonical")
@@ -205,7 +243,7 @@ def remove(root):
     if not status(root)["private_directory_empty"]:
         raise ValueError("remove private configuration from the staging tree first")
     expected = set(SOURCES) | {
-        "bin", "bin/mirror-integration", "comma", "zoompilot", "private",
+        "bin", "bin/mirror-integration", ENCODER_PATH, "comma", "zoompilot", "private",
         MARKER, f"{NAME}.service", MANIFEST,
     }
     if {path.relative_to(root).as_posix() for path in root.rglob("*")} != expected:
@@ -218,12 +256,13 @@ def main():
     parser.add_argument("action", choices=("stage", "status", "remove"))
     parser.add_argument("root", type=Path)
     parser.add_argument("--binary", type=Path)
+    parser.add_argument("--encoder-binary", type=Path)
     args = parser.parse_args()
-    if args.action == "stage" and args.binary is None:
-        parser.error("stage requires --binary")
+    if args.action == "stage" and (args.binary is None or args.encoder_binary is None):
+        parser.error("stage requires --binary and --encoder-binary")
     try:
         if args.action == "stage":
-            stage(args.root, args.binary)
+            stage(args.root, args.binary, args.encoder_binary)
         elif args.action == "remove":
             remove(args.root)
             return 0

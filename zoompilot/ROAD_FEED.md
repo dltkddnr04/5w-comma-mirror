@@ -2,11 +2,15 @@
 
 All source references in this document are pinned to
 [`62258a0d7ca1cbcf2267013bf2f77319fddb3ba0`](https://github.com/zoompilot/zoompilot/commit/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0).
-The raw UI source now has an opt-in hook through `capture_hook.py` and a
-private local `AF_UNIX` receiver. `ZOOMPILOT_RAW_UI_IPC=1` enables that path;
-the existing JPEG capture remains the default. No hook is installed or
-activated on a device by this work. The sources and coordinator are not wired
-to a sender, WebRTC peer, Android decoder, or the legacy JPEG publisher.
+The raw UI source has an opt-in hook through `capture_hook.py` and a private
+local `AF_UNIX` receiver. Development can enable it with
+`ZOOMPILOT_RAW_UI_IPC=1`. The sender's manual activation marker selects only
+the fixed private `ui.sock`; the marker is read once when the UI process imports
+the hook. Without the marker, the existing JPEG capture branch is unchanged.
+The optional sender installer checks for the exact pinned hook and preserves
+the separate legacy JPEG service. Creating or removing the marker requires a
+ZoomPilot UI process restart to change the selected capture path. None of
+these facts prove target activation or hardware operation.
 
 ## Feed mapping and selected road source
 
@@ -103,9 +107,13 @@ rejection, consent/default-deny/revoke state, frame-ID-only DM join, UI RGBA
 local IPC send/receive and socket lifecycle, plus bounded latest-frame
 handoff. The opt-in hook-to-receiver integration test uses a synthetic RGBA
 frame and a temporary local socket; it does not run the ZoomPilot UI process.
+Activation-marker parsing, exact pinned-hook preflight, and fake service
+activation/deactivation preserve the marker-to-fixed-socket contract in
+software tests only.
 
 **Not verified on hardware:** camera streams currently published by AGNOS,
 additional reader-slot headroom, Python binding installation, source orientation,
 camera/DM timing under load, installed hook activation,
 real display content, H.264 availability, hardware encoder/decoder, FPS,
-and latency.
+latency, and whether restarting the target UI process safely reimports the
+hook on the installed AGNOS build.

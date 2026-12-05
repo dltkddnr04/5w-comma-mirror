@@ -4,7 +4,9 @@ Build from the repository root and stage into a new local directory.
 
 ```sh
 (cd webrtc && GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -mod=readonly -trimpath -o /tmp/comma-webrtc-sender ./cmd/mirror-integration)
-python3 scripts/stage_webrtc_sender.py stage /tmp/comma-webrtc-stage --binary /tmp/comma-webrtc-sender
+python3 scripts/stage_webrtc_sender.py stage /tmp/comma-webrtc-stage \
+  --binary /tmp/comma-webrtc-sender \
+  --encoder-binary /path/to/reviewed/linux-arm64/msm-v4l2-encoder-helper
 python3 scripts/stage_webrtc_sender.py status /tmp/comma-webrtc-stage
 shasum -a 256 /tmp/comma-webrtc-stage/manifest.json
 python3 scripts/rehearse_webrtc_sender_transaction.py \
@@ -15,7 +17,8 @@ python3 scripts/stage_webrtc_sender.py remove /tmp/comma-webrtc-stage
 ```
 
 The stage includes a canonical `manifest.json` with SHA-256 and mode for each
-fixed project-owned path, the Linux ARM64/CGO-disabled target, and an explicit
+fixed project-owned path, including the required ARM64
+`bin/msm-v4l2-encoder-helper`, the Linux ARM64/CGO-disabled Go target, and an explicit
 `activation_default: false` declaration. The manifest does not include files
 under `private/`; candidate status separately requires that directory to be
 empty before rehearsal. It is an unsigned integrity inventory, not a
@@ -31,7 +34,13 @@ The stage contains a manually started systemd unit for a separate sender under
 Keep activation gated on operator approval, viewer trust enrollment, verified
 target Python and service UID, and a validated capture backend. The stage ships
 with an empty mode-0700 private directory. Only the intended service account
-should have access to its runtime configuration and TLS key.
+should have access to its runtime configuration and TLS key. The unit selects
+`native-v4l2` explicitly and names the staged helper; it never registers or
+starts itself. Staging checks the helper's ELF64 little-endian AArch64 header
+but does not execute it or prove Qualcomm VIDC support. The runtime must still
+pass the pinned-kernel identity, control, negotiated-format, and SPS gates
+before publishing frames. Missing or rejected native encoding is fail-closed;
+there is no software/JPEG fallback.
 
 The Go listener validates the explicit private IPv4 bind, interface, scope,
 certificate SAN and bearer at startup. The dispatcher keeps demand and CMIP on
@@ -39,8 +48,8 @@ loopback. Wide and Narrow use read-only VisionIPC RAW NV12 by default and
 are encoded on demand. The explicit `--road-source passive-h264` option instead
 subscribes to already-published H.264 Cereal topics and provides only primary
 profiles. Missing sources remain unavailable. UI requires the existing raw
-renderer hook configured for the dedicated socket. The dispatcher probes
-`h264_v4l2m2m` before it starts signaling. The stage keeps the renderer and
+renderer hook configured for the dedicated socket. The native encoder helper
+must pass runtime V4L2 capability checks before signaling starts. The stage keeps the renderer and
 upstream streaming configuration intact. Driver remains unavailable.
 
 ## DHCP and readiness

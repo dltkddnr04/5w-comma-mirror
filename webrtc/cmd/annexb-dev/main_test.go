@@ -51,7 +51,7 @@ func TestHTTPIngestIsLoopbackOnlyBoundedAndProfileScoped(t *testing.T) {
 	if rootResponse.Code != http.StatusOK || !bytes.Contains(rootResponse.Body.Bytes(), []byte("Comma Mirror")) {
 		t.Fatalf("viewer root not served: status=%d", rootResponse.Code)
 	}
-	frame := testAnnexB([]byte{0x67, 0x42, 0x00, 0x1f}, []byte{0x68, 0xce}, []byte{0x65, 0x01})
+	frame := testAnnexB([]byte{0x67, 0x42, 0xe0, 0x1f}, []byte{0x68, 0xce}, []byte{0x65, 0x01})
 	if w := postIngest(h, "ui", webrtcmirror.Primary, frame, "192.0.2.1:5000"); w.Code != http.StatusForbidden {
 		t.Fatalf("non-loopback ingest status = %d", w.Code)
 	}
@@ -93,11 +93,13 @@ func TestHTTPIngestIsLoopbackOnlyBoundedAndProfileScoped(t *testing.T) {
 	if w = postIngest(h, "ui", webrtcmirror.Secondary, pframe, "127.0.0.1:5000"); w.Code != http.StatusBadRequest {
 		t.Fatalf("profile accepted another profile's config: %d", w.Code)
 	}
-	secondaryIDR := testAnnexB([]byte{0x67, 0x4d, 0x00, 0x1f}, []byte{0x68, 0xaa}, []byte{0x65, 0x03})
+	// Use the x264-compatible constrained-baseline profile-iop (42c0),
+	// while keeping this profile's codec config distinct from primary.
+	secondaryIDR := testAnnexB([]byte{0x67, 0x42, 0xc0, 0x1f, 0x01}, []byte{0x68, 0xaa}, []byte{0x65, 0x03})
 	if w = postIngest(h, "ui", webrtcmirror.Secondary, secondaryIDR, "127.0.0.1:5000"); w.Code != http.StatusAccepted {
 		t.Fatalf("valid secondary IDR status = %d: %s", w.Code, w.Body.String())
 	}
-	if ingest.config[sourceKey{feed: "ui", profile: webrtcmirror.Primary}].sps[1] == ingest.config[sourceKey{feed: "ui", profile: webrtcmirror.Secondary}].sps[1] {
+	if bytes.Equal(ingest.config[sourceKey{feed: "ui", profile: webrtcmirror.Primary}].sps, ingest.config[sourceKey{feed: "ui", profile: webrtcmirror.Secondary}].sps) {
 		t.Fatal("profile-specific codec config was cross-contaminated")
 	}
 	oversized := make([]byte, maxRequestBody+1)
@@ -141,7 +143,7 @@ func TestCMIPStdinOptInRejectsDriverAndMalformedRecords(t *testing.T) {
 }
 
 func testCMIPRecord(feedID byte) []byte {
-	config := testAnnexB([]byte{0x67, 0x42, 0x00, 0x1f}, []byte{0x68, 0xce})
+	config := testAnnexB([]byte{0x67, 0x42, 0xe0, 0x1f}, []byte{0x68, 0xce})
 	payload := testAnnexB([]byte{0x65, 0x01})
 	epoch := []byte("test-epoch")
 	header := make([]byte, 38)

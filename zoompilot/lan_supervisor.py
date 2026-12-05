@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import time
 
@@ -20,6 +21,10 @@ ADDRESS_WAIT_SECONDS = 45.0
 ADDRESS_POLL_SECONDS = 1.0
 MAX_NETWORK_RECOVERIES = 3
 ENROLLMENT_FIELDS = frozenset({"bind", "scope", "interface", "certificate", "private_key", "token", "browser_viewer"})
+APPROVAL_FIELDS = frozenset({"schema", "product", "activation_plan_sha256",
+                             "target_evidence_sha256", "unit_sha256", "boot_enable"})
+APPROVAL_PRODUCT = "5w-comma-mirror-webrtc"
+APPROVAL_MARKER_PATH = Path("/data/5w-comma-mirror-webrtc/private/approved")
 
 
 def _enrollment_object(pairs):
@@ -28,6 +33,57 @@ def _enrollment_object(pairs):
     fields = {}
     for key, value in pairs:
         if key not in ENROLLMENT_FIELDS or key in fields:
+            raise ValueError
+        fields[key] = value
+    return fields
+
+
+def validate_approval_marker(path, *, expected_uid=None, expected_gid=None):
+    """Read a canonical, owner-only activation receipt without following links."""
+    marker = Path(path)
+    uid = os.geteuid() if expected_uid is None else expected_uid
+    gid = os.getegid() if expected_gid is None else expected_gid
+    try:
+        parent = marker.parent.lstat()
+        if (not stat.S_ISDIR(parent.st_mode) or stat.S_ISLNK(parent.st_mode)
+                or stat.S_IMODE(parent.st_mode) != 0o700
+                or (parent.st_uid, parent.st_gid) != (uid, gid)):
+            raise ValueError
+        nofollow = getattr(os, "O_NOFOLLOW", None)
+        if nofollow is None:
+            raise ValueError
+        fd = os.open(marker, os.O_RDONLY | os.O_CLOEXEC | nofollow)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or stat.S_IMODE(info.st_mode) != 0o600
+                    or (info.st_uid, info.st_gid) != (uid, gid)
+                    or not 1 <= info.st_size <= 1024):
+                raise ValueError
+            raw = os.read(fd, 1025)
+            if len(raw) != info.st_size:
+                raise ValueError
+        finally:
+            os.close(fd)
+        fields = json.loads(raw.decode("ascii"), object_pairs_hook=lambda pairs: _exact_object(pairs, APPROVAL_FIELDS))
+        if (not isinstance(fields, dict) or set(fields) != APPROVAL_FIELDS
+                or type(fields.get("schema")) is not int or fields["schema"] != 1
+                or fields.get("product") != APPROVAL_PRODUCT
+                or type(fields.get("boot_enable")) is not bool or fields["boot_enable"] is not False
+                or any(not isinstance(fields.get(key), str)
+                       or re.fullmatch(r"[0-9a-f]{64}", fields[key]) is None
+                       for key in ("activation_plan_sha256", "target_evidence_sha256", "unit_sha256"))
+                or raw != (json.dumps(fields, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")):
+            raise ValueError
+        return hashlib.sha256(raw).digest()
+    except (OSError, UnicodeError, ValueError, TypeError, json.JSONDecodeError, RecursionError):
+        raise LANConfigurationError("local sender approval marker is missing, unsafe, or invalid") from None
+
+
+def _exact_object(pairs, expected):
+    fields = {}
+    for key, value in pairs:
+        if key not in expected or key in fields:
             raise ValueError
         fields[key] = value
     return fields
@@ -52,11 +108,11 @@ class LANEnrollment:
     certificate: Path
     cert_digest: bytes
     approval: Path | None = None
+    approval_digest: bytes | None = None
 
     @classmethod
     def load(cls, config, workdir, approval=None):
-        if approval is not None and not approval.is_file():
-            raise LANConfigurationError("local sender approval is missing")
+        approval_digest = validate_approval_marker(approval) if approval is not None else None
         try:
             raw = _read_bounded(config, 16 * 1024)
             fields = json.loads(raw.decode("utf-8"), object_pairs_hook=_enrollment_object)
@@ -93,7 +149,7 @@ class LANEnrollment:
         except (OSError, ValueError):
             raise LANConfigurationError("enrolled TLS certificate is unreadable or oversized") from None
         return cls(config, address, port, scope, interface, hashlib.sha256(raw).digest(),
-                   certificate, fingerprint, approval)
+                   certificate, fingerprint, approval, approval_digest)
 
     def _verified_files(self):
         self.check_approval()
@@ -135,8 +191,10 @@ class LANEnrollment:
             os.close(fd)
 
     def check_approval(self):
-        if self.approval is not None and not self.approval.is_file():
-            raise LANConfigurationError("local sender approval was removed")
+        if self.approval is not None:
+            observed = validate_approval_marker(self.approval)
+            if observed != self.approval_digest:
+                raise LANConfigurationError("local sender approval changed; deactivate and review the plan")
 
     def address_status(self, run=subprocess.run):
         """Query only the enrolled Linux interface and require exact assignment."""
