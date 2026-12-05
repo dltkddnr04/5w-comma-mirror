@@ -1,20 +1,70 @@
-# HMG-API launcher tile
+# Gen5W Hyundai All Apps launcher tile
 
-This optional HMG-API mod adds a launcher tile for the already installed 5W Comma Mirror viewer. It contains no APK and does not install or replace the app. Install the viewer through its existing package flow first, then install this mod in an independently installed HMG-API 1.1.0 or newer.
+The NEMESIS Viewer Manager and USB archives install **only** the APK. The
+stock Hyundai All Apps list is not populated by the Android
+`MAIN/LAUNCHER` intent filter alone; HMG-API injects an installed Android
+component from an enabled launcher mod. This separate tile-only mod does not
+install, update or uninstall the viewer, patch stock apps, or change OEM
+driving restrictions. To get the tile, install the viewer first, then this
+mod, and apply the HMG-API changes.
 
-The manifest uses `provides.launcher`. Removing the mod removes its tile through HMG-API. The supported fields were checked against the [HMG-API 1.1.0 mod reference](https://github.com/Open-HMG/HMG-API/blob/03e6f251f9abb61b140ee46b4a29876ebd1de541/docs/mod-reference.md).
+## Compatibility and a missing tile
 
-## Build and sign
+The checked Android component remains
+`io.github.dltkddnr04.commamirror/com.nemesis.viewer.MainActivity`.
 
-Use the official HMG-API 1.1.0 mod SDK. The release asset is [`hmgapi-mod-sdk-1.1.0.zip`](https://github.com/Open-HMG/HMG-API/releases/download/v1.1.0/hmgapi-mod-sdk-1.1.0.zip), SHA-256 `2e4eba9f370b5536d1e38bdf12cba5436fdb2c784505842e1ccd6660e9d5ef8f`. Verify the SDK archive before extracting it. The checked-in PNGs are the custom day and night launcher artwork; the SVG sources are in `artwork/`.
+- The [HMG-API 1.0.2 loader](https://github.com/Open-HMG/HMG-API/blob/180185de2c57afb2cca4858d0be7828e8f1051d6/core/runtime/java/hmgapi/hook/Mods.java#L306-L326)
+  understands `provides.launcher`, but that revision has no Korean Ioniq 5
+  firmware map. Its package engine also rejects this mod's declared HMG-API
+  `>=1.1.0` floor. Lowering that floor would not add the missing map.
+- The [HMG-API 1.1.0 Korean Ioniq 5 map](https://github.com/Open-HMG/HMG-API/blob/03e6f251f9abb61b140ee46b4a29876ebd1de541/maps/hyundai/neev/kor/260902/car.json)
+  explicitly maps `NEEV.KOR.` firmware `260902` and the launcher, but says
+  `mapped`, not vehicle-verified. Other firmware is not implied supported.
+  These findings explain why APK-only installation cannot add the tile, and
+  why the 1.0.2 baseline is insufficient; they do not prove what is installed on
+  a particular vehicle. Do not bypass car checks or recommend an HMG-API or
+  NEMESIS upgrade just to make an unsupported hook run.
+- On a parked unit, record only the head unit software version, HMG-API and
+  NEMESIS versions, the HMG-API hook status and this mod's enabled/applied
+  status. Check whether the component above is installed and whether HMG-API
+  reports its launcher hook as available. This distinguishes missing package,
+  rejected mod, missing stock map and disabled hook. Apply changes and restart
+  the head unit only if the supported installer requests it. A working tile
+  needs direct confirmation in the stock All Apps screen.
+- Use only one installation route for this tile. Update the viewer over the
+  same Android package; the separate tile points to the same component,
+  without owning the APK. Update the tile using its same author key and ID.
+  For removal, use HMG-API **Remove → Apply changes**, or uninstall just
+  `hmgapi.comma-mirror` in NEMESIS Manager if installed through that route.
+  Leave the viewer package installed. Confirm on the parked unit that a
+  repeated update preserves one tile and a removal cleans up that tile.
+  See [HMG-API's mod lifecycle](https://github.com/Open-HMG/HMG-API/blob/03e6f251f9abb61b140ee46b4a29876ebd1de541/wiki/Installing-and-removing-mods.md).
 
-From the repository root, set `HMGAPI_SDK` to the extracted SDK directory and `HMGAPI_AUTHOR_KEY` to the existing private HMG-API author key file, then run:
+## Build the three launcher attachments
+
+Use the official [HMG-API 1.1.0 mod SDK](https://github.com/Open-HMG/HMG-API/releases/download/v1.1.0/hmgapi-mod-sdk-1.1.0.zip)
+with SHA-256 `2e4eba9f370b5536d1e38bdf12cba5436fdb2c784505842e1ccd6660e9d5ef8f`.
+Verify the archive before extraction and build on Linux with Java, Python 3,
+`zip` and `unzip`. From the repository root:
 
 ```sh
-OUT=/private/tmp/comma-mirror-launcher-build \
+# Only the release operator with the established HMG-API author key signs.
+# The Android APK keystore is unrelated.
+OUT="$PWD/out/hmgapi-launcher-work" \
   "$HMGAPI_SDK/bin/mkmodpkg.sh" launcher/comma-mirror "$HMGAPI_AUTHOR_KEY"
+
+# Use the UUID from the established author identity (not a new key).
+python3 launcher/package.py \
+  --sdk "$HMGAPI_SDK" \
+  --signed-mod out/hmgapi-launcher-work/packages/comma-mirror-0.1.1.zip \
+  --author-uuid "$HMGAPI_AUTHOR_UUID" \
+  --out out/hmgapi-launcher-release
 ```
 
-The signed package is written to `$OUT/packages/comma-mirror-0.1.1.zip`. Keep the author key outside the repository and package; updates must use the same key. Do not substitute a throwaway key for a distributed build. HMG-API accepts a package signed by an untrusted author with an owner warning; catalogue trust requires its separate maintainer review.
-
-Install the signed ZIP using HMG-API's supported mod installation flow. HMG-API will check the installed app's driving restriction. This source package has not been vehicle-tested.
+The output has the signed mod, the separate NEMESIS package, a separate
+NEMESIS USB archive, and SHA-256 checksums. The wrapper checks the signature
+and expected public author UUID via the official SDK and ensures both
+NEMESIS archives embed the same checked tile bits, leaving the Viewer Manager
+and USB ZIP formats intact. Do not sign an update with a throwaway key.
+A separate signed launcher artifact has not yet been produced or tested on a
+head unit by this change.
