@@ -13,13 +13,19 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	webrtcmirror "github.com/dltkddnr04/5w-comma-mirror/webrtc"
 )
 
 type testMICICtl struct {
-	mu      sync.Mutex
-	enabled bool
-	status  miciStatus
-	sets    int
+	mu             sync.Mutex
+	enabled        bool
+	status         miciStatus
+	sets           int
+	pairing        bool
+	issued         int
+	revokedPairing int
+	revokedDevice  string
 }
 
 func (c *testMICICtl) Enabled() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.enabled }
@@ -37,7 +43,30 @@ func (c *testMICICtl) Status() miciStatus {
 	s.Enabled = c.enabled
 	s.Schema = miciSchema
 	s.OK = true
+	s.PairingActive = c.pairing
+	if s.Devices == nil {
+		s.Devices = []webrtcmirror.DeviceInfo{}
+	}
 	return s
+}
+func (c *testMICICtl) IssuePairing() (string, int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.issued++
+	c.pairing = true
+	return "01234567", 120, nil
+}
+func (c *testMICICtl) RevokePairing() {
+	c.mu.Lock()
+	c.revokedPairing++
+	c.pairing = false
+	c.mu.Unlock()
+}
+func (c *testMICICtl) RevokeDevice(id string) error {
+	c.mu.Lock()
+	c.revokedDevice = id
+	c.mu.Unlock()
+	return nil
 }
 
 func startMICITestServer(t *testing.T) (*miciControlServer, *testMICICtl) {
@@ -141,6 +170,27 @@ func TestMICIStatusTogglePeerCredentialsAndSocketMode(t *testing.T) {
 	if _, err := os.Lstat(server.path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("owned socket not removed on close: %v", err)
 	}
+}
+
+func TestMICIPairingAndDeviceRevocationRequireExactLocalActions(t *testing.T) {
+	server, controller := startMICITestServer(t)
+	done := make(chan struct{})
+	go func() { _ = server.Serve(done) }()
+	pair := miciExchange(t, server.path, `{"schema":1,"action":"issue_pairing"}`)
+	if !pair.OK || pair.PairCode != "01234567" || pair.PairExpiresSeconds != 120 || !pair.PairingActive {
+		t.Fatalf("one-time code was not returned to local owner: %+v", pair)
+	}
+	revoked := miciExchange(t, server.path, `{"schema":1,"action":"revoke_pairing"}`)
+	if !revoked.OK || revoked.PairingActive || controller.revokedPairing != 1 {
+		t.Fatalf("PIN revoke failed: %+v", revoked)
+	}
+	device := "abcdefghijklmnopqrstuv"
+	revoked = miciExchange(t, server.path, `{"schema":1,"action":"revoke_device","device_id":"`+device+`"}`)
+	if !revoked.OK || controller.revokedDevice != device {
+		t.Fatalf("device revoke failed: %+v", revoked)
+	}
+	close(done)
+	_ = server.Close()
 }
 
 func peerUIDForTest(path string) (uint32, error) {
@@ -382,3 +432,4 @@ type testMediaGate struct {
 
 func (g *testMediaGate) SetMediaEnabled(enabled bool) { g.enabled = enabled }
 func (g *testMediaGate) ActiveViewers() int           { return g.active }
+func (g *testMediaGate) CloseDevicePeers(string)      {}

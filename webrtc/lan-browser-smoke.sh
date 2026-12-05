@@ -19,6 +19,7 @@ echo "LAN_BROWSER_PHASE build disposable sender"
     go build -mod=readonly -o "$stage/sender" ./cmd/mirror-integration
 )
 mkdir -p "$stage/isolation-home" "$stage/fixture/comma" "$stage/fixture/zoompilot"
+mkdir -m 700 "$stage/private"
 cp scripts/webrtc_browser_smoke.js "$stage/fixture/smoke.mjs"
 cp comma/media_contract.py comma/media_ipc_v3.py "$stage/fixture/comma/"
 cp zoompilot/ffmpeg_backend.py webrtc/lan_browser_fixture.py "$stage/fixture/zoompilot/"
@@ -33,7 +34,7 @@ openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj /
 printf '%s\n' 'subjectAltName=IP:192.168.240.2' 'extendedKeyUsage=serverAuth' > "$stage/x509.ext"
 openssl x509 -req -in "$stage/leaf.csr" -CA "$stage/root.pem" -CAkey "$stage/root.key" \
     -CAcreateserial -days 1 -extfile "$stage/x509.ext" -out "$stage/cert.pem" 2>/dev/null
-printf '{"bind":"192.168.240.2:8769","scope":"192.168.240.0/24","interface":"smoke0","certificate":"cert.pem","private_key":"key.pem","token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","browser_viewer":true}\n' > "$stage/lan.json"
+printf '{"bind":"192.168.240.2:8769","scope":"192.168.240.0/24","interface":"smoke0","certificate":"cert.pem","private_key":"key.pem","browser_viewer":true}\n' > "$stage/lan.json"
 echo "LAN_BROWSER_PHASE configure isolated network and test CA home"
 # The watchdog must share the namespace supervisor's privileges, or it
 # cannot guarantee termination of a stalled root-owned setup process.
@@ -110,7 +111,8 @@ as_browser_background() {
                 COMMA_LAN_FIXTURE_DIR="$fixture_dir" "$@" </dev/null
 }
 echo "LAN_BROWSER_PHASE start sender and wait for HTTPS readiness"
-as_user_background "$uid" "$gid" "$user_home" ./sender --lan-config lan.json &
+as_user_background "$uid" "$gid" "$user_home" ./sender \
+    --lan-config lan.json --mici-socket "$stage/private/mici.sock" &
 sender_pid=$!
 ready=0
 for ((i=0;i<100;i++)); do
@@ -140,6 +142,12 @@ bash "$stage/enroll_lan_browser_ca.sh" "$stage/isolation-home" "$stage" "$stage/
 as_user_background "$uid" "$gid" "$user_home" env PYTHONPATH="$stage/fixture" \
     PYTHONDONTWRITEBYTECODE=1 python3 "$stage/fixture/zoompilot/lan_browser_fixture.py" "$stage" &
 fixture_pid=$!
+for ((i=0;i<50;i++)); do
+    [[ -s "$stage/pair_pin" ]] && break
+    kill -0 "$fixture_pid" 2>/dev/null || { echo "Synthetic pairing fixture stopped" >&2; exit 1; }
+    sleep 0.1
+done
+[[ -s "$stage/pair_pin" ]] || { echo "Synthetic pairing PIN was not ready" >&2; exit 1; }
 echo "LAN_BROWSER_PHASE launch Chrome for trusted media playback"
 as_browser_background trusted "$stage" "$node" "$stage/fixture/smoke.mjs" \
     https://192.168.240.2:8769/ &

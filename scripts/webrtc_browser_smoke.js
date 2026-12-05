@@ -206,24 +206,30 @@ async function testLANViewer() {
     throw new Error(message);
   };
   const connect = value => evaluate(`(() => {
-    document.querySelector('#access-code').value = ${JSON.stringify(Buffer.from(value.repeat(32)).toString('base64url'))};
+    document.querySelector('#access-code').value = ${JSON.stringify(value)};
     document.querySelector('#connect').click();
   })()`);
   await until("document.readyState === 'complete' && !!document.querySelector('#connect')", 'LAN viewer missing');
   if (!await evaluate('window.isSecureContext && window.__mirrorPeers.length === 0')) {
     throw new Error('viewer started a session before credential input');
   }
-  console.log('LAN_BROWSER_PHASE submit invalid credential');
-  await connect('b');
-  await until("document.querySelector('#status')?.textContent.startsWith('Access rejected')",
-    'wrong bearer did not reach terminal rejection');
-  await new Promise(resolve => setTimeout(resolve, 1600));
-  if (!await evaluate(`window.__lanOffers.length === 1 && window.__lanOffers[0].status === 401
-      && !document.querySelector('#access-code').value && ![...document.querySelectorAll('video')].some(v => v.srcObject)`)) {
-    throw new Error('wrong bearer retried or made media visible');
+  const pinFile = process.env.COMMA_LAN_FIXTURE_DIR;
+  if (!pinFile || !path.isAbsolute(pinFile)) throw new Error('synthetic pairing fixture path missing');
+  const pin = (await fs.readFile(path.join(pinFile, 'pair_pin'), 'utf8')).trim();
+  if (!/^[0-9]{8}$/.test(pin)) throw new Error('synthetic pairing fixture PIN is malformed');
+  const wrongPin = (pin[0] === '0' ? '1' : '0') + pin.slice(1);
+  console.log('LAN_BROWSER_PHASE reject incorrect one-time PIN');
+  await connect(wrongPin);
+  await until("document.querySelector('#status')?.textContent.startsWith('PIN expired, already used, or rejected')",
+    'incorrect PIN did not reach terminal rejection');
+  if (!await evaluate(`window.__lanPairs.length === 1 && window.__lanPairs[0] === 401
+      && window.__lanOffers.length === 0 && window.__mirrorPeers.length === 0
+      && !document.querySelector('#access-code').value
+      && ![...document.querySelectorAll('video')].some(v => v.srcObject)`)) {
+    throw new Error('incorrect PIN retried or made media visible');
   }
-  console.log('LAN_BROWSER_PHASE submit valid credential and receive primary pixels');
-  await connect('a');
+  console.log('LAN_BROWSER_PHASE pair with valid PIN and receive primary pixels');
+  await connect(pin);
   try {
     await until(`window.__lanOffers.some(item => item.status === 200 && item.sameOrigin
         && item.feeds?.[0]?.id === 'ui' && item.feeds?.[0]?.profile === 'primary')`,
@@ -355,9 +361,11 @@ try {
     window.__mirrorPeers = [];
     if (${lan}) {
       window.__lanOffers = [];
+      window.__lanPairs = [];
       const originalFetch = window.fetch;
       window.fetch = async (url, options) => {
         const response = await originalFetch(url, options);
+        if (url === '/v1/pair') window.__lanPairs.push(response.status);
         if (url === '/v1/offer') {
           const request = JSON.parse(options.body);
           const peer = window.__mirrorPeers.find(item =>

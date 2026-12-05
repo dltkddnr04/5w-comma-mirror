@@ -72,7 +72,7 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
     synthetic_enrollment = {
         "bind": "192.168.25.43:8769", "scope": "192.168.25.0/24",
         "interface": "wlan0", "certificate": "private/cert.pem",
-        "private_key": "private/key.pem", "token": "t" * 32,
+        "private_key": "private/key.pem",
         "browser_viewer": False,
     }
     with tempfile.TemporaryDirectory(prefix="webrtc-bundle-fake-root-") as temporary:
@@ -340,7 +340,8 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
             enrollment_config_path = failed_enrollment / "private" / "lan.json"
             original_enrollment_config = enrollment_config_path.read_bytes()
             altered = json.loads(original_enrollment_config)
-            altered["token"] = "f" * 32
+            # Old static LAN secrets are no longer a valid configuration field.
+            altered["token"] = "forbidden-static-credential"
             enrollment_config_path.write_bytes(_canonical(altered))
             try:
                 with patch.object(install_capture, "UPSTREAM_BLOB", synthetic_renderer_sha), \
@@ -352,10 +353,11 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
                     except installer.InstallError as exc:
                         if not any(message in str(exc) for message in (
                                 "existing sender install differs",
-                                "viewer enrollment export does not match")):
+                                "viewer enrollment export does not match",
+                                "private LAN enrollment config has unexpected fields")):
                             raise
                     else:
-                        raise ValueError("retry plan accepted a changed enrollment token")
+                        raise ValueError("retry plan accepted an obsolete static-token config field")
             finally:
                 enrollment_config_path.write_bytes(original_enrollment_config)
                 enrollment_config_path.chmod(0o600)

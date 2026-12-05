@@ -419,6 +419,7 @@ func (g *driverGate) revoke(token DriverGrant) bool {
 
 type Server struct {
 	broker           *Broker
+	devices          *DeviceRegistry
 	lan              *lanICEPolicy
 	gate             driverGate
 	mu               sync.Mutex
@@ -518,6 +519,38 @@ func (s *Server) CloseLANPeers() {
 	for _, session := range sessions {
 		session.Close()
 	}
+}
+
+// SetDeviceRegistry binds authenticated LAN sessions to the private registry.
+// It is set during construction before either listener starts.
+func (s *Server) SetDeviceRegistry(registry *DeviceRegistry) { s.devices = registry }
+
+// CloseDevicePeers revokes all established and negotiating sessions belonging
+// to one enrolled device. WithActive also fences any concurrent frame write.
+func (s *Server) CloseDevicePeers(deviceID string) {
+	s.mu.Lock()
+	sessions := make([]*peerSession, 0)
+	for _, session := range s.peers {
+		if session.deviceID == deviceID {
+			sessions = append(sessions, session)
+		}
+	}
+	for _, session := range s.pendingPeers {
+		if session.deviceID == deviceID {
+			sessions = append(sessions, session)
+		}
+	}
+	s.mu.Unlock()
+	for _, session := range sessions {
+		session.Close()
+	}
+}
+
+func (s *Server) deviceActive(id string) bool {
+	if id == "" || s.devices == nil {
+		return id == ""
+	}
+	return s.devices.Has(id)
 }
 
 // ActiveViewers reports established WebRTC sessions, not HTTP connections.
@@ -661,6 +694,11 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "driver feed requires current grant", http.StatusForbidden)
 		return
 	}
+	deviceID := LANDeviceID(r.Context())
+	if deviceID != "" && !s.deviceActive(deviceID) {
+		http.Error(w, "device authorization revoked", http.StatusUnauthorized)
+		return
+	}
 	s.mu.Lock()
 	if s.closed || !s.mediaEnabled || len(s.peers)+s.pending >= MaxPeers {
 		s.mu.Unlock()
@@ -693,9 +731,9 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 		copyGrant := *req.DriverGrant
 		grant = &copyGrant
 	}
-	session := &peerSession{id: id, server: s, pc: pc, peerAddr: peer.Addr(), feeds: make(map[string]*peerFeed), driverGrant: grant, closed: make(chan struct{})}
+	session := &peerSession{id: id, server: s, pc: pc, peerAddr: peer.Addr(), deviceID: deviceID, feeds: make(map[string]*peerFeed), driverGrant: grant, closed: make(chan struct{})}
 	s.mu.Lock()
-	if s.closed || !s.mediaEnabled {
+	if s.closed || !s.mediaEnabled || !s.deviceActive(deviceID) {
 		s.mu.Unlock()
 		session.Close()
 		http.Error(w, "media unavailable", http.StatusServiceUnavailable)
@@ -795,7 +833,7 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 			return errors.New("peer closed during negotiation")
 		default:
 		}
-		if s.closed || !s.mediaEnabled || len(s.peers) >= MaxPeers {
+		if s.closed || !s.mediaEnabled || len(s.peers) >= MaxPeers || !s.deviceActive(session.deviceID) {
 			return errors.New("peer limit reached")
 		}
 		s.pending--
@@ -888,6 +926,7 @@ type peerSession struct {
 	server          *Server
 	pc              *webrtc.PeerConnection
 	peerAddr        netip.Addr
+	deviceID        string
 	feeds           map[string]*peerFeed
 	driverGrant     *DriverGrant
 	closed          chan struct{}
@@ -1004,6 +1043,16 @@ func (p *peerSession) sendAccessUnit(feed *peerFeed, unit AccessUnit, duration t
 		}
 	}
 	if feed.request.ID != "driver" {
+		if p.deviceID != "" {
+			if p.server.devices == nil {
+				return errors.New("device registry unavailable")
+			}
+			active, err := p.server.devices.WithActive(p.deviceID, writeActive)
+			if !active {
+				return errors.New("device authorization revoked")
+			}
+			return err
+		}
 		return writeActive()
 	}
 	return p.server.gate.withValid(feed.grant, func() error {

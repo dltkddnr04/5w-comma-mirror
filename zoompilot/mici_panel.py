@@ -24,14 +24,26 @@ class CommaMirrorLayout(NavScroller):
     self._network: BigButton | None = None
     self._viewers: BigButton | None = None
     self._performance: BigButton | None = None
+    self._pairing: BigButton | None = None
+    self._devices: BigButton | None = None
+    self._revoke: BigButton | None = None
+    self._selected_device: str | None = None
     self._enabled = BigButton("mirroring", "Sender unavailable")
     self._enabled.set_click_callback(self._request_toggle)
     self._connection = BigButton("connection", "--")
     self._network = BigButton("network", "--")
     self._viewers = BigButton("viewers", "--")
     self._performance = BigButton("performance", "--")
+    self._pairing = BigButton("pairing PIN", "Generate one-time PIN")
+    self._pairing.set_click_callback(self._request_pairing)
+    self._devices = BigButton("registered viewers", "0")
+    self._devices.set_click_callback(self._select_device)
+    self._revoke = BigButton("revoke viewer", "Select a viewer")
+    self._revoke.set_click_callback(self._revoke_selected)
+    self._revoke.set_enabled(False)
     self._scroller.add_widgets([self._enabled, self._connection, self._network,
-                                self._viewers, self._performance])
+                                self._viewers, self._performance, self._pairing,
+                                self._devices, self._revoke])
 
   def _open_client(self):
     if MiciControlClient is None:
@@ -52,6 +64,30 @@ class CommaMirrorLayout(NavScroller):
     # The button never mutates its displayed state; only a later Sender response does.
     self._client.set_enabled(target)
 
+  def _request_pairing(self):
+    if self._client is not None and not self._client.busy:
+      if self._client.pair_code is not None or (self._client.state and self._client.state.get("pairing_active")):
+        self._client.revoke_pairing()
+      else:
+        self._client.issue_pairing()
+
+  def _select_device(self):
+    state = self._client.state if self._client is not None else None
+    devices = state.get("devices", []) if state else []
+    if not devices:
+      self._selected_device = None
+      return
+    ids = [item["id"] for item in devices]
+    try:
+      index = ids.index(self._selected_device) + 1
+    except ValueError:
+      index = 0
+    self._selected_device = ids[index % len(ids)]
+
+  def _revoke_selected(self):
+    if self._client is not None and self._selected_device is not None and not self._client.busy:
+      self._client.revoke_device(self._selected_device)
+
   def _update_state(self):
     super()._update_state()
     state = self._client.poll() if self._client is not None else None
@@ -63,6 +99,9 @@ class CommaMirrorLayout(NavScroller):
       self._network.set_value("--")
       self._viewers.set_value("--")
       self._performance.set_value("--")
+      self._devices.set_value("--")
+      self._revoke.set_value("Sender unavailable")
+      self._revoke.set_enabled(False)
       return
 
     applied = state.get("enabled")
@@ -87,6 +126,20 @@ class CommaMirrorLayout(NavScroller):
     fps_text = "--" if fps is None else "{:.1f} fps".format(fps)
     age_text = "--" if age is None else "{} ms".format(age)
     self._performance.set_value("{} / {}".format(fps_text, age_text))
+    devices = state.get("devices", [])
+    identifiers = [item["id"] for item in devices]
+    if self._selected_device not in identifiers:
+      self._selected_device = identifiers[0] if identifiers else None
+    self._devices.set_value("{} registered; tap to select".format(len(devices)))
+    self._revoke.set_value("Revoke {}".format(self._selected_device[:8])
+                           if self._selected_device else "No registered viewers")
+    self._revoke.set_enabled(self._selected_device is not None and not self._client.busy)
+    if self._client.pair_code:
+      self._pairing.set_value("{}   {}s".format(self._client.pair_code,
+                                                self._client.pair_expires_seconds))
+    else:
+      self._pairing.set_value("Cancel active PIN" if state.get("pairing_active")
+                              else "Generate one-time PIN")
 
   def show_event(self):
     super().show_event()

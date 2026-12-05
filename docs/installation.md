@@ -40,9 +40,10 @@ still require a parked Gen5W check.
 2. If the currently installed app is from the retired JPEG build, uninstall
    that app in NEMESIS first; the WebRTC app does not migrate its runtime or
    settings. Then install the NEMESIS USB package through the existing Manager.
-3. Enroll the sender's TLS certificate and credential through the viewer's
-   connection settings. Discovery only suggests an address; it does not enroll
-   trust or credentials.
+3. Import the local `viewer-enrollment.json` certificate/address in viewer
+   settings, review it, then enter the current eight-digit PIN from the comma
+   MICI panel. Pairing creates an independent revocable viewer credential;
+   discovery only suggests an address and does not enroll trust or access.
 4. Confirm actual video, aspect fit, stale-frame clearing, and OEM warning /
    rear-camera priority while parked.
 5. Verify update and removal rollback on the target before regular use.

@@ -23,7 +23,8 @@ go test -mod=readonly -c -o "$smoke_dir/smoke" ./cmd/mirror-integration
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
     -subj /CN=comma-lan-smoke -addext subjectAltName=IP:192.168.240.2 \
     -keyout "$smoke_dir/key.pem" -out "$smoke_dir/cert.pem"
-printf '{"bind":"192.168.240.2:8769","scope":"192.168.240.0/24","interface":"smoke0","certificate":"cert.pem","private_key":"key.pem","token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}\n' > "$smoke_dir/lan.json"
+printf '{"bind":"192.168.240.2:8769","scope":"192.168.240.0/24","interface":"smoke0","certificate":"cert.pem","private_key":"key.pem"}\n' > "$smoke_dir/lan.json"
+mkdir -m 700 "$smoke_dir/private"
 cd "$smoke_dir"
 if [ "$(id -u)" -eq 0 ]; then
     namespace=(unshare --net)
@@ -105,7 +106,8 @@ fi
 
     # Only the fixture processes below run unprivileged. CMIP stays on
     # sender loopback. The separate client sees only private LAN endpoints.
-    as_runner ./sender --lan-config lan.json >sender.log 2>&1 &
+    as_runner env COMMA_MICI_SOCKET="$smoke_dir/private/mici.sock" ./sender \
+        --lan-config lan.json --mici-socket "$smoke_dir/private/mici.sock" >sender.log 2>&1 &
     sender_pid=$!
     as_runner env COMMA_LAN_PUBLISHER_SMOKE=1 ./smoke \
         -test.run "^TestLANCommandPublisher$" -test.v -test.timeout=30s >publisher.log 2>&1 &
@@ -113,9 +115,11 @@ fi
     if [ "$runner_uid" -ne 0 ]; then
         nsenter -t "$client_ns_pid" -n -- \
             setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs \
+            env COMMA_MICI_SOCKET="$smoke_dir/private/mici.sock" \
             ./smoke -test.run "^TestLANCommandSmoke$" -test.v -test.timeout=30s
     else
         nsenter -t "$client_ns_pid" -n -- \
+            env COMMA_MICI_SOCKET="$smoke_dir/private/mici.sock" \
             ./smoke -test.run "^TestLANCommandSmoke$" -test.v -test.timeout=30s
     fi
     wait "$publisher_pid"

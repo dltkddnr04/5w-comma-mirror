@@ -3,7 +3,7 @@
   const feeds = { ui: 'Comma UI', wide: 'Wide Road', narrow: 'Narrow Road' };
   const $ = id => document.getElementById(id);
   const slots = new Map();
-  const password = $('access-code');
+  const pinInput = $('access-code');
   const primaryFeed = 'ui';
   let token = '';
   let focus = false;
@@ -52,7 +52,8 @@
 
   function disconnect(message) {
     token = '';
-    password.value = '';
+    pinInput.value = '';
+    $('connect').disabled = false;
     $('disconnect').disabled = true;
     for (const slot of slots.values()) {
       stopAttempt(slot);
@@ -134,6 +135,35 @@
       const answer = JSON.parse(json + decoder.decode()).answer;
       if (answer?.type !== 'answer' || typeof answer.sdp !== 'string') throw new Error('Invalid answer');
       return answer;
+    } finally {
+      await reader.cancel();
+    }
+  }
+
+  async function readPairing(response) {
+    if ((response.headers.get('Content-Type') || '').split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
+      throw new Error('Invalid pairing response');
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let size = 0;
+    let json = '';
+    try {
+      for (;;) {
+        const {value, done} = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > 1024) throw new Error('Pairing response too large');
+        json += decoder.decode(value, {stream: true});
+      }
+      const value = JSON.parse(json + decoder.decode());
+      if (!value || Object.keys(value).sort().join(',') !== 'credential,device_id,schema' ||
+          value.schema !== 1 || typeof value.device_id !== 'string' ||
+          !/^[A-Za-z0-9_-]{21}[AQgw]$/.test(value.device_id) || typeof value.credential !== 'string' ||
+          !/^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(value.credential)) {
+        throw new Error('Invalid pairing response');
+      }
+      return value;
     } finally {
       await reader.cancel();
     }
@@ -256,21 +286,47 @@
     }
   }
 
-  $('connect').addEventListener('click', () => {
-    const supplied = password.value;
-    disconnect('Enter the sender access code');
+  $('connect').addEventListener('click', async () => {
+    const supplied = pinInput.value;
+    disconnect("Enter the sender's pairing PIN");
     if (!window.isSecureContext || !window.RTCPeerConnection ||
         !('requestVideoFrameCallback' in HTMLVideoElement.prototype)) {
       $('status').textContent = 'This viewer requires trusted HTTPS and a compatible browser';
-    } else if (!/^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(supplied) || supplied.length !== 43) {
-      $('status').textContent = 'Invalid sender access code format';
+    } else if (!/^[0-9]{4}-?[0-9]{4}$/.test(supplied)) {
+      $('status').textContent = 'Enter the eight-digit pairing PIN';
     } else {
-      token = supplied;
-      $('disconnect').disabled = false;
-      reconcile();
+      const pin = supplied.replace('-', '');
+      $('connect').disabled = true;
+      $('status').textContent = 'Pairing over verified HTTPS…';
+      const abort = new AbortController();
+      const timeout = setTimeout(() => abort.abort(), 5000);
+      try {
+        const response = await fetch('/v1/pair', {
+          method: 'POST', mode: 'same-origin', credentials: 'omit', redirect: 'error',
+          cache: 'no-store', referrerPolicy: 'no-referrer', signal: abort.signal,
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({schema: 1, pin})
+        });
+        if (response.status === 401 || response.status === 403) {
+          $('status').textContent = 'PIN expired, already used, or rejected';
+        } else if (!response.ok) {
+          $('status').textContent = 'Sender pairing is unavailable';
+        } else {
+          const enrolled = await readPairing(response);
+          token = enrolled.credential;
+          $('disconnect').disabled = false;
+          reconcile();
+        }
+      } catch {
+        $('status').textContent = 'Pairing failed; verify sender trust and try again';
+      } finally {
+        clearTimeout(timeout);
+        pinInput.value = '';
+        if (!token) $('connect').disabled = false;
+      }
     }
   });
-  password.addEventListener('keydown', event => {
+  pinInput.addEventListener('keydown', event => {
     if (event.key === 'Enter') $('connect').click();
   });
   $('previews').addEventListener('change', reconcile);

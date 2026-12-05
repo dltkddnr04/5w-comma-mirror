@@ -7,6 +7,8 @@ import android.content.Intent;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.util.Base64;
+import com.nemesis.viewer.LanOfferClient;
+import com.nemesis.viewer.LanPairingClient;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -33,8 +35,9 @@ public final class LanSurfaceInstrumentation extends Instrumentation {
             context.deleteFile("lan-fixture.json");
             String local = config.getString("local");
             String endpoint = config.getString("endpoint");
-            String good = config.getString("token");
-            String bad = config.getString("wrong_token");
+            String pairingEndpoint = config.getString("pairing_endpoint");
+            String pairingPin = config.getString("pairing_pin");
+            String wrongPin = config.getString("wrong_pairing_pin");
             KeyStore trust = trust(config.getString("cert"));
             KeyStore unrelated = trust(config.getString("unrelated_cert"));
             Intent intent = new Intent(context, ReceiverSurfaceActivity.class);
@@ -44,17 +47,24 @@ public final class LanSurfaceInstrumentation extends Instrumentation {
             ReceiverSurfaceActivity screen = activity;
 
             phase = "untrusted certificate rejection";
-            runOnMainSync(() -> screen.useAuthenticatedPeer(local, endpoint, good, unrelated, "ui"));
-            await(() -> "trust_failed".equals(screen.visibleState()), 10000);
+            rejectedPair(pairingEndpoint, unrelated, pairingPin, 0);
             noFrames(screen);
 
-            phase = "wrong bearer rejection";
-            runOnMainSync(() -> screen.useAuthenticatedPeer(local, endpoint, bad, trust, "ui"));
+            phase = "wrong one-time PIN rejection";
+            rejectedPair(pairingEndpoint, trust, wrongPin, 401);
+
+            phase = "successful one-time pairing";
+            LanPairingClient.Result paired = new LanPairingClient(pairingEndpoint, trust).pair(pairingPin);
+
+            phase = "wrong enrolled credential rejection";
+            String wrongCredential = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+            if (!LanOfferClient.isCanonicalBearer(wrongCredential)) throw new AssertionError("Invalid negative fixture");
+            runOnMainSync(() -> screen.useAuthenticatedPeer(local, endpoint, wrongCredential, trust, "ui"));
             await(() -> "authentication_failed".equals(screen.visibleState()), 10000);
             noFrames(screen);
 
             phase = "authenticated Surface frame";
-            runOnMainSync(() -> screen.useAuthenticatedPeer(local, endpoint, good, trust, "ui"));
+            runOnMainSync(() -> screen.useAuthenticatedPeer(local, endpoint, paired.credential, trust, "ui"));
             await(() -> screen.renderedFrames() >= 2, 12000);
 
             phase = "stale video covered";
@@ -76,7 +86,7 @@ public final class LanSurfaceInstrumentation extends Instrumentation {
             runOnMainSync(screen::finish);
             await(() -> screen.releasedGeneration() >= generation, 5000);
             activity = null;
-            result.putString("stream", "\nANDROID_LAN_SURFACE_PASS TLS_REJECT BEARER_REJECT RENDER STALE RECONNECT\n");
+            result.putString("stream", "\nANDROID_LAN_SURFACE_PASS TLS_REJECT PIN_REJECT AUTH_REJECT RENDER STALE RECONNECT\n");
             status = Activity.RESULT_OK;
         } catch (Exception | AssertionError failure) {
             result.putString("stream", "\nLAN Surface failed at " + phase + " (" +
@@ -107,6 +117,26 @@ public final class LanSurfaceInstrumentation extends Instrumentation {
         trust.setCertificateEntry("fixture", CertificateFactory.getInstance("X.509")
                 .generateCertificate(new ByteArrayInputStream(certificate)));
         return trust;
+    }
+
+    private static void rejectedPair(String endpoint, KeyStore trust, String pin, int expectedStatus) throws Exception {
+        try {
+            new LanPairingClient(endpoint, trust).pair(pin);
+        } catch (LanPairingClient.PairingRejectedException rejected) {
+            if (rejected.status == expectedStatus) return;
+            throw new AssertionError("Pairing returned an unexpected HTTP status");
+        } catch (javax.net.ssl.SSLHandshakeException rejected) {
+            if (expectedStatus == 0) return;
+            throw rejected;
+        } catch (java.io.IOException rejected) {
+            if (expectedStatus == 0) {
+                for (Throwable cause = rejected; cause != null; cause = cause.getCause())
+                    if (cause instanceof javax.net.ssl.SSLHandshakeException) return;
+                throw new AssertionError("Untrusted certificate did not fail during the TLS handshake");
+            }
+            throw new AssertionError("Pairing did not return the expected HTTP rejection");
+        }
+        throw new AssertionError("Pairing request unexpectedly succeeded");
     }
 
     private static void noFrames(ReceiverSurfaceActivity screen) {

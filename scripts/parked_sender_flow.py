@@ -9,14 +9,12 @@ hook, and owned payload. Private enrollment is retained for recovery.
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import ipaddress
 import json
 import os
 from pathlib import Path
 import re
-import secrets
 import shutil
 import stat
 import subprocess
@@ -37,7 +35,7 @@ MAX_CERT_KEY_BYTES = 128 * 1024
 ENROLLMENT_FILES = {"private/lan.json", "private/cert.pem", "private/key.pem"}
 DEFAULT_ENROLLMENT_DIR = Path("/data/5w-comma-mirror-webrtc-enrollment")
 ENROLLMENT_EXPORT = "viewer-enrollment.json"
-ENROLLMENT_EXPORT_FIELDS = {"schema", "host", "port", "endpoint", "credential", "certificate_pem"}
+ENROLLMENT_EXPORT_FIELDS = {"schema", "host", "port", "endpoint", "certificate_pem"}
 INTERFACE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,14}\Z")
 PRIVATE_NETWORKS = (ipaddress.IPv4Network("10.0.0.0/8"),
                     ipaddress.IPv4Network("172.16.0.0/12"),
@@ -201,21 +199,16 @@ def create_initial_enrollment(directory: Path, interface: str, bind: str, scope:
         os.chmod(cert_path, 0o600)
         os.chmod(key_path, 0o600)
 
-        # The server expects a 32-byte UTF-8 token; the viewer sends its
-        # canonical base64url encoding accepted by LanOfferClient.
-        token = base64.urlsafe_b64encode(secrets.token_bytes(24)).rstrip(b"=").decode("ascii")
         config = {
             "bind": f"{bind}:8769", "scope": scope, "interface": interface,
             "certificate": "private/cert.pem", "private_key": "private/key.pem",
-            "token": token, "browser_viewer": False,
+            "browser_viewer": False,
         }
         config_bytes = _canonical(config)
         _write_private(private / "lan.json", config_bytes)
-        credential = base64.urlsafe_b64encode(token.encode("ascii")).rstrip(b"=").decode("ascii")
         viewer = {
             "schema": 1, "host": bind, "port": 8769,
-            "endpoint": f"https://{bind}:8769/v1/offer",
-            "credential": credential,
+            "endpoint": f"https://{bind}:8769/v1/pair",
             "certificate_pem": cert_bytes.decode("ascii"),
         }
         _write_private(temporary / ENROLLMENT_EXPORT, _canonical(viewer))
@@ -320,8 +313,9 @@ def _read_enrollment(directory: Path, *, expected_uid: int, expected_gid: int) -
             os.close(private_fd)
         os.close(root_fd)
     config = sender._strict_json(payload["private/lan.json"], "private LAN enrollment")
-    if (set(config) != {"bind", "scope", "interface", "certificate", "private_key", "token", "browser_viewer"}
-            or config.get("certificate") != "private/cert.pem"
+    if set(config) != {"bind", "scope", "interface", "certificate", "private_key", "browser_viewer"}:
+        raise sender.InstallError("private LAN enrollment config has unexpected fields")
+    if (config.get("certificate") != "private/cert.pem"
             or config.get("private_key") != "private/key.pem"):
         raise sender.InstallError("private LAN enrollment must reference the fixed local certificate and key")
     # Validate all non-secret enrollment semantics without creating a socket,
@@ -335,7 +329,6 @@ def _read_enrollment(directory: Path, *, expected_uid: int, expected_gid: int) -
                 or not any(network.subnet_of(private) for private in PRIVATE_NETWORKS)
                 or not isinstance(config["interface"], str)
                 or re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}", config["interface"]) is None
-                or not isinstance(config["token"], str) or len(config["token"].encode("utf-8")) != 32
                 or type(config["browser_viewer"]) is not bool
                 or not payload["private/cert.pem"] or not payload["private/key.pem"]):
             raise ValueError
@@ -343,13 +336,11 @@ def _read_enrollment(directory: Path, *, expected_uid: int, expected_gid: int) -
         raise sender.InstallError("private LAN enrollment failed its bounded startup preflight") from exc
     if viewer_export is not None:
         viewer = sender._strict_json(viewer_export, "viewer enrollment export")
-        expected_credential = base64.urlsafe_b64encode(config["token"].encode("utf-8")).rstrip(b"=").decode("ascii")
         try:
             host, viewer_port = config["bind"].rsplit(":", 1)
             expected_viewer = {
                 "schema": 1, "host": host, "port": int(viewer_port),
-                "endpoint": f"https://{host}:{viewer_port}/v1/offer",
-                "credential": expected_credential,
+                "endpoint": f"https://{host}:{viewer_port}/v1/pair",
                 "certificate_pem": payload["private/cert.pem"].decode("ascii"),
             }
         except (ValueError, UnicodeError) as exc:

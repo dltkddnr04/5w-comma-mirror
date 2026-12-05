@@ -1,5 +1,7 @@
 """Publish only three FFmpeg-generated test colors into localhost CMIP."""
 from pathlib import Path
+import json
+import os
 import socket
 import subprocess
 import sys
@@ -25,6 +27,7 @@ def fixture(color):
 
 
 def publish(stage):
+    issue_local_pin(stage)
     frames = {feed: fixture(color) for feed, color in
               (("ui", "red"), ("wide", "green"), ("narrow", "blue"))}
     with socket.create_connection(("127.0.0.1", 8768), timeout=5) as sender:
@@ -45,6 +48,34 @@ def publish(stage):
                         config=config, payload=payload,
                     ).encode())
             time.sleep(0.05)
+
+
+def issue_local_pin(stage):
+    """Issue one synthetic-only PIN through the owner-local MICI socket."""
+    socket_path = stage / "private" / "mici.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(2)
+        connection.connect(str(socket_path))
+        connection.sendall(b'{"schema":1,"action":"set_enabled","enabled":true}\n')
+        stream = connection.makefile("rb")
+        response = json.loads(stream.readline(4097))
+        stream.close()
+        if response.get("ok") is not True or response.get("enabled") is not True:
+            raise RuntimeError("synthetic MICI media admission failed")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(2)
+        connection.connect(str(socket_path))
+        connection.sendall(b'{"schema":1,"action":"issue_pairing"}\n')
+        stream = connection.makefile("rb")
+        response = json.loads(stream.readline(4097))
+        stream.close()
+    code, ttl = response.get("pair_code"), response.get("pair_expires_seconds")
+    if (response.get("ok") is not True or not isinstance(code, str) or
+            len(code) != 8 or not code.isdigit() or not isinstance(ttl, int) or ttl <= 0):
+        raise RuntimeError("synthetic MICI pairing PIN was unavailable")
+    fd = os.open(stage / "pair_pin", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "w") as output:
+        output.write(code)
 
 
 if __name__ == "__main__":

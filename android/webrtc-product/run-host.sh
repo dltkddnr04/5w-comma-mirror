@@ -25,7 +25,7 @@ surface="$repo/android/receiver-surface/java/com/nemesis/viewer/diagnostic"
 "${java_bin}javac" --release 8 -classpath "$platform" -d "$stage" \
     "$product/java/com/nemesis/viewer/MainActivity.java" \
     "$product/java/com/nemesis/viewer/diagnostic/"*.java \
-    "$viewer/Discovery.java" "$viewer/LanOfferClient.java" "$viewer/ViewerSession.java" \
+    "$viewer/Discovery.java" "$viewer/LanOfferClient.java" "$viewer/LanPairingClient.java" "$viewer/ViewerSession.java" \
     "$peer/DiagnosticPeer.java" "$peer/NativeReceiver.java" \
     "$surface/AnnexBInput.java" "$surface/SurfaceDecoder.java" \
     "$product/tests/ProductPaneGeometryTest.java" \

@@ -2,6 +2,7 @@ package com.nemesis.viewer;
 
 import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsServer;
+import com.nemesis.viewer.LanPairingClient;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.file.Files;
@@ -52,6 +53,7 @@ public final class LanOfferClientTest {
         String endpoint = origin + "/v1/offer";
         String bearer = "A".repeat(43);
         AtomicInteger hits = new AtomicInteger();
+        AtomicInteger pairHits = new AtomicInteger();
         server.createContext("/v1/offer", exchange -> {
             hits.incrementAndGet();
             try {
@@ -65,6 +67,26 @@ public final class LanOfferClientTest {
                                 "\"feeds\":[{\"id\":\"ui\",\"profile\":\"primary\"}]}")) {
                     status = 400;
                 }
+                exchange.sendResponseHeaders(status, answer.length);
+                exchange.getResponseBody().write(answer);
+            } finally {
+                exchange.close();
+            }
+        });
+        server.createContext("/v1/pair", exchange -> {
+            pairHits.incrementAndGet();
+            try {
+                String body = new String(exchange.getRequestBody().readAllBytes(), "UTF-8");
+                byte[] answer = "{\"schema\":1,\"device_id\":\"AAAAAAAAAAAAAAAAAAAAAA\",\"credential\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}"
+                        .getBytes("UTF-8");
+                int status = 200;
+                if (!origin.equals(exchange.getRequestHeaders().getFirst("Origin")) ||
+                        exchange.getRequestHeaders().getFirst("Authorization") != null ||
+                        !"application/json".equals(exchange.getRequestHeaders().getFirst("Content-Type")) ||
+                        !"no-store".equals(exchange.getRequestHeaders().getFirst("Cache-Control")) ||
+                        !"{\"schema\":1,\"pin\":\"48279163\"}".equals(body)) status = 401;
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.getResponseHeaders().set("Cache-Control", "no-store");
                 exchange.sendResponseHeaders(status, answer.length);
                 exchange.getResponseBody().write(answer);
             } finally {
@@ -89,6 +111,20 @@ public final class LanOfferClientTest {
             rejects(IOException.class, () -> new LanOfferClient(endpoint, "A".repeat(42) + "E", trust)
                     .postOffer(sdp, "ui", "primary"));
             if (hits.get() != 2) throw new AssertionError("Wrong canonical bearer did not reach server");
+            LanPairingClient pairing = new LanPairingClient(origin + "/v1/pair", trust);
+            LanPairingClient.Result paired = pairing.pair("4827-9163");
+            if (!"AAAAAAAAAAAAAAAAAAAAAA".equals(paired.deviceId) ||
+                    !"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".equals(paired.credential) || pairHits.get() != 1) {
+                throw new AssertionError("PIN pairing response did not pass canonical validation");
+            }
+            rejects(IllegalArgumentException.class, () -> pairing.pair("1234-56x8"));
+            rejects(IllegalArgumentException.class, () -> new LanPairingClient(origin + "/v1/offer", trust));
+            rejects(IllegalArgumentException.class, () -> new LanPairingClient(origin + "/v1/pair", null));
+            rejects(SSLHandshakeException.class, () -> new LanPairingClient(origin + "/v1/pair", otherTrust)
+                    .pair("48279163"));
+            rejects(IllegalArgumentException.class, () -> new LanPairingClient(origin.replace("127.0.0.1", "localhost")
+                    + "/v1/pair", trust));
+            if (pairHits.get() != 1) throw new AssertionError("Untrusted pairing request reached the handler");
             System.out.println("LanOfferClientTest: PASS");
         } finally {
             server.stop(0);

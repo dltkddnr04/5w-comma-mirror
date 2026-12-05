@@ -73,6 +73,7 @@ class Peer {
 }
 
 const offers = [];
+const pairings = [];
 const timers = new Map();
 let timerID = 0;
 const document = {
@@ -90,10 +91,20 @@ const context = createContext({
   setTimeout(cb, ms) { timers.set(++timerID, {cb, ms}); return timerID; },
   clearTimeout(id) { timers.delete(id); },
   async fetch(url, options) {
-    assert.equal(url, '/v1/offer');
     assert.equal(options.mode, 'same-origin');
     assert.equal(options.credentials, 'omit');
     assert.equal(options.redirect, 'error');
+    if (url === '/v1/pair') {
+      assert.equal(options.headers['Content-Type'], 'application/json');
+      assert.equal(options.headers.Authorization, undefined);
+      const request = JSON.parse(options.body);
+      assert.deepEqual(Object.keys(request).sort(), ['pin', 'schema']);
+      pairings.push(request.pin);
+      if (request.pin !== '48279163') return {ok: false, status: 401};
+      return new Response(JSON.stringify({schema: 1, device_id: 'A'.repeat(22), credential: token('a')}),
+        {headers: {'Content-Type': 'application/json'}});
+    }
+    assert.equal(url, '/v1/offer');
     const body = JSON.parse(options.body);
     assert.equal(body.feeds.length, 1);
     assert.equal(options.headers['Content-Type'], 'application/json');
@@ -126,16 +137,16 @@ const tick = ms => {
 };
 
 assert.equal(peers.length, 0);
-enter('z'.repeat(43)); // noncanonical trailing bits
+enter('4827-9162');
 assert.equal(offers.length, 0);
-enter(token('b'));
 await settle();
-assert.match(elements.status.textContent, /Access rejected/);
-assert.equal(peers[0].connectionState, 'closed');
+assert.match(elements.status.textContent, /PIN expired, already used, or rejected/);
+assert.equal(peers.length, 0);
 assert.equal(elements['access-code'].value, '');
 assert.equal(timers.size, 0);
-enter(token('a'));
+enter('4827-9163');
 await settle();
+assert.deepEqual(pairings.slice(0, 2), ['48279162', '48279163']);
 assert.deepEqual(offers.at(-1), {id: 'ui', profile: 'primary'});
 const uiPeer = peers.at(-1);
 assert.equal(uiPeer.answer.type, 'answer');
@@ -185,7 +196,7 @@ assert.equal(elements['access-code'].value, '');
 // requested feed. A different MSID is rejected before remote-description use.
 elements.previews.checked = false;
 answerFeedOverride = 'narrow';
-enter(token('a'));
+enter('4827-9163');
 await settle();
 const crossFeedPeer = peers.at(-1);
 assert.equal(crossFeedPeer.answer, undefined);
@@ -196,7 +207,7 @@ assert.equal(video('ui').srcObject, null);
 // A stale peer event and a track event from an unexpected transceiver cannot
 // attach media to the fixed main feed.
 elements.disconnect.click();
-enter(token('a'));
+enter('4827-9163');
 await settle();
 const activePeer = peers.at(-1);
 const activeVideo = video('ui');
@@ -208,7 +219,7 @@ assert.equal(activePeer.connectionState, 'closed');
 assert.match(elements.status.textContent, /Unexpected video track rejected/);
 
 elements.disconnect.click();
-enter(token('a'));
+enter('4827-9163');
 await settle();
 const receiverMismatchPeer = peers.at(-1);
 const receiverMismatchVideo = video('ui');
@@ -222,7 +233,7 @@ assert.match(elements.status.textContent, /Unexpected video track rejected/);
 
 elements.disconnect.click();
 answerMIDOverride = '9';
-enter(token('a'));
+enter('4827-9163');
 await settle();
 assert.equal(peers.at(-1).answer, undefined);
 assert.equal(peers.at(-1).connectionState, 'closed');
@@ -230,7 +241,7 @@ assert.match(elements.status.textContent, /identity could not be verified/);
 
 elements.disconnect.click();
 answerDirectionOverride = 'recvonly';
-enter(token('a'));
+enter('4827-9163');
 await settle();
 assert.equal(peers.at(-1).answer, undefined);
 assert.equal(peers.at(-1).connectionState, 'closed');

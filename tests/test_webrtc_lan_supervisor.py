@@ -47,7 +47,7 @@ def enrolled(root):
     (root / "key.pem").write_bytes(b"synthetic key placeholder")
     config.write_text(json.dumps({
         "bind": "192.168.10.2:8769", "scope": "192.168.10.0/24", "interface": "wlan0",
-        "certificate": "cert.pem", "private_key": "key.pem", "token": "t" * 32,
+        "certificate": "cert.pem", "private_key": "key.pem",
     }))
     return LANEnrollment.load(config, root, approval)
 
@@ -116,7 +116,7 @@ class LANSupervisorTests(unittest.TestCase):
             item.config.write_text(json.dumps(config))
             with self.assertRaisesRegex(LANConfigurationError, "enrollment is missing or invalid") as invalid:
                 LANEnrollment.load(item.config, root)
-            self.assertNotIn(config["token"], str(invalid.exception))
+            self.assertNotIn("token", str(invalid.exception))
             with self.assertRaisesRegex(LANConfigurationError, "enrollment.*changed"):
                 item.address_status(Mock(side_effect=AssertionError("must not query an updated config")))
             item = enrolled(root)

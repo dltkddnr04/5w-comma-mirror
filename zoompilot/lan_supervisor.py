@@ -20,7 +20,7 @@ PRIVATE_NETWORKS = tuple(ipaddress.IPv4Network(net) for net in ("10.0.0.0/8", "1
 ADDRESS_WAIT_SECONDS = 45.0
 ADDRESS_POLL_SECONDS = 1.0
 MAX_NETWORK_RECOVERIES = 3
-ENROLLMENT_FIELDS = frozenset({"bind", "scope", "interface", "certificate", "private_key", "token", "browser_viewer"})
+ENROLLMENT_FIELDS = frozenset({"bind", "scope", "interface", "certificate", "private_key", "browser_viewer"})
 APPROVAL_FIELDS = frozenset({"schema", "product", "activation_plan_sha256",
                              "target_evidence_sha256", "unit_sha256", "boot_enable"})
 APPROVAL_PRODUCT = "5w-comma-mirror-webrtc"
@@ -123,12 +123,10 @@ class LANEnrollment:
             port = int(raw_port)
             scope = ipaddress.IPv4Network(fields["scope"])
             interface = fields["interface"]
-            token = fields["token"]
             if (not 1 <= port <= 65535 or str(port) != raw_port or address not in scope
                     or not any(scope.subnet_of(block) for block in PRIVATE_NETWORKS)
                     or not isinstance(interface, str)
                     or re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}", interface) is None
-                    or not isinstance(token, str) or len(token.encode("utf-8")) != 32
                     or type(fields.get("browser_viewer", False)) is not bool):
                 raise ValueError
         except (OSError, ValueError, KeyError, TypeError, AttributeError):

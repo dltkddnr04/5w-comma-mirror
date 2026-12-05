@@ -10,12 +10,19 @@ final class ProductConnection {
     final String endpoint;
     final String bearer;
     final KeyStore trust;
+    final String certificatePem;
 
     ProductConnection(String host, String port, String bearer, String certificatePem) throws Exception {
         this.endpoint = endpoint(host, port);
         if (!LanOfferClient.isCanonicalBearer(bearer)) {
             throw new IllegalArgumentException("Enter the LAN sender credential");
         }
+        trust = trustStore(certificatePem);
+        this.certificatePem = certificatePem;
+        this.bearer = bearer;
+    }
+
+    static KeyStore trustStore(String certificatePem) throws Exception {
         if (certificatePem == null || certificatePem.length() > 16384 ||
                 !certificatePem.matches("-----BEGIN CERTIFICATE-----[\\sA-Za-z0-9+/=]+-----END CERTIFICATE-----")) {
             throw new IllegalArgumentException("Enter the sender's PEM certificate");
@@ -23,10 +30,10 @@ final class ProductConnection {
         X509Certificate certificate = (X509Certificate) CertificateFactory.getInstance("X.509")
                 .generateCertificate(new ByteArrayInputStream(certificatePem.getBytes("US-ASCII")));
         certificate.checkValidity();
-        trust = KeyStore.getInstance(KeyStore.getDefaultType());
-        trust.load(null);
-        trust.setCertificateEntry("enrolled-sender", certificate);
-        this.bearer = bearer;
+        KeyStore enrolled = KeyStore.getInstance(KeyStore.getDefaultType());
+        enrolled.load(null);
+        enrolled.setCertificateEntry("enrolled-sender", certificate);
+        return enrolled;
     }
 
     static String endpoint(String host, String port) {
@@ -35,6 +42,10 @@ final class ProductConnection {
             throw new IllegalArgumentException("Enter a port from 1 to 65535");
         }
         return "https://" + host + ("443".equals(port) ? "" : ":" + port) + "/v1/offer";
+    }
+
+    static String pairingEndpoint(String host, String port) {
+        return endpoint(host, port).replace("/v1/offer", "/v1/pair");
     }
 
     static int[] fit(int width, int height, int sourceWidth, int sourceHeight) {

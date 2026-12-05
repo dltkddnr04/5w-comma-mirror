@@ -83,15 +83,18 @@ PYTHONDONTWRITEBYTECODE=1 python3 android/receiver-surface/lan_fixture.py \
   --serial emulator-5554 --adb-in-namespace
 ```
 
-The harness starts the real Pion sender with `--lan-config` and feeds only
-the synthetic UI IDR through its loopback CMIP publisher. It creates
-short-lived certificates and credentials, provisions the diagnostic app
-through its private files using `run-as`, and removes the test installation
-and provisioning on exit. The only intent extra selects LAN fixture mode.
-The test requires certificate and bearer failures without a rendered frame,
-followed by authenticated Surface output. It pauses the producer until the
-viewer covers stale video, then resumes and checks for a newly rendered frame.
-Success requires `ANDROID_LAN_SURFACE_PASS TLS_REJECT BEARER_REJECT RENDER STALE RECONNECT`
+The harness starts the real Pion sender with `--lan-config` and its owner-local
+MICI socket, then feeds only the synthetic UI IDR through the loopback CMIP
+publisher. It creates short-lived certificates, enables media only in the
+isolated fixture, and issues a one-time PIN through MICI. The PIN is captured
+into a mode-0600 temporary fixture and deleted with the test stage. The
+diagnostic app is provisioned through `run-as`, and its installation is
+removed on exit. The only intent extra selects LAN fixture mode. The test
+requires untrusted-certificate, wrong-PIN, and unregistered-credential
+rejection before rendering, followed by a successful pair and authenticated
+Surface output. It pauses the producer until the viewer covers stale video,
+then resumes and checks for a newly rendered frame. Success requires
+`ANDROID_LAN_SURFACE_PASS TLS_REJECT PIN_REJECT AUTH_REJECT RENDER STALE RECONNECT`
 and `INSTRUMENTATION_CODE: -1`.
 
 ### Same-guest alternative

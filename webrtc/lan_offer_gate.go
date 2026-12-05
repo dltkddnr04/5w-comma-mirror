@@ -2,10 +2,8 @@ package webrtcmirror
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"crypto/subtle"
+	"context"
 	"crypto/tls"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -22,15 +20,24 @@ import (
 // The listener must bind separately to the configured address and close its
 // associated peers (including negotiations) on revocation.
 type LANOfferGate struct {
-	scope       netip.Prefix
-	authority   string
-	tokenDigest [sha256.Size]byte
-	handler     http.Handler
-	viewer      bool
-	closePeers  func()
-	mu          sync.Mutex
-	revoked     bool
-	closeOnce   sync.Once
+	scope      netip.Prefix
+	authority  string
+	devices    *DeviceRegistry
+	pairing    *PairingManager
+	handler    http.Handler
+	viewer     bool
+	closePeers func()
+	mu         sync.Mutex
+	serveMu    sync.RWMutex
+	revoked    bool
+	closeOnce  sync.Once
+}
+
+type lanDeviceContextKey struct{}
+
+func LANDeviceID(ctx context.Context) string {
+	value, _ := ctx.Value(lanDeviceContextKey{}).(string)
+	return value
 }
 
 var privateIPv4Blocks = [...]netip.Prefix{
@@ -39,7 +46,8 @@ var privateIPv4Blocks = [...]netip.Prefix{
 	netip.MustParsePrefix("192.168.0.0/16"),
 }
 
-func NewLANOfferGate(bind netip.AddrPort, scope netip.Prefix, digest [sha256.Size]byte, handler http.Handler, closePeers func()) (*LANOfferGate, error) {
+func NewLANOfferGate(bind netip.AddrPort, scope netip.Prefix, devices *DeviceRegistry,
+	pairing *PairingManager, handler http.Handler, closePeers func()) (*LANOfferGate, error) {
 	private := false
 	if scope.IsValid() && scope.Addr().Is4() && scope == scope.Masked() {
 		for _, block := range privateIPv4Blocks {
@@ -49,41 +57,114 @@ func NewLANOfferGate(bind netip.AddrPort, scope netip.Prefix, digest [sha256.Siz
 	if !private || !bind.IsValid() || !bind.Addr().Is4() || bind.Port() == 0 || !scope.Contains(bind.Addr()) {
 		return nil, errors.New("LAN signaling requires an explicit private IPv4 bind and subnet")
 	}
-	if digest == ([sha256.Size]byte{}) || handler == nil || closePeers == nil {
-		return nil, errors.New("LAN signaling requires a token digest, offer handler and peer closure")
+	if devices == nil || pairing == nil || handler == nil || closePeers == nil {
+		return nil, errors.New("LAN signaling requires device registry, pairing, offer handler and peer closure")
 	}
 	authority := bind.String()
 	if bind.Port() == 443 {
 		authority = bind.Addr().String()
 	}
-	return &LANOfferGate{scope: scope, authority: authority, tokenDigest: digest, handler: handler, closePeers: closePeers}, nil
+	return &LANOfferGate{scope: scope, authority: authority, devices: devices, pairing: pairing,
+		handler: handler, closePeers: closePeers}, nil
 }
 
 // Revoke prevents new offers and makes the owner close all current LAN peers.
 // It does not affect loopback peers when the listener uses its own server.
 func (g *LANOfferGate) Revoke() {
+	// The write lock drains any already-authorized signaling transaction before
+	// peer cleanup. A request cannot create a new peer after Revoke returns.
+	g.serveMu.Lock()
 	g.mu.Lock()
 	g.revoked = true
 	g.mu.Unlock()
+	g.serveMu.Unlock()
 	g.closeOnce.Do(g.closePeers)
 }
 
-func (g *LANOfferGate) authenticate(value string) bool {
+func (g *LANOfferGate) authenticate(value string) (string, bool) {
+	g.mu.Lock()
+	if g.revoked || !strings.HasPrefix(value, "Bearer ") {
+		g.mu.Unlock()
+		return "", false
+	}
+	g.mu.Unlock()
+	return g.devices.Authenticate(value[len("Bearer "):])
+}
+
+type pairRequest struct {
+	Schema int    `json:"schema"`
+	PIN    string `json:"pin"`
+}
+
+type pairResponse struct {
+	Schema     int    `json:"schema"`
+	DeviceID   string `json:"device_id"`
+	Credential string `json:"credential"`
+}
+
+func (g *LANOfferGate) handlePair(w http.ResponseWriter, r *http.Request) {
+	g.serveMu.RLock()
+	defer g.serveMu.RUnlock()
+	if g.isRevoked() {
+		http.Error(w, "pairing unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !g.privateHTTPS(r) || !g.sameOrigin(r) {
+		http.Error(w, "private enrolled HTTPS origin required", http.StatusForbidden)
+		return
+	}
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" || r.Header.Get("Content-Encoding") != "" {
+		http.Error(w, "JSON pairing request required", http.StatusUnsupportedMediaType)
+		return
+	}
+	if r.ContentLength > 256 {
+		http.Error(w, "pair request too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	defer r.Body.Close()
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 256))
+	if err != nil {
+		http.Error(w, "invalid pair request", http.StatusBadRequest)
+		return
+	}
+	var request pairRequest
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&request) != nil || decoder.Decode(new(any)) != io.EOF || request.Schema != 1 || !validPIN(request.PIN) {
+		http.Error(w, "pairing rejected", http.StatusUnauthorized)
+		return
+	}
+	peer, err := netip.ParseAddrPort(r.RemoteAddr)
+	if err != nil {
+		http.Error(w, "pairing rejected", http.StatusForbidden)
+		return
+	}
+	device, credential, err := g.pairing.Pair(request.PIN, peer.Addr(), g.devices)
+	if err != nil {
+		http.Error(w, "pairing rejected", http.StatusUnauthorized)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(pairResponse{Schema: 1, DeviceID: device.ID, Credential: credential})
+}
+
+func (g *LANOfferGate) isRevoked() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.revoked || !strings.HasPrefix(value, "Bearer ") {
-		return false
-	}
-	encoded := value[len("Bearer "):]
-	if len(encoded) != base64.RawURLEncoding.EncodedLen(sha256.Size) {
-		return false
-	}
-	token, err := base64.RawURLEncoding.Strict().DecodeString(encoded)
-	if err != nil || len(token) != sha256.Size {
-		return false
-	}
-	digest := sha256.Sum256(token)
-	return subtle.ConstantTimeCompare(digest[:], g.tokenDigest[:]) == 1
+	return g.revoked
+}
+
+func (g *LANOfferGate) sameOrigin(r *http.Request) bool {
+	origins := r.Header.Values("Origin")
+	return len(origins) == 1 && origins[0] == "https://"+g.authority
 }
 
 func (g *LANOfferGate) privateHTTPS(r *http.Request) bool {
@@ -99,10 +180,20 @@ func (g *LANOfferGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if r.URL.Path == "/v1/pair" {
+		g.handlePair(w, r)
+		return
+	}
 	if r.URL.Path != "/v1/offer" {
 		if !g.viewer || !serveLANViewer(g, w, r) {
 			http.NotFound(w, r)
 		}
+		return
+	}
+	g.serveMu.RLock()
+	defer g.serveMu.RUnlock()
+	if g.isRevoked() {
+		http.Error(w, "signaling unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -114,13 +205,19 @@ func (g *LANOfferGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "private HTTPS signaling only", http.StatusForbidden)
 		return
 	}
-	if origins := r.Header.Values("Origin"); len(origins) != 1 || origins[0] != "https://"+g.authority {
+	if !g.sameOrigin(r) {
 		http.Error(w, "same-origin request required", http.StatusForbidden)
 		return
 	}
-	if values := r.Header.Values("Authorization"); len(values) != 1 || !g.authenticate(values[0]) {
+	deviceID := ""
+	if values := r.Header.Values("Authorization"); len(values) != 1 {
 		http.Error(w, "offer authorization required", http.StatusUnauthorized)
 		return
+	} else if id, ok := g.authenticate(values[0]); !ok {
+		http.Error(w, "offer authorization required", http.StatusUnauthorized)
+		return
+	} else {
+		deviceID = id
 	}
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" || r.Header.Get("Content-Encoding") != "" {
@@ -166,7 +263,7 @@ func (g *LANOfferGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Forward precisely the interpreted request, not bearer credentials.
-	clean := r.Clone(r.Context())
+	clean := r.Clone(context.WithValue(r.Context(), lanDeviceContextKey{}, deviceID))
 	clean.Header.Del("Authorization")
 	clean.Body = io.NopCloser(bytes.NewReader(data))
 	clean.ContentLength = int64(len(data))

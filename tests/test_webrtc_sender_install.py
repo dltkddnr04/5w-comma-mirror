@@ -125,7 +125,7 @@ class WebRTCSenderInstallTest(unittest.TestCase):
         config = {
             "bind": "192.168.25.43:8769", "scope": "192.168.25.0/24",
             "interface": "wlan0", "certificate": "private/cert.pem",
-            "private_key": "private/key.pem", "token": "t" * 32,
+            "private_key": "private/key.pem",
         }
         (private / "lan.json").write_bytes(_canonical(config))
         (private / "lan.json").chmod(0o600)
@@ -345,7 +345,7 @@ class WebRTCSenderInstallTest(unittest.TestCase):
         valid_config = {
             "bind": "192.168.25.43:8769", "scope": "192.168.25.0/24",
             "interface": "wlan0", "certificate": "private/cert.pem",
-            "private_key": "private/key.pem", "token": "t" * 32,
+            "private_key": "private/key.pem",
         }
         (private / "lan.json").write_bytes(_canonical(valid_config))
         (private / "lan.json").chmod(0o600)
@@ -367,7 +367,7 @@ class WebRTCSenderInstallTest(unittest.TestCase):
         (private / "lan.json").write_bytes(_canonical({
             "bind": "192.168.25.43:8769", "scope": "192.168.25.0/24",
             "interface": "wlan0", "certificate": "private/cert.pem",
-            "private_key": "private/key.pem", "token": "t" * 32,
+            "private_key": "private/key.pem",
         }))
         (private / "lan.json").chmod(0o600)
         with self.assertRaisesRegex(install.InstallError, "capture hook is missing"):

@@ -112,8 +112,8 @@ class WebRtcCiRepairTests(unittest.TestCase):
             self.assertIn(phase, browser)
         test_phases = (
             "? 'navigate untrusted HTTPS origin' : 'navigate trusted HTTPS origin'",
-            "console.log('LAN_BROWSER_PHASE submit invalid credential')",
-            "LAN_BROWSER_PHASE submit valid credential and receive primary pixels",
+            "LAN_BROWSER_PHASE reject incorrect one-time PIN",
+            "LAN_BROWSER_PHASE pair with valid PIN and receive primary pixels",
             "LAN_BROWSER_PHASE authenticated UI offer accepted",
             "LAN_BROWSER_PHASE subscribe to public thumbnail feeds",
             "keep UI primary when previews are clicked",

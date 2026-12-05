@@ -2,7 +2,6 @@ package webrtcmirror
 
 import (
 	"context"
-	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -26,7 +25,8 @@ type LANSignalingConfig struct {
 	Scope         netip.Prefix
 	Interface     string
 	Certificate   tls.Certificate
-	TokenDigest   [sha256.Size]byte
+	Devices       *DeviceRegistry
+	Pairing       *PairingManager
 	BrowserViewer bool
 }
 
@@ -70,7 +70,9 @@ func NewLANSignalingWithServer(broker *Broker, server *Server, cfg LANSignalingC
 		return nil, errors.New("LAN signaling requires the shared capture server")
 	}
 	server.lan = &lanICEPolicy{bind: cfg.Bind.Addr(), scope: cfg.Scope, interfaceName: cfg.Interface}
-	gate, err := NewLANOfferGate(cfg.Bind, cfg.Scope, cfg.TokenDigest, http.HandlerFunc(server.handleOffer), server.CloseLANPeers)
+	server.SetDeviceRegistry(cfg.Devices)
+	gate, err := NewLANOfferGate(cfg.Bind, cfg.Scope, cfg.Devices, cfg.Pairing,
+		http.HandlerFunc(server.handleOffer), server.CloseLANPeers)
 	if err != nil {
 		return nil, err
 	}

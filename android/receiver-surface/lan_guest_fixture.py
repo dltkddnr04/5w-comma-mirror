@@ -43,7 +43,8 @@ def static_i386(path):
 def build(stage):
     env = dict(os.environ, GOOS="linux", GOARCH="386", GO386="sse2", CGO_ENABLED="0")
     for name, source in (("mirror-integration", "./cmd/mirror-integration"),
-                         ("guest-publisher", str(SOURCE / "guest_publisher.go"))):
+                         ("guest-publisher", str(SOURCE / "guest_publisher.go")),
+                         ("mici-fixture", str(SOURCE / "mici_fixture.go"))):
         path = stage / name
         subprocess.run(["go", "build", "-trimpath", "-mod=readonly", "-o", str(path), source],
                        cwd=ROOT / "webrtc", env=env, check=True)
@@ -209,21 +210,18 @@ def run(args, stage, *, product_ui=False, three_feeds=False, simultaneous_thumbn
                            if qemu_product else (HOST, GUEST, network(HOST, GUEST)))
     lan, enrollment = prepare(stage, SimpleNamespace(host=host, guest=viewer, interface=interface),
                               scope, runtime_dir=remote)
-    enrolled = stage / "enrollment.json"
-    fd = os.open(enrolled, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "wb") as output:
-        output.write(enrollment)
     with ExitStack() as cleanup:
-        guest.shell(f"umask 077; mkdir {remote}")
+        guest.shell(f"umask 077; mkdir {remote}; mkdir -m 700 {remote}/private")
         cleanup.callback(guest.shell, f"rm -rf {remote}", check=False)
         paths = [stage / name for name in
                  ("mirror-integration", "guest-publisher", "fixture.cmip", "comma-fixture.pem", "comma-fixture.key")]
         if three_feeds:
             paths.extend(stage / f"fixture-{feed}.cmip" for feed in ("wide", "narrow"))
             paths.extend(stage / f"fixture-secondary-{feed}.cmip" for feed in ("ui", "wide", "narrow"))
-        command(guest.adb + ["push", *map(str, paths), str(lan), str(enrolled), remote + "/"], timeout=45)
-        guest.shell(f"chmod 700 {remote}/mirror-integration {remote}/guest-publisher")
-        guest.shell(f"chmod 600 {remote}/lan.json {remote}/comma-fixture.key {remote}/enrollment.json")
+        paths.append(stage / "mici-fixture")
+        command(guest.adb + ["push", *map(str, paths), str(lan), remote + "/"], timeout=45)
+        guest.shell(f"chmod 700 {remote}/mirror-integration {remote}/guest-publisher {remote}/mici-fixture")
+        guest.shell(f"chmod 600 {remote}/lan.json {remote}/comma-fixture.key")
         if guest.shell(f"{remote}/guest-publisher -preflight") != "GO_GUEST_SOCKET_PASS":
             raise ValueError("Go i386 TCP preflight did not report success")
         print("GO_GUEST_SOCKET_PASS", flush=True)
@@ -234,7 +232,8 @@ def run(args, stage, *, product_ui=False, three_feeds=False, simultaneous_thumbn
 
         server_path = stage / "sender.log"
         with server_path.open("wb") as log:
-            server = guest.start(remote, "mirror-integration", ["--lan-config", f"{remote}/lan.json"], log, cleanup)
+            server = guest.start(remote, "mirror-integration", ["--lan-config", f"{remote}/lan.json",
+                                      "--mici-socket", f"{remote}/private/mici.sock"], log, cleanup)
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and server.poll() is None:
             ready, code = guest.shell(f"{remote}/guest-publisher -https-ready -fixture-dir {remote}"
@@ -244,6 +243,22 @@ def run(args, stage, *, product_ui=False, three_feeds=False, simultaneous_thumbn
             time.sleep(0.15)
         else:
             raise ValueError("Guest HTTPS readiness failed: " + server_path.read_text(errors="replace")[-1000:])
+        pin_output = guest.shell(f"{remote}/mici-fixture -issue-test-pairing {remote}/private/mici.sock")
+        pin_match = re.fullmatch(r"PRODUCT_UI_PAIR_PIN=([0-9]{4}-[0-9]{4})", pin_output)
+        if not pin_match:
+            raise ValueError("Isolated Mici pairing fixture did not return one bounded PIN")
+        pairing_pin = pin_match.group(1)
+        digits = pairing_pin.replace("-", "")
+        wrong_digits = ("1" if digits[0] != "1" else "2") + digits[1:]
+        enrollment_value = json.loads(enrollment)
+        enrollment_value["pairing_pin"] = pairing_pin
+        enrollment_value["wrong_pairing_pin"] = wrong_digits[:4] + "-" + wrong_digits[4:]
+        enrolled = stage / "enrollment.json"
+        fd = os.open(enrolled, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as output:
+            json.dump(enrollment_value, output, separators=(",", ":"))
+        command(guest.adb + ["push", str(enrolled), remote + "/"], timeout=20)
+        guest.shell(f"chmod 600 {remote}/enrollment.json")
         installed = command(guest.adb + ["install", args.apk], timeout=60).decode()
         if "Success" not in installed.splitlines():
             raise ValueError("Diagnostic installation failed")

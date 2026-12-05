@@ -23,20 +23,14 @@ dimensions determine each aspect-fit rectangle. The activity closes receivers
 when it loses focus or enters the background, and stale or failed sessions
 cover their own Surface.
 
-The Connect dialog preloads existing IP and port fields from `viewer_settings`.
-It requires an explicit private IPv4 address, the sender's HTTPS port,
-enrolled PEM certificate, and LAN sender credential. On Android 4.4/API 19 or
-newer, **Import enrollment file** opens the system document picker for a file
-stored on the device. It accepts only the installer's bounded
-`viewer-enrollment.json` schema, exact HTTPS offer endpoint, canonical
-credential and currently valid certificate with an IP SAN matching that
-endpoint. Import only fills the form; the user must still review and tap
-Connect. Selecting a file does not change the active connection or trust.
-The picker requests local-only documents and cloud-backed providers are
-rejected. If no compatible document picker is installed, manual entry remains
-available. The app reads the selected URI once and does not retain its URI or
-store imported credentials in plaintext; credentials remain in memory only.
-**Discover on local network** probes the sole eligible private
+The connection dialog preloads the last private IP and port. Import the local
+`viewer-enrollment.json` export to fill the address and public certificate, or
+enter them manually. The user then types the current eight-digit one-time PIN
+shown by the sender's MICI panel and taps **Pair and connect**. The app submits
+that PIN over TLS 1.2+ to the exact `/v1/pair` endpoint using enrolled
+certificate trust, then stores the returned per-device credential encrypted
+with an Android Keystore RSA key. It never displays, logs, or copies that
+credential; Android backup is disabled. **Discover on local network** probes the sole eligible private
 IPv4 broadcast route, or asks the user to select one if several distinct
 routes exist. It sends at most three v2 directed queries with fresh nonces,
 800 ms per reply window, and a short retry pause after a temporary socket
@@ -44,9 +38,10 @@ failure. Overlapping subnets on different interfaces or a changed route are
 not probed implicitly. A reply can suggest only a same-subnet private IPv4
 address; it does not authenticate, enroll, broadcast credentials or set the
 endpoint automatically. The expected HTTPS port is fixed at 8769. The user
-must review the suggested address, enter the enrolled certificate and
-credential, and tap Connect. Android TLS verifies the enrolled trust and
-endpoint address.
+must review the suggested address and still import/verify the sender
+certificate and enter an active PIN. Android TLS verifies the enrolled trust
+and endpoint address. A new browser page needs another MICI-issued PIN; its
+credential remains in page memory until disconnect or page close.
 ICE binds to the route-selected private local interface and accepts the
 enrolled sender's UDP host address. The previous preview's IP and port are
 never used to open cleartext or JPEG connections.

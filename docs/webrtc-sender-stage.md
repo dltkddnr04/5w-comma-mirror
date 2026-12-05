@@ -43,8 +43,9 @@ before publishing frames. Missing or rejected native encoding is fail-closed;
 there is no software/JPEG fallback.
 
 The Go listener validates the explicit private IPv4 bind, interface, scope,
-certificate SAN and bearer at startup. The dispatcher keeps demand and CMIP on
-loopback. Wide and Narrow use read-only VisionIPC RAW NV12 by default and
+and certificate SAN at startup. LAN viewers must first pair through the
+one-time PIN endpoint; each resulting credential is independently revocable.
+The dispatcher keeps demand and CMIP on loopback. Wide and Narrow use read-only VisionIPC RAW NV12 by default and
 are encoded on demand. The explicit `--road-source passive-h264` option instead
 subscribes to already-published H.264 Cereal topics and provides only primary
 profiles. Missing sources remain unavailable. UI requires the existing raw

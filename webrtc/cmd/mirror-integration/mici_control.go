@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	webrtcmirror "github.com/dltkddnr04/5w-comma-mirror/webrtc"
 )
 
 const (
@@ -23,23 +25,28 @@ const (
 )
 
 type miciStatus struct {
-	Schema             int      `json:"schema"`
-	OK                 bool     `json:"ok"`
-	Enabled            bool     `json:"enabled"`
-	ServiceReady       bool     `json:"service_ready"`
-	PublisherConnected bool     `json:"publisher_connected"`
-	ActiveViewers      int      `json:"active_viewers"`
-	Interface          string   `json:"interface"`
-	BindAddress        string   `json:"bind_address"`
-	ReceiveFPS         *float64 `json:"receive_fps"`
-	LastFrameAgeMS     *int64   `json:"last_frame_age_ms"`
-	LastError          string   `json:"last_error"`
+	Schema             int                       `json:"schema"`
+	OK                 bool                      `json:"ok"`
+	Enabled            bool                      `json:"enabled"`
+	ServiceReady       bool                      `json:"service_ready"`
+	PublisherConnected bool                      `json:"publisher_connected"`
+	ActiveViewers      int                       `json:"active_viewers"`
+	Interface          string                    `json:"interface"`
+	BindAddress        string                    `json:"bind_address"`
+	ReceiveFPS         *float64                  `json:"receive_fps"`
+	LastFrameAgeMS     *int64                    `json:"last_frame_age_ms"`
+	LastError          string                    `json:"last_error"`
+	PairingActive      bool                      `json:"pairing_active"`
+	Devices            []webrtcmirror.DeviceInfo `json:"devices"`
+	PairCode           string                    `json:"pair_code"`
+	PairExpiresSeconds int                       `json:"pair_expires_seconds"`
 }
 
 type miciRequest struct {
-	Schema  int    `json:"schema"`
-	Action  string `json:"action"`
-	Enabled *bool  `json:"enabled,omitempty"`
+	Schema   int    `json:"schema"`
+	Action   string `json:"action"`
+	Enabled  *bool  `json:"enabled,omitempty"`
+	DeviceID string `json:"device_id,omitempty"`
 }
 
 type miciEnabledFile struct {
@@ -141,6 +148,9 @@ type miciController interface {
 	Enabled() bool
 	SetEnabled(bool) error
 	Status() miciStatus
+	IssuePairing() (string, int, error)
+	RevokePairing()
+	RevokeDevice(string) error
 }
 
 // mediaAdmission is deliberately separate from service lifecycle and hardware
@@ -152,11 +162,14 @@ type mediaAdmission struct {
 	server    mediaSessionGate
 	state     *readinessState
 	statePath string
+	devices   *webrtcmirror.DeviceRegistry
+	pairing   *webrtcmirror.PairingManager
 }
 
 type mediaSessionGate interface {
 	SetMediaEnabled(bool)
 	ActiveViewers() int
+	CloseDevicePeers(string)
 }
 
 func newMediaAdmission(server mediaSessionGate, state *readinessState, initial bool, statePath string) *mediaAdmission {
@@ -189,9 +202,15 @@ func (m *mediaAdmission) SetEnabled(enabled bool) error {
 }
 
 func (m *mediaAdmission) Status() miciStatus {
-	status := miciStatus{Schema: miciSchema, OK: true, Enabled: m.Enabled(), LastError: ""}
+	status := miciStatus{Schema: miciSchema, OK: true, Enabled: m.Enabled(), LastError: "", Devices: []webrtcmirror.DeviceInfo{}}
 	if m.server != nil {
 		status.ActiveViewers = m.server.ActiveViewers()
+	}
+	if m.devices != nil {
+		status.Devices = m.devices.List()
+	}
+	if m.pairing != nil {
+		status.PairingActive = m.pairing.Active()
 	}
 	if m.state != nil {
 		observed := m.state.miciSnapshot()
@@ -204,6 +223,33 @@ func (m *mediaAdmission) Status() miciStatus {
 		status.LastError = observed.lastError
 	}
 	return status
+}
+
+func (m *mediaAdmission) IssuePairing() (string, int, error) {
+	if m.pairing == nil || m.devices == nil {
+		return "", 0, errors.New("pairing is not configured")
+	}
+	return m.pairing.Issue()
+}
+
+func (m *mediaAdmission) RevokePairing() {
+	if m.pairing != nil {
+		m.pairing.Revoke()
+	}
+}
+
+func (m *mediaAdmission) RevokeDevice(id string) error {
+	if m.devices == nil {
+		return errors.New("device registry is unavailable")
+	}
+	revoked, err := m.devices.Revoke(id)
+	if err != nil {
+		return err
+	}
+	if revoked && m.server != nil {
+		m.server.CloseDevicePeers(id)
+	}
+	return nil
 }
 
 type miciObserved struct {
@@ -354,7 +400,7 @@ func (s *miciControlServer) handle(conn *net.UnixConn) {
 		}
 		s.writeResponse(conn, s.controller.Status())
 	case "set_enabled":
-		if request.Enabled == nil {
+		if request.Enabled == nil || request.DeviceID != "" {
 			s.writeResponse(conn, miciStatus{Schema: miciSchema, OK: false, LastError: "request_rejected"})
 			return
 		}
@@ -362,6 +408,41 @@ func (s *miciControlServer) handle(conn *net.UnixConn) {
 			status := s.controller.Status()
 			status.OK = false
 			status.LastError = "state_write_failed"
+			s.writeResponse(conn, status)
+			return
+		}
+		s.writeResponse(conn, s.controller.Status())
+	case "issue_pairing":
+		if request.Enabled != nil || request.DeviceID != "" {
+			s.writeResponse(conn, miciStatus{Schema: miciSchema, OK: false, LastError: "request_rejected"})
+			return
+		}
+		code, ttl, err := s.controller.IssuePairing()
+		status := s.controller.Status()
+		if err != nil {
+			status.OK = false
+			status.LastError = "pairing_unavailable"
+		} else {
+			status.PairCode = code
+			status.PairExpiresSeconds = ttl
+		}
+		s.writeResponse(conn, status)
+	case "revoke_pairing":
+		if request.Enabled != nil || request.DeviceID != "" {
+			s.writeResponse(conn, miciStatus{Schema: miciSchema, OK: false, LastError: "request_rejected"})
+			return
+		}
+		s.controller.RevokePairing()
+		s.writeResponse(conn, s.controller.Status())
+	case "revoke_device":
+		if request.Enabled != nil || request.DeviceID == "" {
+			s.writeResponse(conn, miciStatus{Schema: miciSchema, OK: false, LastError: "request_rejected"})
+			return
+		}
+		if err := s.controller.RevokeDevice(request.DeviceID); err != nil {
+			status := s.controller.Status()
+			status.OK = false
+			status.LastError = "device_revoke_failed"
 			s.writeResponse(conn, status)
 			return
 		}
@@ -380,10 +461,15 @@ func readMICIRequest(conn io.Reader) (miciRequest, error) {
 	}
 	decoder := json.NewDecoder(strings.NewReader(string(line[:len(line)-1])))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&request); err != nil || request.Schema != miciSchema || (request.Action != "status" && request.Action != "set_enabled") {
+	if err := decoder.Decode(&request); err != nil || request.Schema != miciSchema ||
+		(request.Action != "status" && request.Action != "set_enabled" && request.Action != "issue_pairing" && request.Action != "revoke_pairing" && request.Action != "revoke_device") {
 		return miciRequest{}, errors.New("invalid Mici request")
 	}
-	if (request.Action == "status" && request.Enabled != nil) || (request.Action == "set_enabled" && request.Enabled == nil) {
+	if (request.Action == "status" && (request.Enabled != nil || request.DeviceID != "")) ||
+		(request.Action == "set_enabled" && (request.Enabled == nil || request.DeviceID != "")) ||
+		(request.Action == "revoke_device" && request.DeviceID == "") ||
+		(request.Action != "revoke_device" && request.DeviceID != "") ||
+		((request.Action == "issue_pairing" || request.Action == "revoke_pairing") && request.Enabled != nil) {
 		return miciRequest{}, errors.New("invalid Mici request fields")
 	}
 	var extra any
@@ -395,6 +481,9 @@ func readMICIRequest(conn io.Reader) (miciRequest, error) {
 
 func (s *miciControlServer) writeResponse(conn *net.UnixConn, response miciStatus) {
 	_ = conn.SetWriteDeadline(time.Now().Add(miciIOTimeout))
+	if response.Devices == nil {
+		response.Devices = []webrtcmirror.DeviceInfo{}
+	}
 	data, err := json.Marshal(response)
 	if err != nil || len(data)+1 > miciMaxResponse {
 		data = []byte(`{"schema":1,"ok":false,"enabled":false,"service_ready":false,"publisher_connected":false,"active_viewers":0,"interface":"","bind_address":"","receive_fps":null,"last_frame_age_ms":null,"last_error":"response_error"}`)

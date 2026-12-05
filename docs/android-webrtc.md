@@ -5,9 +5,12 @@ The product app is built from `android/webrtc-product/` and keeps package ID
 `com.nemesis.viewer.MainActivity`. Its native receive-only H.264 peer uses
 libdatachannel v0.24.6 through JNI, OpenSSL 3.6.5, and the checked-in NDK
 cross-build scripts. H.264 access units are delivered to Android's
-MediaCodec-backed Surface renderer. Discovery is only a private-network hint;
-TLS enrollment, host validation, and sender credentials are required before
-negotiation. The app accepts UI, Wide and Narrow; Driver is unavailable.
+MediaCodec-backed Surface renderer. Discovery is only a private-network hint.
+A local `viewer-enrollment.json` import supplies only the private address and
+public certificate; an explicit eight-digit MICI PIN exchange over verified
+HTTPS enrolls a per-device credential. Android wraps that credential with an
+Android Keystore RSA key. The app accepts UI, Wide and Narrow; Driver is
+unavailable.
 
 The former JPEG/HTTP app, polling implementation, Gradle module, build script,
 and CI workflow have been removed. There is no JPEG fallback. Synthetic

@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -48,18 +47,20 @@ func TestLANCommandSmoke(t *testing.T) {
 	}}
 	defer client.CloseIdleConnections()
 	const origin = "https://192.168.240.2:8769"
-	post := func(body []byte, token string) (*http.Response, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, origin+"/v1/offer", bytes.NewReader(body))
+	post := func(path string, body []byte, credential string) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, origin+path, bytes.NewReader(body))
 		if err != nil {
 			return nil, err
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Origin", origin)
-		req.Header.Set("Authorization", "Bearer "+base64.RawURLEncoding.EncodeToString([]byte(token)))
+		if credential != "" {
+			req.Header.Set("Authorization", "Bearer "+credential)
+		}
 		return client.Do(req)
 	}
 	for {
-		response, err := post([]byte("{}"), strings.Repeat("b", 32))
+		response, err := post("/v1/offer", []byte("{}"), strings.Repeat("A", 43))
 		if err == nil {
 			response.Body.Close()
 			if response.StatusCode != http.StatusUnauthorized {
@@ -72,6 +73,53 @@ func TestLANCommandSmoke(t *testing.T) {
 			t.Fatalf("HTTPS listener unavailable: %v", err)
 		case <-time.After(50 * time.Millisecond):
 		}
+	}
+	miciPath := os.Getenv("COMMA_MICI_SOCKET")
+	if miciPath == "" {
+		t.Fatal("isolated smoke requires the sender-local Mici socket")
+	}
+	enabled := miciExchange(t, miciPath, `{"schema":1,"action":"set_enabled","enabled":true}`)
+	if !enabled.OK || !enabled.Enabled {
+		t.Fatal("synthetic fixture could not enable the isolated media gate")
+	}
+	issued := miciExchange(t, miciPath, `{"schema":1,"action":"issue_pairing"}`)
+	if !issued.OK || !validSmokePIN(issued.PairCode) || issued.PairExpiresSeconds <= 0 {
+		t.Fatal("Mici did not issue a bounded synthetic pairing PIN")
+	}
+	wrongPIN := "0" + issued.PairCode[1:]
+	if wrongPIN == issued.PairCode {
+		wrongPIN = "1" + issued.PairCode[1:]
+	}
+	wrongBody, _ := json.Marshal(map[string]any{"schema": 1, "pin": wrongPIN})
+	response, err := post("/v1/pair", wrongBody, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong PIN returned %s", response.Status)
+	}
+	validBody, _ := json.Marshal(map[string]any{"schema": 1, "pin": issued.PairCode})
+	response, err = post("/v1/pair", validBody, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusOK {
+		response.Body.Close()
+		t.Fatalf("valid PIN returned %s", response.Status)
+	}
+	var paired struct {
+		Schema int    `json:"schema"`
+		ID     string `json:"device_id"`
+		Token  string `json:"credential"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&paired); err != nil {
+		response.Body.Close()
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if paired.Schema != 1 || paired.ID == "" || !validSmokeBearer(paired.Token) {
+		t.Fatal("pair endpoint returned an invalid device credential")
 	}
 	if os.Getenv("COMMA_LAN_DISCOVERY_SMOKE") == "1" {
 		checkHTTPSDiscovery(t, ctx, clientIP)
@@ -121,7 +169,7 @@ func TestLANCommandSmoke(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	response, err := post(body, strings.Repeat("a", 32))
+	response, err = post("/v1/offer", body, paired.Token)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,6 +199,25 @@ func TestLANCommandSmoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	fmt.Println("LAN_AUTHENTICATED_H264_PASS")
+}
+
+func validSmokePIN(value string) bool {
+	if len(value) != 8 {
+		return false
+	}
+	for _, r := range value {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func validSmokeBearer(value string) bool {
+	return len(value) == 43 && strings.IndexFunc(value, func(r rune) bool {
+		return !((r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') ||
+			(r >= '0' && r <= '9') || r == '_' || r == '-')
+	}) < 0
 }
 
 func fixtureMark(dir, name string) error {

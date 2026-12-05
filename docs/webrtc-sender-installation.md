@@ -32,11 +32,14 @@ exact pinned capture hook, manual registration/start, and bounded local
 readiness. On first use, the plan creates its private enrollment files from
 the operator-selected LAN interface, bind address, and subnet. It uses the
 target's fixed system OpenSSL to create a self-signed RSA-2048 certificate
-whose IP SAN is exactly the selected address, and a random 32-byte server
-token. The server configuration and key remain in owner-only files; the
-Android credential/public-certificate export is `viewer-enrollment.json` in
-the private enrollment directory with mode 0600. The private key is never
-included in that export. The plan output contains only the enrollment digest,
+whose IP SAN is exactly the selected address. The owner-local MICI panel issues
+short-lived one-time 8-digit PINs; the LAN pairing endpoint exchanges a valid
+PIN for an independent random 256-bit viewer credential. The sender stores
+only a hash for each enrolled viewer. The server configuration and key remain
+in owner-only files; the public-address/certificate export is
+`viewer-enrollment.json` in the private enrollment directory with mode 0600.
+The private key, PIN, and viewer credentials are never included in that export.
+The plan output contains only the enrollment digest,
 selected non-secret network values, and export path. No credential or key is
 printed or logged.
 
@@ -67,12 +70,14 @@ sudo ./install.sh parked-run '<bundle-manifest SHA-256>' \
   --approve-plan-sha256 '<exact combined plan SHA-256>'
 ```
 
-Use the protected `viewer-enrollment.json` only to enter the private address,
-43-character base64url credential, and PEM certificate in the viewer's
-connection settings. That UI continues to require explicit certificate trust;
-discovery does not enroll a certificate or credentials. Transfer the export
-only through a protected local method and do not paste its contents into a
-terminal, issue, log, or release artifact. The first run leaves this local
+Import the protected `viewer-enrollment.json` using the viewer's local file
+picker, review the private address and certificate, then enter the current
+PIN displayed by MICI and tap **Pair and connect**. Android stores the returned
+credential wrapped by its Android Keystore; the browser viewer keeps its
+credential in memory for the current page session. Discovery does not enroll
+trust or credentials. Transfer the export only through a protected local
+method and do not paste its contents into a terminal, issue, log, or release
+artifact. The first run leaves this local
 owner-only enrollment directory in place for exact retries and recovery.
 
 This combined action accepts only a clean first WebRTC install. It places the
@@ -128,8 +133,9 @@ deployment; the separate hook commands below are for standalone maintenance.
 The panel communicates with the already-running sender through the same-user
 private `mici.sock`; it cannot start the service or change approval, boot, or
 encoder policy. It shows sender-reported applied state and measured receive
-metrics only (`--` when unavailable). PIN pairing and enrolled-device
-management are not exposed until an authenticated sender protocol exists.
+metrics only (`--` when unavailable). It also issues and cancels one-time PINs
+and lists or revokes individually enrolled viewers. This preview grants only
+the supported viewing permission; Driver video and remote input are not granted.
 The command
 rechecks the target evidence and running AGNOS identity; repeating an install
 on the already-correct hook is a no-op:
@@ -308,8 +314,8 @@ python3 scripts/install_webrtc_sender.py plan \
 
 Only after an inactive placement has been independently reviewed, the operator
 has collected real target evidence, and private enrollment has been created
-with a trusted TLS certificate/key, a 32-byte token and a specifically
-approved private interface, should the operator review `plan-activate`:
+with a trusted TLS certificate/key and a specifically approved private
+interface, should the operator review `plan-activate`:
 
 ```sh
 python3 scripts/install_webrtc_sender.py plan-activate \

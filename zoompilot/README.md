@@ -24,10 +24,12 @@ test. Compatibility, capture, frame orientation, V4L2 encoding, recording
 coexistence, and display remain target-hardware acceptance items.
 
 The same exact-hash transaction adds one Comma Mirror tile to the pinned MICI
-Settings menu. Its optional native panel reads applied sender state and sends
-only a media-enable request over a same-user private Unix socket. A missing
-panel import does not prevent the stock Settings screen from loading. Pairing
-and device permissions are intentionally not shown until the Sender exposes a
-complete authenticated implementation; no PIN, token, or key is handled here.
+Settings menu. Its optional native panel reads applied sender state, issues or
+revokes short-lived one-time pairing PINs, and selects or revokes enrolled
+viewers through a same-user private Unix socket. The server stores only
+per-device credential hashes and closes that viewer's sessions on revoke. A
+missing panel import does not prevent stock Settings from loading. PINs are
+shown only in the local MICI panel; credentials and private keys are never
+returned by this interface.
 
 Pinned source and adapter details are in [ROAD_FEED.md](ROAD_FEED.md).

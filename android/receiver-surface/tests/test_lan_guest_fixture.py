@@ -1,9 +1,12 @@
 from contextlib import ExitStack
+import ipaddress
+import json
 from pathlib import Path
 import struct
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -12,6 +15,20 @@ import lan_guest_fixture as fixture
 
 
 class GuestFixtureTest(unittest.TestCase):
+    def test_server_fixture_uses_pairing_and_contains_no_static_bearer(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            stage = Path(temporary)
+            scope = ipaddress.IPv4Network("192.168.240.0/30")
+            lan, exported = fixture.prepare(stage, SimpleNamespace(
+                host="192.168.240.1", guest="192.168.240.2", interface="cmtest"), scope)
+            config = json.loads(lan.read_text())
+            enrollment = json.loads(exported)
+            self.assertNotIn("token", config)
+            self.assertEqual(config["bind"], "192.168.240.1:8769")
+            self.assertEqual(enrollment["pairing_endpoint"], "https://192.168.240.1:8769/v1/pair")
+            self.assertNotIn("token", enrollment)
+            self.assertNotIn("wrong_token", enrollment)
+
     def test_legacy_shell_status_is_mandatory_and_checked(self):
         guest = fixture.Emulator.__new__(fixture.Emulator)
         guest.adb = ["adb", "-s", "emulator-5554"]

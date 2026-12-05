@@ -1,6 +1,5 @@
 """Tests for first-use private LAN enrollment creation and intake."""
 
-import base64
 import hashlib
 import json
 import os
@@ -110,7 +109,7 @@ class ParkedLANEnrollmentTests(unittest.TestCase):
         lan = json.loads(lan_bytes)
         export = json.loads(export_bytes)
         self.assertEqual(set(lan), {"bind", "scope", "interface", "certificate",
-                                    "private_key", "token", "browser_viewer"})
+                                    "private_key", "browser_viewer"})
         self.assertEqual(set(export), flow.ENROLLMENT_EXPORT_FIELDS)
         self.assertEqual(lan["bind"], f"{self.bind}:8769")
         self.assertEqual(lan["scope"], self.scope)
@@ -120,20 +119,11 @@ class ParkedLANEnrollmentTests(unittest.TestCase):
         self.assertFalse(lan["browser_viewer"])
         self.assertEqual(export["host"], self.bind)
         self.assertEqual(export["port"], 8769)
-        self.assertEqual(export["endpoint"], f"https://{self.bind}:8769/v1/offer")
+        self.assertEqual(export["endpoint"], f"https://{self.bind}:8769/v1/pair")
         self.assertEqual(export["certificate_pem"].encode("ascii"), cert_bytes)
 
-        token_bytes = lan["token"].encode("ascii")
-        self.assertEqual(len(token_bytes), 32)
-        credential = export["credential"]
-        self.assertRegex(credential, r"^[A-Za-z0-9_-]{43}$")
-        self.assertNotIn("=", credential)
-        raw_bearer = base64.urlsafe_b64decode(credential + "=")
-        self.assertEqual(len(raw_bearer), 32)
-        self.assertEqual(raw_bearer, token_bytes)
-        self.assertEqual(base64.urlsafe_b64encode(raw_bearer).rstrip(b"=").decode("ascii"),
-                         credential)
-        self.assertNotIn(token_bytes.decode("ascii"), repr(returned))
+        self.assertNotIn("token", lan)
+        self.assertNotIn("credential", export)
 
         certificate_text = self._openssl(
             "x509", "-in", self.directory / "private/cert.pem", "-noout", "-text"

@@ -1,21 +1,20 @@
 package com.nemesis.viewer.diagnostic;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.provider.DocumentsContract;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.SurfaceTexture;
 import android.graphics.drawable.ColorDrawable;
-import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.net.Uri;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.TextureView;
@@ -29,14 +28,18 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import com.nemesis.viewer.Discovery;
+import com.nemesis.viewer.LanPairingClient;
 import com.nemesis.viewer.ViewerSession;
+import java.io.IOException;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
-import java.io.IOException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
@@ -45,6 +48,10 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 public class ProductViewerActivity extends Activity implements TextureView.SurfaceTextureListener {
+    private static final int REQUEST_ENROLLMENT_FILE = 7401;
+    private static final Set<String> LOCAL_DOCUMENT_PROVIDERS = new HashSet<String>(Arrays.asList(
+            "com.android.externalstorage.documents", "com.android.providers.media.documents",
+            "com.android.providers.downloads.documents"));
     private final ScheduledThreadPoolExecutor timer = new ScheduledThreadPoolExecutor(1);
     private final ExecutorService discoveryWorker = new ThreadPoolExecutor(1, 1, 0L,
             TimeUnit.MILLISECONDS, new ArrayBlockingQueue<Runnable>(1), runnable -> {
@@ -52,27 +59,20 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
                 thread.setDaemon(true);
                 return thread;
             }, new ThreadPoolExecutor.AbortPolicy());
-    private final ExecutorService enrollmentImportWorker = new ThreadPoolExecutor(1, 1, 0L,
+    private final DiscoveryLifecycle discoveryLifecycle = new DiscoveryLifecycle();
+    private final ExecutorService pairingWorker = new ThreadPoolExecutor(1, 1, 0L,
             TimeUnit.MILLISECONDS, new ArrayBlockingQueue<Runnable>(1), runnable -> {
-                Thread thread = new Thread(runnable, "comma-enrollment-import");
+                Thread thread = new Thread(runnable, "comma-viewer-pairing");
                 thread.setDaemon(true);
                 return thread;
             }, new ThreadPoolExecutor.AbortPolicy());
-    private static final int REQUEST_ENROLLMENT_FILE = 0x434d;
-    private static final String[] LOCAL_DOCUMENT_AUTHORITIES = {
-            "com.android.externalstorage.documents",
-            "com.android.providers.downloads.documents",
-            "com.android.providers.media.documents"
-    };
-    private final DiscoveryLifecycle discoveryLifecycle = new DiscoveryLifecycle();
     private AlertDialog enrollmentDialog;
+    private AlertDialog discoveryRouteDialog;
     private EditText enrollmentHostField;
     private EditText enrollmentPortField;
-    private EditText enrollmentBearerField;
     private EditText enrollmentCertificateField;
     private TextView enrollmentImportStatus;
     private boolean awaitingEnrollmentFile;
-    private AlertDialog discoveryRouteDialog;
     private final WeakHashMap<SurfaceTexture, Boolean> ownedTextures = new WeakHashMap<>();
     private final Map<String, TextView> tileStatus = new HashMap<>();
     private final Map<String, FrameLayout> feedTiles = new HashMap<>();
@@ -100,6 +100,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
     private SurfaceDecoder.Target target;
     private ViewerSession session;
     private ProductConnection config;
+    private ViewerCredentialVault credentialVault;
     private String selected = "ui";
     private boolean resumed;
     private int frameWidth;
@@ -153,6 +154,15 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
                                           oldLeft, oldTop, oldRight, oldBottom) -> applyPaneLayout());
         refreshFeedTiles();
         setContentView(screen);
+        credentialVault = new ViewerCredentialVault(this);
+        try {
+            ViewerCredentialVault.Record saved = credentialVault.load();
+            if (saved != null) config = new ProductConnection(saved.host, saved.port, saved.credential,
+                    saved.certificatePem);
+        } catch (Exception unavailable) {
+            // Do not log enrollment data or secrets. Re-pairing remains explicit in Settings.
+            status.setText("Saved viewer authorization unavailable");
+        }
     }
 
     private View addIconButton(LinearLayout controls, int icon, String description, Runnable action) {
@@ -369,8 +379,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
 
     @Override protected void onPause() {
         resumed = false;
-        // ACTION_OPEN_DOCUMENT temporarily backgrounds this Activity; keep the
-        // explicit enrollment draft alive until the picker returns.
+        // ACTION_OPEN_DOCUMENT temporarily backgrounds this Activity.
         if (!awaitingEnrollmentFile) dismissEnrollment();
         detachVideo();
         super.onPause();
@@ -389,7 +398,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         dismissEnrollment();
         discoveryLifecycle.close();
         discoveryWorker.shutdownNow();
-        enrollmentImportWorker.shutdownNow();
+        pairingWorker.shutdownNow();
         super.onDestroy();
     }
 
@@ -713,19 +722,20 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         host.setText(stored.getString("host", ""));
         EditText port = field(fields, "HTTPS port", InputType.TYPE_CLASS_NUMBER);
         port.setText(stored.getString("port", "8769"));
-        EditText bearer = field(fields, "LAN sender credential",
-                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        EditText pin = field(fields, "One-time PIN (XXXX-XXXX)",
+                InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        pin.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(9)});
         EditText certificate = field(fields, "Sender certificate (PEM)",
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         enrollmentHostField = host;
         enrollmentPortField = port;
-        enrollmentBearerField = bearer;
         enrollmentCertificateField = certificate;
+        if (config != null) certificate.setText(config.certificatePem);
         Button importEnrollment = new Button(this);
-        importEnrollment.setText("Import enrollment file");
+        importEnrollment.setText("Import local enrollment file");
         fields.addView(importEnrollment, new LinearLayout.LayoutParams(-1, -2));
         enrollmentImportStatus = new TextView(this);
-        enrollmentImportStatus.setTextColor(Color.rgb(163, 175, 190));
+        enrollmentImportStatus.setText("Select viewer-enrollment.json from this device. It contains no PIN or viewer credential.");
         fields.addView(enrollmentImportStatus, new LinearLayout.LayoutParams(-1, -2));
         TextView discoveryStatus = new TextView(this);
         discoveryStatus.setText("Discovery only suggests a private address; it does not enroll or authenticate.");
@@ -737,8 +747,8 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         useSuggestion.setText("Use suggested address");
         useSuggestion.setVisibility(View.GONE);
         fields.addView(useSuggestion, new LinearLayout.LayoutParams(-1, -2));
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Enroll sender")
-                .setView(scroll).setNegativeButton("Cancel", null).setPositiveButton("Connect", null).create();
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Pair with sender")
+                .setView(scroll).setNegativeButton("Cancel", null).setPositiveButton("Pair and connect", null).create();
         enrollmentDialog = dialog;
         dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         dialog.setOnDismissListener(ignored -> {
@@ -785,17 +795,64 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
             String address = host.getText().toString().trim();
             String portText = port.getText().toString().trim();
+            String pem = certificate.getText().toString().trim();
+            final String normalizedPin;
+            final java.security.KeyStore trust;
             try {
-                config = new ProductConnection(address, portText, bearer.getText().toString().trim(),
-                        certificate.getText().toString().trim());
-                stored.edit().putString("host", address).putString("port", portText).apply();
-                bearer.setText("");
-                certificate.setText("");
-                detachVideo();
-                dialog.dismiss();
-                reconcile();
+                normalizedPin = LanPairingClient.normalizePin(pin.getText().toString().trim());
+                // Validate address and enrolled TLS trust before sending the one-time code.
+                ProductConnection.endpoint(address, portText);
+                trust = ProductConnection.trustStore(pem);
             } catch (Exception rejected) {
-                certificate.setError("Check the private address, credential and certificate");
+                pin.setError(rejected.getMessage() != null && rejected.getMessage().contains("PIN")
+                        ? rejected.getMessage() : null);
+                certificate.setError("Check the private address and enrolled sender certificate");
+                return;
+            }
+            pin.setText("");
+            dialog.setCancelable(false);
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
+            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(false);
+            discoveryStatus.setText("Pairing over verified HTTPS…");
+            try {
+                pairingWorker.execute(() -> {
+                    ProductConnection enrolled = null;
+                    String error = null;
+                    try {
+                        LanPairingClient.Result paired = new LanPairingClient(
+                                ProductConnection.pairingEndpoint(address, portText), trust)
+                                .pair(normalizedPin);
+                        credentialVault.save(address, portText, pem, paired.deviceId, paired.credential);
+                        enrolled = new ProductConnection(address, portText, paired.credential, pem);
+                    } catch (LanPairingClient.PairingRejectedException rejected) {
+                        error = rejected.status == 401 ? "PIN expired, already used, or rejected" :
+                                "Sender rejected pairing";
+                    } catch (Exception rejected) {
+                        error = "Pairing failed; verify the sender address and enrolled certificate";
+                    }
+                    final ProductConnection result = enrolled;
+                    final String failure = error;
+                    main.post(() -> {
+                        if (destroyed) return;
+                        if (result != null) {
+                            config = result;
+                            stored.edit().putString("host", address).putString("port", portText).apply();
+                            detachVideo();
+                            dialog.dismiss();
+                            reconcile();
+                        } else if (!destroyed) {
+                            dialog.setCancelable(true);
+                            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true);
+                            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(true);
+                            discoveryStatus.setText(failure == null ? "Pairing failed" : failure);
+                        }
+                    });
+                });
+            } catch (RejectedExecutionException busy) {
+                dialog.setCancelable(true);
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true);
+                dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(true);
+                discoveryStatus.setText("Pairing is busy; try again");
             }
         });
     }
@@ -811,7 +868,6 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         if (enrollment != null) enrollment.dismiss();
         enrollmentHostField = null;
         enrollmentPortField = null;
-        enrollmentBearerField = null;
         enrollmentCertificateField = null;
         enrollmentImportStatus = null;
     }
@@ -819,22 +875,18 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
     private void openEnrollmentFilePicker() {
         Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         picker.addCategory(Intent.CATEGORY_OPENABLE);
-        picker.setType("*/*");
+        picker.setType("application/json");
         picker.putExtra(Intent.EXTRA_LOCAL_ONLY, true);
         if (picker.resolveActivity(getPackageManager()) == null) {
-            if (enrollmentImportStatus != null) {
-                enrollmentImportStatus.setText("File picker unavailable. You can enter the sender details manually.");
-            }
+            if (enrollmentImportStatus != null) enrollmentImportStatus.setText("File picker unavailable; enter the enrolled address and certificate manually.");
             return;
         }
+        awaitingEnrollmentFile = true;
         try {
-            awaitingEnrollmentFile = true;
             startActivityForResult(picker, REQUEST_ENROLLMENT_FILE);
         } catch (ActivityNotFoundException unavailable) {
             awaitingEnrollmentFile = false;
-            if (enrollmentImportStatus != null) {
-                enrollmentImportStatus.setText("File picker unavailable. You can enter the sender details manually.");
-            }
+            if (enrollmentImportStatus != null) enrollmentImportStatus.setText("File picker unavailable; enter the enrolled address and certificate manually.");
         }
     }
 
@@ -842,71 +894,57 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode != REQUEST_ENROLLMENT_FILE) return;
         awaitingEnrollmentFile = false;
-        if (resultCode != RESULT_OK || data == null) return;
+        if (resultCode != RESULT_OK || data == null || enrollmentDialog == null) return;
         Uri uri = data.getData();
-        if (uri == null || enrollmentDialog == null) return;
-        if (!isLocalDocument(uri)) {
-            if (enrollmentImportStatus != null) {
-                enrollmentImportStatus.setText("Choose a file stored on this device. Manual entry is also available.");
-            }
+        if (uri == null || !isLocalEnrollmentDocument(uri)) {
+            if (enrollmentImportStatus != null) enrollmentImportStatus.setText("Choose a local file from supported device storage.");
             return;
         }
         final AlertDialog owner = enrollmentDialog;
         try {
-            enrollmentImportWorker.execute(() -> {
+            pairingWorker.execute(() -> {
                 ViewerEnrollmentFile.Imported imported = null;
-                String error = null;
-                byte[] contents = null;
+                byte[] content = null;
                 try (InputStream input = getContentResolver().openInputStream(uri)) {
-                    if (input == null) throw new IOException("empty document");
-                    contents = readEnrollmentBytes(input);
-                    imported = ViewerEnrollmentFile.parse(contents);
+                    if (input == null) throw new IOException("document unavailable");
+                    content = readEnrollmentBytes(input);
+                    imported = ViewerEnrollmentFile.parse(content);
                 } catch (Exception rejected) {
-                    // Do not include provider exceptions, file content, or credentials in UI/log output.
-                    error = "Enrollment file is invalid or could not be read.";
+                    // Provider exception text and document contents may include private enrollment data.
                 } finally {
-                    if (contents != null) java.util.Arrays.fill(contents, (byte) 0);
+                    if (content != null) Arrays.fill(content, (byte) 0);
                 }
                 final ViewerEnrollmentFile.Imported result = imported;
-                final String failure = error;
-                runOnUiThread(() -> {
+                main.post(() -> {
                     if (destroyed || enrollmentDialog != owner || !owner.isShowing()) return;
-                    if (failure != null || result == null) {
-                        if (enrollmentImportStatus != null) enrollmentImportStatus.setText(failure);
+                    if (result == null) {
+                        enrollmentImportStatus.setText("Enrollment file is invalid or could not be read.");
                         return;
                     }
                     enrollmentHostField.setText(result.host);
                     enrollmentPortField.setText(Integer.toString(result.port));
-                    enrollmentBearerField.setText(result.credential);
-                    enrollmentCertificateField.setText(result.certificatePem.trim());
-                    enrollmentImportStatus.setText("Loaded for review. Tap Connect to verify and use this sender.");
+                    enrollmentCertificateField.setText(result.certificatePem);
+                    enrollmentImportStatus.setText("Loaded for review. Enter the current MICI PIN and tap Pair and connect.");
                 });
             });
         } catch (RejectedExecutionException busy) {
-            if (enrollmentImportStatus != null) {
-                enrollmentImportStatus.setText("An enrollment file is already being checked. Try again shortly.");
-            }
+            if (enrollmentImportStatus != null) enrollmentImportStatus.setText("Enrollment check is busy; try again shortly.");
         }
+    }
+
+    private boolean isLocalEnrollmentDocument(Uri uri) {
+        return "content".equals(uri.getScheme()) && LOCAL_DOCUMENT_PROVIDERS.contains(uri.getAuthority());
     }
 
     private static byte[] readEnrollmentBytes(InputStream input) throws IOException {
         ByteArrayOutputStream output = new ByteArrayOutputStream();
-        byte[] buffer = new byte[4096];
-        int total = 0;
+        byte[] buffer = new byte[2048];
         int count;
         while ((count = input.read(buffer)) != -1) {
-            total += count;
-            if (total > ViewerEnrollmentFile.MAX_BYTES) throw new IOException("document too large");
+            if (output.size() + count > ViewerEnrollmentFile.MAX_BYTES) throw new IOException("document too large");
             output.write(buffer, 0, count);
         }
         return output.toByteArray();
-    }
-
-    private boolean isLocalDocument(Uri uri) {
-        if (!"content".equals(uri.getScheme()) || !DocumentsContract.isDocumentUri(this, uri)) return false;
-        String authority = uri.getAuthority();
-        for (String local : LOCAL_DOCUMENT_AUTHORITIES) if (local.equals(authority)) return true;
-        return false;
     }
 
     private void chooseDiscoveryRoute(List<Discovery.NetworkRoute> routes, TextView status,

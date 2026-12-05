@@ -1495,7 +1495,7 @@ class SenderInstaller:
                         != (evidence["service_uid"], evidence["service_gid"])):
                 raise InstallError("LAN certificate/key file has unsafe owner or mode")
         # Use the exact runtime parser; this validates schema, private IPv4 scope,
-        # bearer length, interface and certificate presence without opening a listener.
+        # interface and certificate presence without opening a listener.
         try:
             from zoompilot.lan_supervisor import LANEnrollment
             LANEnrollment.load(self.fs.path / DEST / PRIVATE / LAN_CONFIG,

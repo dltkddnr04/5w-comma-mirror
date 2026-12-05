@@ -27,9 +27,12 @@ It accepts only the smoke package and removes the installation and guest
 fixture files on exit. The default run returns `ANDROID_PRODUCT_UI_PASS`,
 `ANDROID_PRODUCT_UI_THREE_FEEDS_PASS`, and `INSTRUMENTATION_CODE: -1`.
 
-The default checks cover first launch, disabled Driver, local enrollment
-rejection, untrusted peer and invalid credential, authenticated decoded pixels,
-the stale cover, reconnect, and switching UI → Wide → Narrow → UI. Each feed is
+The default checks cover first launch, disabled Driver, malformed one-time PIN,
+untrusted sender certificate, wrong PIN, authenticated pairing and decoded
+pixels, the stale cover, reconnect, and switching UI → Wide → Narrow → UI. The
+isolated sender enables media and issues its PIN only through the owner-local
+MICI socket; the synthetic PIN stays in the private temporary fixture and is
+never printed. Each feed is
 an independently generated synthetic H.264 color (UI red, Wide green, Narrow
 blue); the fixture publishes both primary and secondary quality profiles for
 each feed so thumbnail sessions exercise their actual broker route.

@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -328,10 +327,19 @@ func main() {
 	}
 	broker := webrtcmirror.NewBroker()
 	server := webrtcmirror.NewServer(broker)
+	pairing := webrtcmirror.NewPairingManager()
+	var devices *webrtcmirror.DeviceRegistry
 	var lan *webrtcmirror.LANSignaling
 	var lanDiscovery *webrtcmirror.LANDiscovery
 	var lanInterface, lanBindAddress string
 	if *lanConfigPath != "" {
+		if *miciSocketPath == "" {
+			log.Fatal("LAN pairing requires the owner-local Mici control socket")
+		}
+		devices, err = webrtcmirror.OpenDeviceRegistry(filepath.Join(filepath.Dir(*miciSocketPath), "mici.devices"))
+		if err != nil {
+			log.Fatal("device registry unavailable: ", err)
+		}
 		configBytes, readErr := os.ReadFile(*lanConfigPath)
 		if readErr != nil || len(configBytes) > 16*1024 {
 			log.Fatal("LAN config is unreadable or exceeds 16 KiB")
@@ -342,20 +350,22 @@ func main() {
 			Interface     string `json:"interface"`
 			Certificate   string `json:"certificate"`
 			PrivateKey    string `json:"private_key"`
-			Token         string `json:"token"`
 			BrowserViewer bool   `json:"browser_viewer"`
 		}
-		if json.Unmarshal(configBytes, &config) != nil || config.Token == "" {
+		decoder := json.NewDecoder(strings.NewReader(string(configBytes)))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&config) != nil || config.Bind == "" || config.Scope == "" || config.Interface == "" {
 			log.Fatal("invalid LAN config")
 		}
 		bind, bindErr := netip.ParseAddrPort(config.Bind)
 		scope, scopeErr := netip.ParsePrefix(config.Scope)
 		cert, certErr := tls.LoadX509KeyPair(config.Certificate, config.PrivateKey)
-		if bindErr != nil || scopeErr != nil || certErr != nil || len(config.Token) != 32 {
-			log.Fatal("LAN config requires valid bind, private scope, certificate, and exactly 32-byte token")
+		if bindErr != nil || scopeErr != nil || certErr != nil {
+			log.Fatal("LAN config requires a valid private bind, scope, certificate, and key")
 		}
 		lan, err = webrtcmirror.NewLANSignalingWithServer(broker, server, webrtcmirror.LANSignalingConfig{
-			Bind: bind, Scope: scope, Interface: config.Interface, Certificate: cert, TokenDigest: sha256.Sum256([]byte(config.Token)), BrowserViewer: config.BrowserViewer,
+			Bind: bind, Scope: scope, Interface: config.Interface, Certificate: cert,
+			Devices: devices, Pairing: pairing, BrowserViewer: config.BrowserViewer,
 		})
 		if err != nil {
 			log.Fatal(err)
@@ -384,6 +394,8 @@ func main() {
 		}
 	}
 	admission := newMediaAdmission(server, state, initialMediaEnabled, mediaStatePath)
+	admission.devices = devices
+	admission.pairing = pairing
 	publisher := &cmipPublisher{broker: broker, state: state, performance: performance, admission: admission}
 	var mici *miciControlServer
 	if *miciSocketPath != "" {

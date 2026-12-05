@@ -56,25 +56,27 @@ public final class ProductUiInstrumentation extends Instrumentation {
 
             phase = "malformed enrollment";
             openEnrollment();
-            enroll(fixture, fixture.getString("cert"), "invalid");
+            enroll(fixture, fixture.getString("cert"), "123");
             onMain(() -> {
-                require(input("Sender certificate (PEM)").getError() != null);
+                require(input("One-time PIN (XXXX-XXXX)").getError() != null);
                 require(field("textureView") == null);
                 return null;
             });
 
             phase = "untrusted certificate";
-            enroll(fixture, fixture.getString("unrelated_cert"), fixture.getString("token"));
-            await(() -> "Certificate rejected".equals(state()) && covered() && !decodedPixels(), 12000);
+            enroll(fixture, fixture.getString("unrelated_cert"), fixture.getString("pairing_pin"));
+            await(() -> dialogContains("Pairing failed; verify the sender address and enrolled certificate")
+                    && field("config") == null && !decodedPixels(), 12000);
 
-            phase = "wrong credential";
+            phase = "wrong one-time PIN";
+            closeEnrollment();
             openEnrollment();
-            enroll(fixture, fixture.getString("cert"), fixture.getString("wrong_token"));
-            await(() -> "Credential rejected".equals(state()) && covered() && !decodedPixels(), 12000);
+            enroll(fixture, fixture.getString("cert"), fixture.getString("wrong_pairing_pin"));
+            await(() -> dialogContains("PIN expired, already used, or rejected")
+                    && field("config") == null && !decodedPixels(), 12000);
 
             phase = "authenticated playback";
-            openEnrollment();
-            enroll(fixture, fixture.getString("cert"), fixture.getString("token"));
+            enrollInOpenDialog(fixture, fixture.getString("cert"), fixture.getString("pairing_pin"));
             await(this::showingDecodedVideo, 18000);
             onMain(() -> { dumpDiagnostics("ui-live"); return null; });
 
@@ -472,20 +474,51 @@ public final class ProductUiInstrumentation extends Instrumentation {
             require(activityLabel("Connection").performClick());
             return null;
         });
-        await(() -> dialogLabel("Connect") != null, 3000);
+        await(() -> dialogLabel("Pair and connect") != null, 3000);
     }
 
-    private void enroll(JSONObject fixture, String certificate, String bearer) throws Exception {
+    private void closeEnrollment() throws Exception {
+        onMain(() -> {
+            View cancel = dialogLabel("Cancel");
+            require(cancel != null && cancel.performClick());
+            return null;
+        });
+        await(() -> dialogLabel("Pair and connect") == null, 3000);
+    }
+
+    private void enroll(JSONObject fixture, String certificate, String pin) throws Exception {
+        enrollInOpenDialog(fixture, certificate, pin);
+    }
+
+    private void enrollInOpenDialog(JSONObject fixture, String certificate, String pin) throws Exception {
         URI endpoint = new URI(fixture.getString("endpoint"));
         String pem = "-----BEGIN CERTIFICATE-----\n" + certificate + "\n-----END CERTIFICATE-----";
         onMain(() -> {
             input("Sender IPv4").setText(endpoint.getHost());
             input("HTTPS port").setText(Integer.toString(endpoint.getPort()));
-            input("LAN sender credential").setText(bearer);
+            input("One-time PIN (XXXX-XXXX)").setText(pin);
             input("Sender certificate (PEM)").setText(pem);
-            require(dialogLabel("Connect").performClick());
+            require(dialogLabel("Pair and connect").performClick());
             return null;
         });
+    }
+
+    private boolean dialogContains(String expected) throws Exception {
+        View root = dialogRoot();
+        return root != null && containsText(root, expected);
+    }
+
+    private static boolean containsText(View root, String expected) {
+        if (root instanceof TextView) {
+            CharSequence text = ((TextView) root).getText();
+            if (text != null && expected.contentEquals(text)) return true;
+        }
+        if (root instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) root;
+            for (int i = 0; i < group.getChildCount(); i++)
+                if (containsText(group.getChildAt(i), expected)) return true;
+        }
+        return false;
     }
 
     private TextView activityLabel(String label) {

@@ -16,7 +16,8 @@ viewer="$repo/android/webrtc-product/java/com/nemesis/viewer"
 native="$repo/android/native-receiver/java/com/nemesis/viewer/diagnostic"
 javac --release 8 -classpath "$platform" -d "$stage/classes" \
     "$probe/java/com/nemesis/viewer/diagnostic/"*.java "$native/DiagnosticPeer.java" \
-    "$native/NativeReceiver.java" "$viewer/ViewerSession.java" "$viewer/LanOfferClient.java"
+    "$native/NativeReceiver.java" "$viewer/ViewerSession.java" "$viewer/LanOfferClient.java" \
+    "$viewer/LanPairingClient.java"
 jar cf "$stage/classes.jar" -C "$stage/classes" .
 "$tools/d8" --min-api 19 --lib "$platform" --output "$stage/zip" "$stage/classes.jar"
 flags=()

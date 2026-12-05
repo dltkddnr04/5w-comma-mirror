@@ -8,7 +8,6 @@ import json
 import os
 from pathlib import Path
 import re
-import secrets
 import shutil
 import socket
 import ssl
@@ -23,7 +22,7 @@ from comma.media_contract import PRIMARY
 from comma.media_ipc_v3 import EncodedEnvelope
 
 PACKAGE = "io.github.dltkddnr04.commamirror.receiversurfacesmoke"
-RESULT = "ANDROID_LAN_SURFACE_PASS TLS_REJECT BEARER_REJECT RENDER STALE RECONNECT"
+RESULT = "ANDROID_LAN_SURFACE_PASS TLS_REJECT PIN_REJECT AUTH_REJECT RENDER STALE RECONNECT"
 PORT = 8769
 CONFIG = bytes.fromhex("000000016742c00adc47b011000003000100000300280f1227800000000168ce0f2c80")
 IDR = bytes.fromhex("00000165888404bc98a00038a327e1fff87a28000afa793aebaebaebaebc")
@@ -47,9 +46,14 @@ def certificate(stage, name, host):
     pem = stage / f"{name}.pem"
     key = stage / f"{name}.key"
     command(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-             "-subj", f"/CN={name}", "-addext", f"subjectAltName=IP:{host}",
+             "-subj", f"/CN={name}", "-addext", "basicConstraints=critical,CA:TRUE",
+             "-addext", f"subjectAltName=IP:{host}",
              "-keyout", str(key), "-out", str(pem)])
-    command(["openssl", "verify", "-CAfile", str(pem), "-verify_ip", host, str(pem)])
+    command(["openssl", "verify", "-CAfile", str(pem), str(pem)])
+    text = command(["openssl", "x509", "-in", str(pem), "-noout", "-text"]).decode("ascii", "strict")
+    san = re.search(r"X509v3 Subject Alternative Name:\s*\n\s*([^\n]+)", text)
+    if san is None or san.group(1).strip() != f"IP Address:{host}":
+        raise ValueError("Synthetic certificate does not carry the expected IP subjectAltName")
     key.chmod(0o600)
     return pem, key, ssl.PEM_cert_to_DER_cert(pem.read_text())
 
@@ -61,9 +65,6 @@ def prepare(stage, args, scope, runtime_dir=None):
                                   "-verify_ip", args.host, str(pem)], capture_output=True, timeout=5)
     if wrong_trust.returncode == 0:
         raise ValueError("Unrelated certificate unexpectedly validated")
-    raw_token = secrets.token_urlsafe(24).encode("ascii")
-    good = base64.urlsafe_b64encode(raw_token).rstrip(b"=").decode("ascii")
-    bad = base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode("ascii")
     bind = f"{args.host}:{PORT}"
     lan = stage / "lan.json"
     runtime = stage if runtime_dir is None else Path(runtime_dir)
@@ -71,12 +72,12 @@ def prepare(stage, args, scope, runtime_dir=None):
     with os.fdopen(descriptor, "w") as output:
         json.dump({"bind": bind, "scope": str(scope), "interface": args.interface,
                    "certificate": str(runtime / pem.name), "private_key": str(runtime / key.name),
-                   "token": raw_token.decode("ascii")}, output)
-    if len(raw_token) != 32 or len(good) != 43 or good == bad or enrolled == unrelated:
+                   "browser_viewer": False}, output)
+    if enrolled == unrelated:
         raise ValueError("Invalid synthetic credentials")
     return lan, json.dumps({
-        "endpoint": f"https://{bind}/v1/offer", "local": args.guest,
-        "token": good, "wrong_token": bad,
+        "endpoint": f"https://{bind}/v1/offer", "pairing_endpoint": f"https://{bind}/v1/pair",
+        "local": args.guest,
         "cert": base64.b64encode(enrolled).decode("ascii"),
         "unrelated_cert": base64.b64encode(unrelated).decode("ascii"),
     }).encode("ascii")

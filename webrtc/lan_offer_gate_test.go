@@ -1,34 +1,53 @@
 package webrtcmirror
 
 import (
-	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
+
+func testLANDevices(t *testing.T) (*DeviceRegistry, *PairingManager, string) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	registry, err := OpenDeviceRegistry(filepath.Join(dir, "devices.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, credential, err := registry.Pair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return registry, NewPairingManager(), credential
+}
 
 func TestLANOfferGateBoundaries(t *testing.T) {
 	bind := netip.MustParseAddrPort("192.0.2.3:8767")
 	scope := netip.MustParsePrefix("192.0.2.0/24")
-	token := []byte(strings.Repeat("a", 32))
-	digest := sha256.Sum256(token)
+	registry, pairing, credential := testLANDevices(t)
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "" {
 			t.Fatal("credentials forwarded into signaling handler")
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
-	if _, err := NewLANOfferGate(bind, scope, digest, h, func() {}); err == nil {
+	if _, err := NewLANOfferGate(bind, scope, registry, pairing, h, func() {}); err == nil {
 		t.Fatal("non-private bind was accepted")
 	}
 	bind = netip.MustParseAddrPort("192.168.200.3:8767")
 	scope = netip.MustParsePrefix("192.168.200.0/24")
 	closeCount := 0
-	gate, err := NewLANOfferGate(bind, scope, digest, h, func() { closeCount++ })
+	gate, err := NewLANOfferGate(bind, scope, registry, pairing, h, func() { closeCount++ })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,7 +55,7 @@ func TestLANOfferGateBoundaries(t *testing.T) {
 	makeReq := func(body string) *http.Request {
 		r := httptest.NewRequest(http.MethodPost, "https://"+bind.String()+"/v1/offer", strings.NewReader(body))
 		r.RemoteAddr = "192.168.200.5:37640"
-		r.Header.Set("Authorization", "Bearer "+base64.RawURLEncoding.EncodeToString(token))
+		r.Header.Set("Authorization", "Bearer "+credential)
 		r.Header.Set("Origin", "https://"+bind.String())
 		r.Header.Set("Content-Type", "application/json")
 		r.TLS = &tls.ConnectionState{Version: tls.VersionTLS12, HandshakeComplete: true}
@@ -86,7 +105,145 @@ func TestLANOfferGateBoundaries(t *testing.T) {
 	if closeCount != 1 {
 		t.Fatalf("closed peers %d times", closeCount)
 	}
-	run(makeReq(offer), http.StatusUnauthorized)
+	run(makeReq(offer), http.StatusServiceUnavailable)
+}
+
+func TestLANGateShutdownDrainsAuthorizedSignalingAndRejectsNewPairing(t *testing.T) {
+	registry := newTestDeviceRegistry(t)
+	device, credential, err := registry.Pair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(entered)
+		<-release
+		w.WriteHeader(http.StatusNoContent)
+	})
+	bind := netip.MustParseAddrPort("192.168.200.3:8769")
+	gate, err := NewLANOfferGate(bind, netip.MustParsePrefix("192.168.200.0/24"), registry,
+		NewPairingManager(), handler, func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeRequest := func(path, body string) *http.Request {
+		r := httptest.NewRequest(http.MethodPost, "https://"+bind.String()+path, strings.NewReader(body))
+		r.RemoteAddr = "192.168.200.5:44000"
+		r.Header.Set("Origin", "https://"+bind.String())
+		r.Header.Set("Content-Type", "application/json")
+		r.TLS = &tls.ConnectionState{Version: tls.VersionTLS12, HandshakeComplete: true}
+		if path == "/v1/offer" {
+			r.Header.Set("Authorization", "Bearer "+credential)
+		}
+		return r
+	}
+	response := httptest.NewRecorder()
+	serveDone := make(chan struct{})
+	go func() {
+		gate.ServeHTTP(response, makeRequest("/v1/offer",
+			`{"offer":{"type":"offer","sdp":"fixture"},"feeds":[{"id":"ui","profile":"primary"}]}`))
+		close(serveDone)
+	}()
+	<-entered
+	revokeDone := make(chan struct{})
+	go func() { gate.Revoke(); close(revokeDone) }()
+	select {
+	case <-revokeDone:
+		t.Fatal("listener revoke returned while an authorized offer was still establishing")
+	case <-time.After(25 * time.Millisecond):
+	}
+	close(release)
+	<-serveDone
+	<-revokeDone
+	if response.Code != http.StatusNoContent {
+		t.Fatalf("in-flight offer status %d", response.Code)
+	}
+	pair := makeRequest("/v1/pair", `{"schema":1,"pin":"12345678"}`)
+	denied := httptest.NewRecorder()
+	gate.ServeHTTP(denied, pair)
+	if denied.Code != http.StatusServiceUnavailable {
+		t.Fatalf("pairing after listener revoke returned %d", denied.Code)
+	}
+	if !validDeviceID(device.ID) {
+		t.Fatal("fixture device id invalid")
+	}
+}
+
+func TestLANPairingThenPerDeviceOfferAndRevocation(t *testing.T) {
+	registry := newTestDeviceRegistry(t)
+	pairing := NewPairingManager()
+	code, _, err := pairing.Issue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bind := netip.MustParseAddrPort("192.168.200.3:8769")
+	scope := netip.MustParsePrefix("192.168.200.0/24")
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			t.Fatal("credential leaked to peer handler")
+		}
+		if id := LANDeviceID(r.Context()); !validDeviceID(id) {
+			t.Fatalf("missing authenticated device context: %q", id)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	gate, err := NewLANOfferGate(bind, scope, registry, pairing, handler, func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := func(path, method, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "https://"+bind.String()+path, strings.NewReader(body))
+		r.RemoteAddr = "192.168.200.5:43000"
+		r.Header.Set("Origin", "https://"+bind.String())
+		r.Header.Set("Content-Type", "application/json")
+		r.TLS = &tls.ConnectionState{Version: tls.VersionTLS12, HandshakeComplete: true}
+		w := httptest.NewRecorder()
+		gate.ServeHTTP(w, r)
+		return w
+	}
+	wrong := request("/v1/pair", http.MethodPost, `{"schema":1,"pin":"00000000"}`)
+	if wrong.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong PIN status %d", wrong.Code)
+	}
+	paired := request("/v1/pair", http.MethodPost, `{"schema":1,"pin":"`+code+`"}`)
+	if paired.Code != http.StatusOK || paired.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("pair response %d: %s", paired.Code, paired.Body.String())
+	}
+	var result pairResponse
+	if err := json.Unmarshal(paired.Body.Bytes(), &result); err != nil || !validDeviceID(result.DeviceID) || !validBearer(result.Credential) {
+		t.Fatalf("invalid pairing result: %#v %v", result, err)
+	}
+	offer := `{"offer":{"type":"offer","sdp":"fixture"},"feeds":[{"id":"ui","profile":"primary"}]}`
+	r := httptest.NewRequest(http.MethodPost, "https://"+bind.String()+"/v1/offer", strings.NewReader(offer))
+	r.RemoteAddr = "192.168.200.5:43000"
+	r.Header.Set("Origin", "https://"+bind.String())
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Authorization", "Bearer "+result.Credential)
+	r.TLS = &tls.ConnectionState{Version: tls.VersionTLS12, HandshakeComplete: true}
+	w := httptest.NewRecorder()
+	gate.ServeHTTP(w, r)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("paired offer status %d: %s", w.Code, w.Body.String())
+	}
+	if _, err := registry.Revoke(result.DeviceID); err != nil {
+		t.Fatal(err)
+	}
+	r = httptest.NewRequest(http.MethodPost, "https://"+bind.String()+"/v1/offer", strings.NewReader(offer))
+	r.RemoteAddr = "192.168.200.5:43000"
+	r.Header.Set("Origin", "https://"+bind.String())
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Authorization", "Bearer "+result.Credential)
+	r.TLS = &tls.ConnectionState{Version: tls.VersionTLS12, HandshakeComplete: true}
+	w = httptest.NewRecorder()
+	gate.ServeHTTP(w, r)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked offer status %d", w.Code)
+	}
+}
+
+func validBearer(value string) bool {
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(value)
+	return err == nil && len(raw) == 32 && base64.RawURLEncoding.EncodeToString(raw) == value
 }
 
 func TestLANPeerClosePreservesSharedCaptureBroker(t *testing.T) {
@@ -113,10 +270,11 @@ func TestLANSignalingRejectsMissingCertificate(t *testing.T) {
 	broker := NewBroker()
 	defer broker.Close()
 	cfg := LANSignalingConfig{
-		Bind:        netip.MustParseAddrPort("192.168.200.3:8767"),
-		Scope:       netip.MustParsePrefix("192.168.200.0/24"),
-		Interface:   "fixture",
-		TokenDigest: sha256.Sum256([]byte("test only")),
+		Bind:      netip.MustParseAddrPort("192.168.200.3:8767"),
+		Scope:     netip.MustParsePrefix("192.168.200.0/24"),
+		Interface: "fixture",
+		Devices:   func() *DeviceRegistry { registry, _, _ := testLANDevices(t); return registry }(),
+		Pairing:   NewPairingManager(),
 	}
 	if _, err := NewLANSignaling(broker, cfg); err == nil || !strings.Contains(err.Error(), "certificate") {
 		t.Fatalf("missing TLS certificate was not rejected: %v", err)
@@ -126,7 +284,8 @@ func TestLANSignalingRejectsMissingCertificate(t *testing.T) {
 func TestOptInLANViewerExposesOnlyHardenedStaticAssets(t *testing.T) {
 	bind := netip.MustParseAddrPort("192.168.200.3:8769")
 	scope := netip.MustParsePrefix("192.168.200.0/24")
-	gate, err := NewLANOfferGate(bind, scope, sha256.Sum256([]byte("fixture only")),
+	registry, pairing, _ := testLANDevices(t)
+	gate, err := NewLANOfferGate(bind, scope, registry, pairing,
 		http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 			t.Fatal("static request reached signaling handler")
 		}), func() {})

@@ -99,7 +99,9 @@ echo LAN_BROWSER_REAPER_RETURNED'''
         self.assertIn('for pid in "$browser_test_pid" "$fixture_pid" "$sender_pid" "$browser_ns_pid"', smoke)
         self.assertIn("as_user_background() {", process_helpers)
         self.assertIn('exec setpriv --reuid="$uid" --regid="$gid"', process_helpers)
-        self.assertIn("as_user_background \"$uid\" \"$gid\" \"$user_home\" ./sender --lan-config lan.json &", smoke)
+        sender_command = ('as_user_background "$uid" "$gid" "$user_home" ./sender \\\n'
+                          '    --lan-config lan.json --mici-socket "$stage/private/mici.sock" &')
+        self.assertIn(sender_command, smoke)
         self.assertIn("lan_session_exec unshare --net sleep 200 &", smoke)
         self.assertIn("as_browser_background untrusted", smoke)
         self.assertIn("as_browser_background trusted", smoke)

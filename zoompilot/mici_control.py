@@ -24,7 +24,8 @@ POLL_INTERVAL_SECONDS = 1.0
 _RESPONSE_KEYS = {
     "schema", "ok", "enabled", "service_ready", "publisher_connected",
     "active_viewers", "interface", "bind_address", "receive_fps",
-    "last_frame_age_ms", "last_error",
+    "last_frame_age_ms", "last_error", "pairing_active", "devices",
+    "pair_code", "pair_expires_seconds",
 }
 
 
@@ -103,6 +104,24 @@ def _validate_response(value: object) -> dict:
         if item is not None and (not isinstance(item, str) or len(item) > 128
                                  or any(ord(char) < 32 for char in item)):
             raise ControlError("sender text field is invalid")
+    if type(value["pairing_active"]) is not bool:
+        raise ControlError("sender pairing state is invalid")
+    devices = value["devices"]
+    if not isinstance(devices, list) or len(devices) > 16:
+        raise ControlError("sender device list is invalid")
+    seen = set()
+    for device in devices:
+        if (not isinstance(device, dict) or set(device) != {"id", "created_at"}
+                or not isinstance(device["id"], str) or len(device["id"]) != 22
+                or not device["id"].isascii() or type(device["created_at"]) is not int
+                or device["created_at"] <= 0 or device["id"] in seen):
+            raise ControlError("sender device entry is invalid")
+        seen.add(device["id"])
+    code = value["pair_code"]
+    ttl = value["pair_expires_seconds"]
+    if (not isinstance(code, str) or (code and (len(code) != 8 or not code.isascii() or not code.isdigit()))
+            or type(ttl) is not int or not 0 <= ttl <= 120 or bool(code) != (ttl > 0)):
+        raise ControlError("sender pairing code is invalid")
     fps = value["receive_fps"]
     if fps is not None and (isinstance(fps, bool) or not isinstance(fps, (int, float))
                             or not math.isfinite(fps) or not 0 <= fps <= 120):
@@ -113,9 +132,10 @@ def _validate_response(value: object) -> dict:
     return value
 
 
-def _exchange(action: str, enabled: bool | None = None, *, path: str = SOCKET_PATH) -> dict:
+def _exchange(action: str, enabled: bool | None = None, device_id: str | None = None,
+              *, path: str = SOCKET_PATH) -> dict:
     deadline = time.monotonic() + IO_TIMEOUT_SECONDS
-    if action not in {"status", "set_enabled"}:
+    if action not in {"status", "set_enabled", "issue_pairing", "revoke_pairing", "revoke_device"}:
         raise ControlError("sender action is not supported")
     _validate_endpoint(path)
     request = {"schema": 1, "action": action}
@@ -123,6 +143,10 @@ def _exchange(action: str, enabled: bool | None = None, *, path: str = SOCKET_PA
         if type(enabled) is not bool:
             raise ControlError("media enable value must be boolean")
         request["enabled"] = enabled
+    elif action == "revoke_device":
+        if not isinstance(device_id, str) or len(device_id) != 22 or not device_id.isascii():
+            raise ControlError("device identifier is invalid")
+        request["device_id"] = device_id
     encoded = (json.dumps(request, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
     if len(encoded) > 256:
         raise ControlError("sender request exceeds its size limit")
@@ -153,6 +177,8 @@ class MiciControlClient:
         self._closed = False
         self._state: dict | None = None
         self._error: str | None = None
+        self._pair_code: str | None = None
+        self._pair_expires = 0.0
 
     @property
     def state(self) -> dict | None:
@@ -167,7 +193,21 @@ class MiciControlClient:
     @property
     def pending(self) -> bool:
         with self._lock:
-            return self._future_kind == "mutation"
+            return self._future_kind not in (None, "status")
+
+    @property
+    def pair_code(self) -> str | None:
+        with self._lock:
+            if self._pair_code is not None and self._clock() >= self._pair_expires:
+                self._pair_code = None
+            return self._pair_code
+
+    @property
+    def pair_expires_seconds(self) -> int:
+        with self._lock:
+            if self._pair_code is None:
+                return 0
+            return max(0, int(self._pair_expires - self._clock() + 0.999))
 
     @property
     def busy(self) -> bool:
@@ -193,15 +233,43 @@ class MiciControlClient:
             if (self._closed or self._future is not None or self._state is None
                     or self._state["ok"] is not True or self._state["service_ready"] is not True):
                 return False
-            self._future = self._executor.submit(_exchange, "set_enabled", enabled, path=self._path)
-            self._future_kind = "mutation"
-            self._next_poll = self._clock() + POLL_INTERVAL_SECONDS
-            return True
+            return self._submit_locked("set_enabled", enabled=enabled)
+
+    def issue_pairing(self) -> bool:
+        with self._lock:
+            self._collect_locked()
+            if (self._closed or self._future is not None or self._state is None
+                    or self._state["ok"] is not True or self._state["service_ready"] is not True):
+                return False
+            return self._submit_locked("issue_pairing")
+
+    def revoke_pairing(self) -> bool:
+        with self._lock:
+            self._collect_locked()
+            if self._closed or self._future is not None or self._state is None or self._state["ok"] is not True:
+                return False
+            self._pair_code = None
+            return self._submit_locked("revoke_pairing")
+
+    def revoke_device(self, device_id: str) -> bool:
+        with self._lock:
+            self._collect_locked()
+            if self._closed or self._future is not None or self._state is None or self._state["ok"] is not True:
+                return False
+            return self._submit_locked("revoke_device", device_id=device_id)
+
+    def _submit_locked(self, action: str, *, enabled=None, device_id=None) -> bool:
+        self._future = self._executor.submit(_exchange, action, enabled=enabled,
+                                             device_id=device_id, path=self._path)
+        self._future_kind = action
+        self._next_poll = self._clock() + POLL_INTERVAL_SECONDS
+        return True
 
     def _collect_locked(self) -> None:
         future = self._future
         if future is None or not future.done():
             return
+        action = self._future_kind
         self._future = None
         self._future_kind = None
         try:
@@ -209,8 +277,14 @@ class MiciControlClient:
         except Exception:
             self._error = "Sender unavailable"
             self._state = None
+            self._pair_code = None
             return
         self._state = state
+        if action == "issue_pairing" and state.get("pair_code"):
+            self._pair_code = state["pair_code"]
+            self._pair_expires = self._clock() + state["pair_expires_seconds"]
+        elif action == "revoke_pairing":
+            self._pair_code = None
         self._error = None if state["ok"] else "Sender rejected request"
 
     def close(self) -> None:
@@ -221,6 +295,7 @@ class MiciControlClient:
             future, self._future = self._future, None
             self._future_kind = None
             self._state = None
+            self._pair_code = None
         if future is not None:
             future.cancel()
         self._executor.shutdown(wait=False, cancel_futures=True)
