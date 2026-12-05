@@ -134,8 +134,10 @@ The panel communicates with the already-running sender through the same-user
 private `mici.sock`; it cannot start the service or change approval, boot, or
 encoder policy. It shows sender-reported applied state and measured receive
 metrics only (`--` when unavailable). It also issues and cancels one-time PINs
-and lists or revokes individually enrolled viewers. This preview grants only
-the supported viewing permission; Driver video and remote input are not granted.
+and lists, renames, or revokes individually enrolled viewers. New viewers start
+with UI-only access. The owner can explicitly allow them to view the Wide and
+Narrow feeds or return them to UI-only. Driver video and remote input are not
+granted.
 The command
 rechecks the target evidence and running AGNOS identity; repeating an install
 on the already-correct hook is a no-op:

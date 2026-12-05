@@ -389,6 +389,7 @@ class MiciControlTests(unittest.TestCase):
             panel._toggle_scope()
             self.assertEqual(len(dialogs), 2)
             self.assertIn("read-only", dialogs[1].title)
+            self.assertIn("Dash tablet", dialogs[1].title)
             self.assertEqual(len(panel._client.policies), 1)
             panel._select_device()
             dialogs[1].kwargs["confirm_callback"]()

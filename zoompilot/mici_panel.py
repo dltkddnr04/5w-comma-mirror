@@ -150,7 +150,7 @@ class CommaMirrorLayout(NavScroller):
       from openpilot.selfdrive.ui.mici.widgets.dialog import BigConfirmationDialog
       icon = gui_app.texture("icons_mici/setup/green_info.png", 64, 64)
       gui_app.push_widget(BigConfirmationDialog(
-        "Allow UI, Wide and Narrow read-only viewing",
+        f"Allow {device['label']} read-only access to UI, Wide and Narrow?",
         icon,
         confirm_callback=lambda: self._save_scope(device_id, expected_scope, expected_revision, scope),
       ))
