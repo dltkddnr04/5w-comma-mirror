@@ -34,6 +34,8 @@ type pairedDevice struct {
 	ID        string `json:"id"`
 	Hash      string `json:"sha256"`
 	CreatedAt int64  `json:"created_at"`
+	Label     string `json:"label,omitempty"`
+	Scope     string `json:"scope,omitempty"`
 }
 
 type deviceRegistryDocument struct {
@@ -44,6 +46,8 @@ type deviceRegistryDocument struct {
 type DeviceInfo struct {
 	ID        string `json:"id"`
 	CreatedAt int64  `json:"created_at"`
+	Label     string `json:"label"`
+	Scope     string `json:"scope"`
 }
 
 // DeviceRegistry stores only SHA-256 hashes of random 256-bit bearer secrets.
@@ -58,6 +62,7 @@ type DeviceRegistry struct {
 type deviceAuthorization struct {
 	mu     sync.Mutex
 	active bool
+	scope  string
 }
 
 func OpenDeviceRegistry(path string) (*DeviceRegistry, error) {
@@ -113,8 +118,14 @@ func OpenDeviceRegistry(path string) (*DeviceRegistry, error) {
 		if _, exists := r.devices[device.ID]; exists {
 			return nil, errors.New("device registry contains duplicate ids")
 		}
+		if device.Label != "" && !validDeviceLabel(device.Label) {
+			return nil, errors.New("device registry label is invalid")
+		}
+		if device.Scope != "" && !validDeviceScope(device.Scope) {
+			return nil, errors.New("device registry scope is invalid")
+		}
 		r.devices[device.ID] = device
-		r.auth[device.ID] = &deviceAuthorization{active: true}
+		r.auth[device.ID] = &deviceAuthorization{active: true, scope: effectiveDeviceScope(device.Scope)}
 	}
 	return r, nil
 }
@@ -132,6 +143,47 @@ func validDeviceID(id string) bool {
 func validDigestHex(value string) bool {
 	decoded, err := hex.DecodeString(value)
 	return err == nil && len(decoded) == sha256.Size && hex.EncodeToString(decoded) == value
+}
+
+// Device labels are intentionally small and plain: MICI renders them as text,
+// while restricted characters keep terminal/control escapes out of diagnostics.
+func validDeviceLabel(value string) bool {
+	if len(value) < 1 || len(value) > 24 || strings.TrimSpace(value) != value {
+		return false
+	}
+	for _, r := range value {
+		if !(r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' ||
+			r == ' ' || r == '-' || r == '_' || r == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+func validDeviceScope(scope string) bool { return scope == "ui" || scope == "road" }
+
+// Registrations created before per-device scopes could receive road views.
+// Preserve their effective permission without rewriting the registry.
+func effectiveDeviceScope(scope string) string {
+	if scope == "" {
+		return "road"
+	}
+	return scope
+}
+
+func defaultDeviceLabel(id string) string {
+	if len(id) > 6 {
+		id = id[:6]
+	}
+	return "Viewer " + id
+}
+
+func deviceInfo(device pairedDevice) DeviceInfo {
+	label := device.Label
+	if label == "" {
+		label = defaultDeviceLabel(device.ID)
+	}
+	return DeviceInfo{ID: device.ID, CreatedAt: device.CreatedAt, Label: label, Scope: effectiveDeviceScope(device.Scope)}
 }
 
 func (r *DeviceRegistry) persistLocked(next map[string]pairedDevice) error {
@@ -198,7 +250,7 @@ func (r *DeviceRegistry) Pair() (DeviceInfo, string, error) {
 	}
 	id := base64.RawURLEncoding.EncodeToString(idBytes)
 	digest := sha256.Sum256(secret)
-	device := pairedDevice{ID: id, Hash: hex.EncodeToString(digest[:]), CreatedAt: time.Now().Unix()}
+	device := pairedDevice{ID: id, Hash: hex.EncodeToString(digest[:]), CreatedAt: time.Now().Unix(), Scope: "ui"}
 	next := make(map[string]pairedDevice, len(r.devices)+1)
 	for key, value := range r.devices {
 		next[key] = value
@@ -207,8 +259,8 @@ func (r *DeviceRegistry) Pair() (DeviceInfo, string, error) {
 	if err := r.persistLocked(next); err != nil {
 		return DeviceInfo{}, "", err
 	}
-	r.auth[id] = &deviceAuthorization{active: true}
-	return DeviceInfo{ID: id, CreatedAt: device.CreatedAt}, base64.RawURLEncoding.EncodeToString(secret), nil
+	r.auth[id] = &deviceAuthorization{active: true, scope: "ui"}
+	return deviceInfo(device), base64.RawURLEncoding.EncodeToString(secret), nil
 }
 
 func (r *DeviceRegistry) Authenticate(token string) (string, bool) {
@@ -238,6 +290,12 @@ func (r *DeviceRegistry) Has(id string) bool {
 // WithActive serializes only this device's media-send boundary with revoke.
 // Unrelated viewers never wait on a global registry lock during RTP writes.
 func (r *DeviceRegistry) WithActive(id string, fn func() error) (bool, error) {
+	return r.WithActiveFeed(id, "ui", fn)
+}
+
+// WithActiveFeed rechecks the revocable device policy at the actual send
+// boundary. Road scope includes only the two public forward camera feeds.
+func (r *DeviceRegistry) WithActiveFeed(id, feed string, fn func() error) (bool, error) {
 	r.mu.Lock()
 	authorization := r.auth[id]
 	_, exists := r.devices[id]
@@ -250,7 +308,76 @@ func (r *DeviceRegistry) WithActive(id string, fn func() error) (bool, error) {
 	if !authorization.active {
 		return false, errors.New("device authorization revoked")
 	}
+	if !deviceScopeAllows(authorization.scope, feed) {
+		return false, errors.New("device feed permission denied")
+	}
 	return true, fn()
+}
+
+func deviceScopeAllows(scope, feed string) bool {
+	if feed == "ui" {
+		return true
+	}
+	return scope == "road" && (feed == "wide" || feed == "narrow")
+}
+
+// AllowsFeeds is the offer-admission policy check. Scope can only be changed
+// through the owner-local MICI control socket, never through an offer field.
+func (r *DeviceRegistry) AllowsFeeds(id string, feeds []string) bool {
+	r.mu.Lock()
+	authorization := r.auth[id]
+	_, exists := r.devices[id]
+	r.mu.Unlock()
+	if !exists || authorization == nil {
+		return false
+	}
+	authorization.mu.Lock()
+	defer authorization.mu.Unlock()
+	if !authorization.active {
+		return false
+	}
+	for _, feed := range feeds {
+		if !deviceScopeAllows(authorization.scope, feed) {
+			return false
+		}
+	}
+	return true
+}
+
+// SetPolicy updates owner-managed presentation and feed access atomically with
+// active sends. It does not accept scope data from remote signaling clients.
+func (r *DeviceRegistry) SetPolicy(id, label, scope string) (previousScope string, err error) {
+	if !validDeviceID(id) || !validDeviceLabel(label) || !validDeviceScope(scope) {
+		return "", errors.New("invalid device policy")
+	}
+	r.mu.Lock()
+	authorization := r.auth[id]
+	device, exists := r.devices[id]
+	r.mu.Unlock()
+	if !exists || authorization == nil {
+		return "", errors.New("device is not registered")
+	}
+	authorization.mu.Lock()
+	defer authorization.mu.Unlock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.auth[id] != authorization || !authorization.active {
+		return "", errors.New("device is not registered")
+	}
+	device = r.devices[id]
+	previousScope = effectiveDeviceScope(device.Scope)
+	device.Label = label
+	device.Scope = scope
+	next := make(map[string]pairedDevice, len(r.devices))
+	for key, value := range r.devices {
+		next[key] = value
+	}
+	next[id] = device
+	if err := r.persistLocked(next); err != nil {
+		return "", err
+	}
+	authorization.scope = scope
+	return previousScope, nil
 }
 
 func (r *DeviceRegistry) List() []DeviceInfo {
@@ -258,7 +385,7 @@ func (r *DeviceRegistry) List() []DeviceInfo {
 	defer r.mu.Unlock()
 	result := make([]DeviceInfo, 0, len(r.devices))
 	for _, device := range r.devices {
-		result = append(result, DeviceInfo{ID: device.ID, CreatedAt: device.CreatedAt})
+		result = append(result, deviceInfo(device))
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].ID < result[j].ID })
 	return result

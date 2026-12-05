@@ -546,6 +546,47 @@ func (s *Server) CloseDevicePeers(deviceID string) {
 	}
 }
 
+// CloseDeviceFeeds drops only sessions for this registered device that carry
+// any newly forbidden feed. Other devices and unaffected sessions continue.
+func (s *Server) CloseDeviceFeeds(deviceID string, forbidden []string) {
+	blocked := make(map[string]struct{}, len(forbidden))
+	for _, id := range forbidden {
+		blocked[id] = struct{}{}
+	}
+	s.mu.Lock()
+	candidates := make([]*peerSession, 0, len(s.peers)+len(s.pendingPeers))
+	for _, session := range s.peers {
+		if session.deviceID == deviceID {
+			candidates = append(candidates, session)
+		}
+	}
+	for _, session := range s.pendingPeers {
+		if session.deviceID == deviceID {
+			candidates = append(candidates, session)
+		}
+	}
+	s.mu.Unlock()
+	for _, session := range candidates {
+		if sessionHasDeniedFeed(session, deviceID, blocked) {
+			session.Close()
+		}
+	}
+}
+
+func sessionHasDeniedFeed(session *peerSession, deviceID string, blocked map[string]struct{}) bool {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if session.deviceID != deviceID {
+		return false
+	}
+	for feedID := range session.feeds {
+		if _, reject := blocked[feedID]; reject {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) deviceActive(id string) bool {
 	if id == "" || s.devices == nil {
 		return id == ""
@@ -1047,7 +1088,7 @@ func (p *peerSession) sendAccessUnit(feed *peerFeed, unit AccessUnit, duration t
 			if p.server.devices == nil {
 				return errors.New("device registry unavailable")
 			}
-			active, err := p.server.devices.WithActive(p.deviceID, writeActive)
+			active, err := p.server.devices.WithActiveFeed(p.deviceID, feed.request.ID, writeActive)
 			if !active {
 				return errors.New("device authorization revoked")
 			}

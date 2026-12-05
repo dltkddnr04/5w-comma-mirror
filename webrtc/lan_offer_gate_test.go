@@ -225,6 +225,44 @@ func TestLANPairingThenPerDeviceOfferAndRevocation(t *testing.T) {
 	if w.Code != http.StatusNoContent {
 		t.Fatalf("paired offer status %d: %s", w.Code, w.Body.String())
 	}
+	wideOffer := `{"offer":{"type":"offer","sdp":"fixture"},"feeds":[{"id":"wide","profile":"primary"}]}`
+	r = httptest.NewRequest(http.MethodPost, "https://"+bind.String()+"/v1/offer", strings.NewReader(wideOffer))
+	r.RemoteAddr = "192.168.200.5:43000"
+	r.Header.Set("Origin", "https://"+bind.String())
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Authorization", "Bearer "+result.Credential)
+	r.TLS = &tls.ConnectionState{Version: tls.VersionTLS12, HandshakeComplete: true}
+	w = httptest.NewRecorder()
+	gate.ServeHTTP(w, r)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("default UI-only device got road access: %d", w.Code)
+	}
+	if _, err := registry.SetPolicy(result.DeviceID, "Road viewer", "road"); err != nil {
+		t.Fatal(err)
+	}
+	r = httptest.NewRequest(http.MethodPost, "https://"+bind.String()+"/v1/offer", strings.NewReader(wideOffer))
+	r.RemoteAddr = "192.168.200.5:43000"
+	r.Header.Set("Origin", "https://"+bind.String())
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Authorization", "Bearer "+result.Credential)
+	r.TLS = &tls.ConnectionState{Version: tls.VersionTLS12, HandshakeComplete: true}
+	w = httptest.NewRecorder()
+	gate.ServeHTTP(w, r)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("owner-granted road offer status %d", w.Code)
+	}
+	clientEscalation := `{"offer":{"type":"offer","sdp":"fixture"},"feeds":[{"id":"wide","profile":"primary"}],"scope":"road"}`
+	r = httptest.NewRequest(http.MethodPost, "https://"+bind.String()+"/v1/offer", strings.NewReader(clientEscalation))
+	r.RemoteAddr = "192.168.200.5:43000"
+	r.Header.Set("Origin", "https://"+bind.String())
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Authorization", "Bearer "+result.Credential)
+	r.TLS = &tls.ConnectionState{Version: tls.VersionTLS12, HandshakeComplete: true}
+	w = httptest.NewRecorder()
+	gate.ServeHTTP(w, r)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("client-supplied scope was not rejected: %d", w.Code)
+	}
 	if _, err := registry.Revoke(result.DeviceID); err != nil {
 		t.Fatal(err)
 	}

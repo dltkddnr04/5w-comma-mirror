@@ -32,7 +32,9 @@ class MiciControlTests(unittest.TestCase):
                       response(active_viewers=-1), response(last_frame_age_ms=True),
                       response(interface="bad\nvalue"),
                       response(pair_code="12-345678", pair_expires_seconds=60),
-                      response(devices=[{"id": "x" * 22, "created_at": True}])):
+                      response(devices=[{"id": "x" * 22, "created_at": True, "label": "bad", "scope": "ui"}]),
+                      response(devices=[{"id": "A" * 22, "created_at": 1, "label": "bad\nname", "scope": "ui"}]),
+                      response(devices=[{"id": "A" * 22, "created_at": 1, "label": "Viewer", "scope": "driver"}])):
             with self.subTest(value=value), self.assertRaises(mici_control.ControlError):
                 mici_control._validate_response(value)
 
@@ -148,6 +150,31 @@ class MiciControlTests(unittest.TestCase):
         finally:
             client.close()
 
+    def test_device_policy_request_is_bounded_and_owner_scoped(self):
+        captured = []
+
+        def exchange(action, enabled=None, device_id=None, label=None, scope=None, *, path):
+            captured.append((action, device_id, label, scope))
+            return response()
+
+        client = mici_control.MiciControlClient(path="unused", clock=lambda: 0.0)
+        try:
+            with patch.object(mici_control, "_exchange", side_effect=exchange):
+                client.poll()
+                deadline = time.monotonic() + 1
+                while time.monotonic() < deadline and client.state is None:
+                    client.poll()
+                    time.sleep(0.005)
+                self.assertFalse(client.set_device_policy("A" * 22, "bad\nlabel", "ui"))
+                self.assertTrue(client.set_device_policy("A" * 22, "Front tablet", "road"))
+                deadline = time.monotonic() + 1
+                while time.monotonic() < deadline and client.busy:
+                    client.poll()
+                    time.sleep(0.005)
+                self.assertIn(("set_device_policy", "A" * 22, "Front tablet", "road"), captured)
+        finally:
+            client.close()
+
     def test_unready_sender_rejects_toggle_and_operations_are_serialized(self):
         block = threading.Event()
         calls = []
@@ -220,6 +247,7 @@ class MiciControlTests(unittest.TestCase):
                 self.pair_ttl = 0
                 self.devices = []
                 self.revoked = []
+                self.policies = []
 
             @property
             def state(self): return self.applied
@@ -250,12 +278,27 @@ class MiciControlTests(unittest.TestCase):
                 self.devices = [item for item in self.devices if item["id"] != device_id]
                 self.applied["devices"] = self.devices
                 return True
+            def set_device_policy(self, device_id, label, scope):
+                self.policies.append((device_id, label, scope))
+                for item in self.devices:
+                    if item["id"] == device_id:
+                        item["label"], item["scope"] = label, scope
+                self.applied["devices"] = self.devices
+                return True
             @property
             def pair_code(self): return self.pair_code_value
             @property
             def pair_expires_seconds(self): return self.pair_ttl
 
             def close(self): pass
+
+        class BigInputDialog:
+            def __init__(self, hint, default_text="", **kwargs):
+                self.hint, self.default_text, self.kwargs = hint, default_text, kwargs
+
+        class BigConfirmationDialog:
+            def __init__(self, title, icon, **kwargs):
+                self.title, self.icon, self.kwargs = title, icon, kwargs
 
         fake_modules = {}
         for name in (
@@ -271,11 +314,16 @@ class MiciControlTests(unittest.TestCase):
         button = ModuleType("openpilot.selfdrive.ui.mici.widgets.button")
         button.BigButton = BigButton
         application = ModuleType("openpilot.system.ui.lib.application")
-        application.gui_app = SimpleNamespace()
+        dialogs = []
+        application.gui_app = SimpleNamespace(push_widget=dialogs.append, texture=lambda *_args: object())
+        dialog_module = ModuleType("openpilot.selfdrive.ui.mici.widgets.dialog")
+        dialog_module.BigInputDialog = BigInputDialog
+        dialog_module.BigConfirmationDialog = BigConfirmationDialog
         control = ModuleType("openpilot.system.ui.lib.zoompilot_mici_control")
         control.MiciControlClient = FakeClient
         fake_modules.update({scroller.__name__: scroller, button.__name__: button,
                              application.__name__: application, control.__name__: control,
+                             dialog_module.__name__: dialog_module,
                              "openpilot.system.ui.lib": ModuleType("openpilot.system.ui.lib")})
         fake_modules["openpilot.system.ui.lib"].__path__ = []
         module_name = "mici_panel_under_test"
@@ -301,15 +349,32 @@ class MiciControlTests(unittest.TestCase):
             panel._update_state()
             self.assertEqual(panel._pairing.value, "48279163   120s")
             first, second = "A" * 22, "B" * 22
-            panel._client.devices = [{"id": first, "created_at": 1},
-                                     {"id": second, "created_at": 2}]
+            panel._client.devices = [{"id": first, "created_at": 1, "label": "Front tablet", "scope": "ui"},
+                                     {"id": second, "created_at": 2, "label": "Phone", "scope": "road"}]
             panel._client.applied["devices"] = panel._client.devices
             panel._update_state()
             self.assertEqual(panel._devices.value, "2 registered; tap to select")
+            self.assertEqual(panel._device_label.value, "Front tablet")
+            self.assertEqual(panel._permission.value, "UI only; viewing")
             self.assertTrue(panel._revoke.enabled)
             self.assertEqual(panel._selected_device, first)
+            panel._rename_selected()
+            self.assertEqual(len(dialogs), 1)
+            self.assertEqual(dialogs[0].default_text, "Front tablet")
+            dialogs[0].kwargs["confirm_callback"]("Dash tablet")
+            self.assertEqual(panel._client.policies[-1], (first, "Dash tablet", "ui"))
+            panel._update_state()
+            self.assertEqual(panel._device_label.value, "Dash tablet")
+            panel._toggle_scope()
+            self.assertEqual(len(dialogs), 2)
+            self.assertIn("read-only", dialogs[1].title)
+            self.assertEqual(len(panel._client.policies), 1)
+            dialogs[1].kwargs["confirm_callback"]()
+            self.assertEqual(panel._client.policies[-1], (first, "Dash tablet", "road"))
             panel._select_device()
             self.assertEqual(panel._selected_device, second)
+            panel._update_state()
+            self.assertEqual(panel._permission.value, "UI + Wide/Narrow; read-only")
             panel._revoke_selected()
             self.assertEqual(panel._client.revoked, [second])
             panel.hide_event()

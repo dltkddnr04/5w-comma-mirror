@@ -210,3 +210,88 @@ func TestDeviceSendLockIsPerViewerAndRevokeDrainsOnlyTargetViewer(t *testing.T) 
 		t.Fatal("revocation affected an unrelated viewer")
 	}
 }
+
+func TestDevicePolicyDefaultsPairsToUIAndOwnerCanTightenWithoutAffectingOtherViewer(t *testing.T) {
+	registry := newTestDeviceRegistry(t)
+	first, _, err := registry.Pair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, _, err := registry.Pair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Scope != "ui" || !strings.HasPrefix(first.Label, "Viewer ") {
+		t.Fatalf("unsafe or surprising new-device defaults: %+v", first)
+	}
+	if registry.AllowsFeeds(first.ID, []string{"ui", "wide", "narrow"}) {
+		t.Fatal("new viewer unexpectedly received road-feed permission")
+	}
+	if !registry.AllowsFeeds(first.ID, []string{"ui"}) {
+		t.Fatal("UI scope denied the UI feed")
+	}
+	if _, err := registry.SetPolicy(first.ID, "Head Unit", "road"); err != nil {
+		t.Fatal(err)
+	}
+	if !registry.AllowsFeeds(first.ID, []string{"ui", "wide", "narrow"}) {
+		t.Fatal("owner road scope was not applied")
+	}
+	if registry.AllowsFeeds(first.ID, []string{"ui", "driver"}) {
+		t.Fatal("Driver feed must never be grantable")
+	}
+	if _, err := registry.SetPolicy(first.ID, "Head Unit", "ui"); err != nil {
+		t.Fatal(err)
+	}
+	if registry.AllowsFeeds(first.ID, []string{"ui", "wide"}) {
+		t.Fatal("tightened viewer scope still allows road feed")
+	}
+	if active, err := registry.WithActiveFeed(first.ID, "wide", func() error { return nil }); active || err == nil {
+		t.Fatal("tightened scope crossed the active send boundary")
+	}
+	if !registry.AllowsFeeds(second.ID, []string{"ui"}) {
+		t.Fatal("policy change affected unrelated viewer")
+	}
+	if _, err := registry.SetPolicy(first.ID, "bad\nlabel", "ui"); err == nil {
+		t.Fatal("control character label accepted")
+	}
+	if _, err := registry.SetPolicy(first.ID, "Head Unit", "driver"); err == nil {
+		t.Fatal("unsupported scope accepted")
+	}
+	listed := registry.List()
+	found := false
+	for _, item := range listed {
+		if item.ID == first.ID {
+			found = item.Label == "Head Unit" && item.Scope == "ui"
+		}
+	}
+	if !found {
+		t.Fatalf("updated owner policy not visible: %+v", listed)
+	}
+}
+
+func TestLegacyRegistryWithoutPolicyRetainsEffectivePermissionsWithoutRewrite(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "devices.json")
+	legacy := []byte("{\"schema\":1,\"devices\":[{\"id\":\"AAAAAAAAAAAAAAAAAAAAAA\",\"sha256\":\"" + strings.Repeat("0", 64) + "\",\"created_at\":1}]}\n")
+	if err := os.WriteFile(path, legacy, 0600); err != nil {
+		t.Fatal(err)
+	}
+	registry, err := OpenDeviceRegistry(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed := registry.List()
+	if len(listed) != 1 || listed[0].Scope != "road" || listed[0].Label != "Viewer AAAAAA" {
+		t.Fatalf("legacy registration behavior changed: %+v", listed)
+	}
+	if !registry.AllowsFeeds(listed[0].ID, []string{"ui", "wide", "narrow"}) {
+		t.Fatal("legacy registration was silently tightened without migration")
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || string(after) != string(legacy) {
+		t.Fatal("opening legacy policy rewrote registry")
+	}
+}

@@ -111,10 +111,15 @@ def _validate_response(value: object) -> dict:
         raise ControlError("sender device list is invalid")
     seen = set()
     for device in devices:
-        if (not isinstance(device, dict) or set(device) != {"id", "created_at"}
+        if (not isinstance(device, dict) or set(device) != {"id", "created_at", "label", "scope"}
                 or not isinstance(device["id"], str) or len(device["id"]) != 22
                 or not device["id"].isascii() or type(device["created_at"]) is not int
-                or device["created_at"] <= 0 or device["id"] in seen):
+                or device["created_at"] <= 0 or device["id"] in seen
+                or not isinstance(device["label"], str) or not 1 <= len(device["label"]) <= 24
+                or not device["label"].isascii()
+                or any(not (char.isalnum() or char in " ._-") for char in device["label"])
+                or device["label"].strip() != device["label"]
+                or not isinstance(device["scope"], str) or device["scope"] not in {"ui", "road"}):
             raise ControlError("sender device entry is invalid")
         seen.add(device["id"])
     code = value["pair_code"]
@@ -133,9 +138,11 @@ def _validate_response(value: object) -> dict:
 
 
 def _exchange(action: str, enabled: bool | None = None, device_id: str | None = None,
+              label: str | None = None, scope: str | None = None,
               *, path: str = SOCKET_PATH) -> dict:
     deadline = time.monotonic() + IO_TIMEOUT_SECONDS
-    if action not in {"status", "set_enabled", "issue_pairing", "revoke_pairing", "revoke_device"}:
+    if action not in {"status", "set_enabled", "issue_pairing", "revoke_pairing", "revoke_device",
+                      "set_device_policy"}:
         raise ControlError("sender action is not supported")
     _validate_endpoint(path)
     request = {"schema": 1, "action": action}
@@ -147,6 +154,13 @@ def _exchange(action: str, enabled: bool | None = None, device_id: str | None = 
         if not isinstance(device_id, str) or len(device_id) != 22 or not device_id.isascii():
             raise ControlError("device identifier is invalid")
         request["device_id"] = device_id
+    elif action == "set_device_policy":
+        if (not isinstance(device_id, str) or len(device_id) != 22 or not device_id.isascii()
+                or not isinstance(label, str) or not 1 <= len(label) <= 24 or not label.isascii()
+                or any(not (char.isalnum() or char in " ._-") for char in label)
+                or label.strip() != label or not isinstance(scope, str) or scope not in {"ui", "road"}):
+            raise ControlError("viewer label or permission is invalid")
+        request.update(device_id=device_id, label=label, scope=scope)
     encoded = (json.dumps(request, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
     if len(encoded) > 256:
         raise ControlError("sender request exceeds its size limit")
@@ -258,9 +272,22 @@ class MiciControlClient:
                 return False
             return self._submit_locked("revoke_device", device_id=device_id)
 
-    def _submit_locked(self, action: str, *, enabled=None, device_id=None) -> bool:
-        self._future = self._executor.submit(_exchange, action, enabled=enabled,
-                                             device_id=device_id, path=self._path)
+    def set_device_policy(self, device_id: str, label: str, scope: str) -> bool:
+        if (not isinstance(label, str) or not 1 <= len(label) <= 24 or not label.isascii()
+                or any(not (char.isalnum() or char in " ._-") for char in label)
+                or label.strip() != label or not isinstance(scope, str) or scope not in {"ui", "road"}):
+            return False
+        with self._lock:
+            self._collect_locked()
+            if self._closed or self._future is not None or self._state is None or self._state["ok"] is not True:
+                return False
+            return self._submit_locked("set_device_policy", device_id=device_id, label=label, scope=scope)
+
+    def _submit_locked(self, action: str, *, enabled=None, device_id=None, label=None, scope=None) -> bool:
+        request = {"enabled": enabled, "device_id": device_id, "path": self._path}
+        if action == "set_device_policy":
+            request.update(label=label, scope=scope)
+        self._future = self._executor.submit(_exchange, action, **request)
         self._future_kind = action
         self._next_poll = self._clock() + POLL_INTERVAL_SECONDS
         return True

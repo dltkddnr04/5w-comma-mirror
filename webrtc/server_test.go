@@ -25,6 +25,28 @@ func testIDR() AccessUnit {
 	return AccessUnit{Feed: "ui", Profile: Primary, Sequence: 1, Timestamp: time.Second, Config: annexB([]byte{0x67, 0x42, 0xe0, 0x1f, 0xe5, 0x88, 0x68}, []byte{0x68, 0xce, 0x06, 0xe2}), Payload: annexB([]byte{0x65, 0x88, 0x84}), Keyframe: true}
 }
 
+func TestScopeTighteningSelectsOnlyTargetDeviceSessionsUsingDeniedFeeds(t *testing.T) {
+	blocked := map[string]struct{}{"wide": {}, "narrow": {}}
+	road := &peerSession{deviceID: "viewer-a", feeds: map[string]*peerFeed{
+		"ui": {request: requestFeed{ID: "ui"}}, "wide": {request: requestFeed{ID: "wide"}},
+	}}
+	uiOnly := &peerSession{deviceID: "viewer-a", feeds: map[string]*peerFeed{
+		"ui": {request: requestFeed{ID: "ui"}},
+	}}
+	otherDevice := &peerSession{deviceID: "viewer-b", feeds: map[string]*peerFeed{
+		"wide": {request: requestFeed{ID: "wide"}},
+	}}
+	if !sessionHasDeniedFeed(road, "viewer-a", blocked) {
+		t.Fatal("target road-viewer session was not selected for close")
+	}
+	if sessionHasDeniedFeed(uiOnly, "viewer-a", blocked) {
+		t.Fatal("unaffected UI-only session should stay open")
+	}
+	if sessionHasDeniedFeed(otherDevice, "viewer-a", blocked) {
+		t.Fatal("scope update selected a different registered viewer")
+	}
+}
+
 func testDriverIDR(grant DriverGrant) AccessUnit {
 	unit := testIDR()
 	unit.Feed = "driver"

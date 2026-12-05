@@ -68,6 +68,12 @@ func (c *testMICICtl) RevokeDevice(id string) error {
 	c.mu.Unlock()
 	return nil
 }
+func (c *testMICICtl) SetDevicePolicy(id, label, scope string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.status.LastError = "policy:" + id + ":" + label + ":" + scope
+	return nil
+}
 
 func startMICITestServer(t *testing.T) (*miciControlServer, *testMICICtl) {
 	t.Helper()
@@ -406,6 +412,39 @@ func TestMediaAdmissionPersistenceFailureDoesNotEnable(t *testing.T) {
 	}
 }
 
+func TestMICISetDevicePolicyProtocolAndTighteningTargetsOnlyRoadSessions(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	registry, err := webrtcmirror.OpenDeviceRegistry(filepath.Join(dir, "devices.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	device, _, err := registry.Pair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := registry.SetPolicy(device.ID, "Road tablet", "road"); err != nil {
+		t.Fatal(err)
+	}
+	gate := &testMediaGate{}
+	admission := &mediaAdmission{devices: registry, server: gate}
+	if err := admission.SetDevicePolicy(device.ID, "Road tablet", "ui"); err != nil {
+		t.Fatal(err)
+	}
+	if gate.closedDevice != device.ID || strings.Join(gate.closedFeeds, ",") != "wide,narrow" {
+		t.Fatalf("scope tightening did not target road-only sessions: %+v", gate)
+	}
+	request, err := readMICIRequest(strings.NewReader(`{"schema":1,"action":"set_device_policy","device_id":"` + device.ID + `","label":"Road tablet","scope":"road"}` + "\n"))
+	if err != nil || request.DeviceID != device.ID || request.Label != "Road tablet" || request.Scope != "road" {
+		t.Fatalf("valid MICI policy request rejected: %+v %v", request, err)
+	}
+	if _, err := readMICIRequest(strings.NewReader(`{"schema":1,"action":"set_device_policy","device_id":"` + device.ID + `","label":"x","scope":"driver"}` + "\n")); err == nil {
+		t.Fatal("unsupported scope accepted by MICI parser")
+	}
+}
+
 func TestMICIProcessStartupWithSocketAndMissingStateStartsDisabled(t *testing.T) {
 	server := &testMediaGate{enabled: true}
 	state := &readinessState{}
@@ -426,10 +465,16 @@ func TestMICIProcessStartupWithSocketAndMissingStateStartsDisabled(t *testing.T)
 }
 
 type testMediaGate struct {
-	enabled bool
-	active  int
+	enabled      bool
+	active       int
+	closedDevice string
+	closedFeeds  []string
 }
 
 func (g *testMediaGate) SetMediaEnabled(enabled bool) { g.enabled = enabled }
 func (g *testMediaGate) ActiveViewers() int           { return g.active }
 func (g *testMediaGate) CloseDevicePeers(string)      {}
+func (g *testMediaGate) CloseDeviceFeeds(device string, feeds []string) {
+	g.closedDevice = device
+	g.closedFeeds = append([]string(nil), feeds...)
+}

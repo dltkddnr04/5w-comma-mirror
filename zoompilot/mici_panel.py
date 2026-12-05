@@ -26,6 +26,8 @@ class CommaMirrorLayout(NavScroller):
     self._performance: BigButton | None = None
     self._pairing: BigButton | None = None
     self._devices: BigButton | None = None
+    self._device_label: BigButton | None = None
+    self._permission: BigButton | None = None
     self._revoke: BigButton | None = None
     self._selected_device: str | None = None
     self._enabled = BigButton("mirroring", "Sender unavailable")
@@ -38,12 +40,16 @@ class CommaMirrorLayout(NavScroller):
     self._pairing.set_click_callback(self._request_pairing)
     self._devices = BigButton("registered viewers", "0")
     self._devices.set_click_callback(self._select_device)
+    self._device_label = BigButton("viewer name", "Select a viewer")
+    self._device_label.set_click_callback(self._rename_selected)
+    self._permission = BigButton("viewer permission", "Select a viewer")
+    self._permission.set_click_callback(self._toggle_scope)
     self._revoke = BigButton("revoke viewer", "Select a viewer")
     self._revoke.set_click_callback(self._revoke_selected)
     self._revoke.set_enabled(False)
     self._scroller.add_widgets([self._enabled, self._connection, self._network,
                                 self._viewers, self._performance, self._pairing,
-                                self._devices, self._revoke])
+                                self._devices, self._device_label, self._permission, self._revoke])
 
   def _open_client(self):
     if MiciControlClient is None:
@@ -88,6 +94,60 @@ class CommaMirrorLayout(NavScroller):
     if self._client is not None and self._selected_device is not None and not self._client.busy:
       self._client.revoke_device(self._selected_device)
 
+  def _selected_record(self):
+    state = self._client.state if self._client is not None else None
+    if not state:
+      return None
+    return next((device for device in state.get("devices", [])
+                 if device.get("id") == self._selected_device), None)
+
+  def _save_policy(self, label, scope):
+    device = self._selected_record()
+    state = self._client.state if self._client is not None else None
+    if (device is not None and state is not None and not self._client.busy
+        and state.get("ok") is True):
+      # Displayed values update only after the Sender acknowledges the mutation.
+      self._client.set_device_policy(device["id"], label, scope)
+
+  def _rename_selected(self):
+    device = self._selected_record()
+    if device is None or self._client is None or self._client.busy:
+      return
+    try:
+      from openpilot.selfdrive.ui.mici.widgets.dialog import BigInputDialog
+      dialog = BigInputDialog(
+        "Use 1–24 letters, numbers, spaces, dots, dashes, or underscores",
+        default_text=device["label"],
+        text_validator=lambda value: (1 <= len(value) <= 24 and value.isascii()
+                                      and value.strip() == value
+                                      and all(char.isalnum() or char in " ._-" for char in value)),
+        confirm_callback=lambda value: self._save_policy(value, device["scope"]),
+      )
+      gui_app.push_widget(dialog)
+    except Exception:
+      # A missing optional dialog must not disturb the stock Settings UI.
+      return
+
+  def _toggle_scope(self):
+    device = self._selected_record()
+    if device is None:
+      return
+    scope = "road" if device["scope"] == "ui" else "ui"
+    if scope == "ui":
+      self._save_policy(device["label"], scope)
+      return
+    try:
+      from openpilot.selfdrive.ui.mici.widgets.dialog import BigConfirmationDialog
+      icon = gui_app.texture("icons_mici/setup/green_info.png", 64, 64)
+      gui_app.push_widget(BigConfirmationDialog(
+        "Allow UI, Wide and Narrow read-only viewing",
+        icon,
+        confirm_callback=lambda: self._save_policy(device["label"], scope),
+      ))
+    except Exception:
+      # Increasing a device's scope requires the native confirmation control.
+      return
+
   def _update_state(self):
     super()._update_state()
     state = self._client.poll() if self._client is not None else None
@@ -100,8 +160,12 @@ class CommaMirrorLayout(NavScroller):
       self._viewers.set_value("--")
       self._performance.set_value("--")
       self._devices.set_value("--")
+      self._device_label.set_value("--")
+      self._permission.set_value("--")
       self._revoke.set_value("Sender unavailable")
       self._revoke.set_enabled(False)
+      self._device_label.set_enabled(False)
+      self._permission.set_enabled(False)
       return
 
     applied = state.get("enabled")
@@ -131,9 +195,18 @@ class CommaMirrorLayout(NavScroller):
     if self._selected_device not in identifiers:
       self._selected_device = identifiers[0] if identifiers else None
     self._devices.set_value("{} registered; tap to select".format(len(devices)))
-    self._revoke.set_value("Revoke {}".format(self._selected_device[:8])
-                           if self._selected_device else "No registered viewers")
-    self._revoke.set_enabled(self._selected_device is not None and not self._client.busy)
+    selected = self._selected_record()
+    self._device_label.set_value(selected["label"] if selected else "No registered viewer")
+    scope = selected["scope"] if selected else None
+    self._permission.set_value("UI only; viewing" if scope == "ui" else
+                               "UI + Wide/Narrow; read-only" if scope == "road" else
+                               "No registered viewer")
+    editable = selected is not None and not self._client.busy
+    self._device_label.set_enabled(editable)
+    self._permission.set_enabled(editable)
+    self._revoke.set_value("Revoke {}".format(selected["label"])
+                           if selected else "No registered viewers")
+    self._revoke.set_enabled(editable)
     if self._client.pair_code:
       self._pairing.set_value("{}   {}s".format(self._client.pair_code,
                                                 self._client.pair_expires_seconds))

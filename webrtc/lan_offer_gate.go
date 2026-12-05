@@ -256,6 +256,14 @@ func (g *LANOfferGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "driver feed is disabled on this listener", http.StatusForbidden)
 		return
 	}
+	requested := make([]string, 0, len(feeds))
+	for _, feed := range feeds {
+		requested = append(requested, feed.ID)
+	}
+	if !g.devices.AllowsFeeds(deviceID, requested) {
+		http.Error(w, "registered viewer feed permission denied", http.StatusForbidden)
+		return
+	}
 	offer.Feeds = feeds
 	data, err = json.Marshal(offer)
 	if err != nil {
