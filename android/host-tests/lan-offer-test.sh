@@ -9,7 +9,7 @@ for name in local other; do
         -dname "CN=$name" -ext SAN=IP:127.0.0.1 -validity 1 \
         -storetype PKCS12 -keystore "$tmp/$name.p12" -storepass fixture
 done
-"${jdk_bin}javac" --release 8 -d "$tmp" app/src/main/java/com/nemesis/viewer/LanOfferClient.java
+"${jdk_bin}javac" --release 8 -d "$tmp" webrtc-product/java/com/nemesis/viewer/LanOfferClient.java
 "${jdk_bin}javac" -cp "$tmp" -d "$tmp" host-tests/com/nemesis/viewer/LanOfferClientTest.java
 "${jdk_bin}java" -Dsun.net.http.allowRestrictedHeaders=true -cp "$tmp" \
     com.nemesis.viewer.LanOfferClientTest "$tmp/local.p12" "$tmp/other.p12"

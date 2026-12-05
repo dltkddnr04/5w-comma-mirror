@@ -12,7 +12,7 @@ platform="$sdk/platforms/android-35/android.jar"
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 mkdir "$stage/classes" "$stage/zip"
-viewer="$repo/android/app/src/main/java/com/nemesis/viewer"
+viewer="$repo/android/webrtc-product/java/com/nemesis/viewer"
 native="$repo/android/native-receiver/java/com/nemesis/viewer/diagnostic"
 javac --release 8 -classpath "$platform" -d "$stage/classes" \
     "$probe/java/com/nemesis/viewer/diagnostic/"*.java "$native/DiagnosticPeer.java" \

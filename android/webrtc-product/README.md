@@ -49,12 +49,10 @@ per-Activity opt-in subscribes only to admitted public road profiles; it does
 not change the default decoder demand. Driver remains unavailable and passive.
 
 The maintained sender accepts only v2 discovery on UDP 8770, on the enrolled
-interface and subnet, and only advertises the canonical HTTPS port 8769.
-Legacy JPEG discovery (v1 UDP 8767 / HTTP 8765) is not a WebRTC hint; its
-presence does not occupy the v2 port. If only the legacy sender is running,
-the sender is on a noncanonical HTTPS port, no safe route is available, or
-the AP filters directed broadcasts, v2 does not discover it. For a known
-WebRTC sender, enter its HTTPS address and port manually in those cases.
+interface and subnet, and only advertises the canonical HTTPS port 8769. A
+missing sender, noncanonical port, unavailable safe route, or AP-filtered
+broadcast leaves discovery unsuccessful. For a known WebRTC sender, enter its
+HTTPS address and port manually in those cases.
 
 ## Local build
 
@@ -63,7 +61,10 @@ Use the selected ABI's `libcomma_receiver.so` and `android-elf.json`
 from the maintained JNI validation artifact. From the repository root:
 
 ```sh
-bash scripts/build_webrtc_product_candidate.sh armeabi-v7a +  /tmp/jni-artifact/libcomma_receiver.so /tmp/jni-artifact/android-elf.json +  0.2.0-preview.1 6 /tmp/CommaMirrorWebRtc-unsigned.apk
+bash scripts/build_webrtc_product_candidate.sh \
+  armeabi-v7a /tmp/jni-artifact/libcomma_receiver.so \
+  /tmp/jni-artifact/android-elf.json 0.2.0-preview.1 6 \
+  /tmp/CommaMirrorWebRtc-unsigned.apk
 ```
 
 The target includes an explicit list of shared Java files. It excludes the

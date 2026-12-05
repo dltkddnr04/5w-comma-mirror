@@ -18,7 +18,7 @@ import zipfile
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from scripts.check_webrtc_aar import MACHINES
+from scripts.android_native import MACHINES
 from scripts.stage_webrtc_product_candidate import PRODUCT_PACKAGE, RELEASE_EVIDENCE, verify_unsigned
 from scripts.verify_webrtc_product_candidate import check_apk, check_manifest_root, check_native
 from scripts.verify_webrtc_release_apk import release_version

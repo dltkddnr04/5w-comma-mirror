@@ -1,10 +1,18 @@
 # ADR 0003: read-only ZoomPilot source adapters
 
-- Status: accepted for the M2 source-adapter stage; not an end-to-end product path
+- Status: superseded by the WebRTC-only sender/receiver integration; target hardware acceptance remains open
 - Date: 2026-12-03
 - Pinned ZoomPilot source: [`62258a0d7ca1cbcf2267013bf2f77319fddb3ba0`](https://github.com/zoompilot/zoompilot/commit/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0)
 
 ## Decision
+
+**Current implementation note (2026-12-05):** The UI/raw road source path is
+now wired to the native V4L2/WebRTC sender and maintained Android JNI product
+viewer. The earlier statement below that the adapters are disconnected is
+historical. Driver remains unavailable in the product. The old JPEG sender,
+polling viewer, and fallback path have been removed. Software and synthetic
+playback checks do not prove the target V4L2 profile, recorder coexistence,
+actual UI capture, Gen5W codec support, performance, or OEM priority.
 
 Keep the four canonical feed IDs `[ui, wide, narrow, driver]`. Add independent,
 read-only source adapters:

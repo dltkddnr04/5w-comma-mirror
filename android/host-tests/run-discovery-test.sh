@@ -16,6 +16,6 @@ else
   language_flags=(-source 1.8 -target 1.8)
 fi
 "$javac_bin" "${language_flags[@]}" -d "$stage" \
-  "$repo/android/app/src/main/java/com/nemesis/viewer/Discovery.java" \
+  "$repo/android/webrtc-product/java/com/nemesis/viewer/Discovery.java" \
   "$repo/android/host-tests/com/nemesis/viewer/DiscoveryTest.java"
 "${java_bin}java" -cp "$stage" com.nemesis.viewer.DiscoveryTest

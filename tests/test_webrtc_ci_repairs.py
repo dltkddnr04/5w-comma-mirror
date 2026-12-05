@@ -185,16 +185,16 @@ class WebRtcCiRepairTests(unittest.TestCase):
         self.assertIn("legacy version was answered", wire)
         self.assertIn("LAN_DIRECTED_DISCOVERY_PASS", wire)
 
-    def test_legacy_jpeg_and_secure_product_discovery_have_separate_contracts(self):
-        discovery = (ROOT / "android/app/src/main/java/com/nemesis/viewer/Discovery.java").read_text(encoding="utf-8")
-        legacy_app = (ROOT / "android/app/src/main/java/com/nemesis/viewer/MainActivity.java").read_text(encoding="utf-8")
+    def test_web_rtc_product_uses_only_secure_discovery(self):
+        discovery = (ROOT / "android/webrtc-product/java/com/nemesis/viewer/Discovery.java").read_text(encoding="utf-8")
         product = (ROOT / "android/webrtc-product/java/com/nemesis/viewer/diagnostic/ProductViewerActivity.java").read_text(encoding="utf-8")
-        self.assertIn("LEGACY_HTTP_PORT = 8765", discovery)
-        self.assertIn("discoverLegacy()", discovery)
-        self.assertEqual(legacy_app.count("Discovery.discoverLegacy()"), 2)
-        self.assertNotIn("Discovery.discover()", legacy_app)
+        self.assertNotIn("LEGACY_", discovery)
+        self.assertNotIn("discoverLegacy", discovery)
         self.assertIn("Discovery.discover(route, attempt.cancellation)", product)
         self.assertIn("HTTPS_UDP_PORT = 8770", discovery)
+        self.assertIn("SECURE_HTTPS_PORT = 8769", discovery)
+        self.assertFalse((ROOT / "android/app").exists())
+        self.assertFalse((ROOT / ".github/workflows/build.yml").exists())
 
 
 if __name__ == "__main__":

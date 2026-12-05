@@ -1,9 +1,10 @@
 # ADR 0002 — Read-only multiview compatibility transport
 
-> **Status update:** This was the M1 transport exploration. Its proposed JPEG
-> software-validation path is not the M2 source architecture and is not the
-> selected next-generation transport. The already released single-feed JPEG
-> preview remains legacy. M2 adds no JPEG fallback. See [ADR 0003](0003-read-only-source-adapters.md).
+> **Status: Superseded exploration.** This ADR records the early M1 transport
+> comparison. The product selected WebRTC and removed the JPEG implementation;
+> no JPEG fallback or migration mode exists. The current status is recorded in
+> [ADR 0003](0003-read-only-source-adapters.md) and
+> [the architecture](../architecture.md).
 
 ## Source constraints
 

@@ -30,7 +30,7 @@ cmake -S "$probe" -B "$stage/native" -G Ninja -DCMAKE_DISABLE_FIND_PACKAGE_PkgCo
     -DOPENSSL_SSL_LIBRARY="$openssl/lib/libssl.a" -DOPENSSL_CRYPTO_LIBRARY="$openssl/lib/libcrypto.a"
 cmake --build "$stage/native" --target comma_receiver --parallel 4
 mkdir -p "$stage/classes" "$stage/zip/lib/$abi"
-viewer="$repo/android/app/src/main/java/com/nemesis/viewer"
+viewer="$repo/android/webrtc-product/java/com/nemesis/viewer"
 javac --release 8 -classpath "$platform" -d "$stage/classes" \
     "$probe/java/com/nemesis/viewer/diagnostic/"*.java \
     "$viewer/LanOfferClient.java" "$viewer/ViewerSession.java"

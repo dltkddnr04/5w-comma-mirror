@@ -6,7 +6,7 @@ import subprocess
 import zipfile
 from pathlib import Path
 
-from scripts.check_webrtc_aar import MACHINES, native_api, unique_read
+from scripts.android_native import MACHINES, native_api, unique_read
 
 PACKAGE = "io.github.dltkddnr04.commamirror"
 ACTIVITY = "com.nemesis.viewer.MainActivity"

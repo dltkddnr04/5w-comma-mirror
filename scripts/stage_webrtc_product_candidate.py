@@ -14,7 +14,7 @@ import shutil
 import subprocess
 import zipfile
 
-from scripts.check_webrtc_aar import MACHINES
+from scripts.android_native import MACHINES
 from scripts.stage_webrtc_jni_evidence import sha256
 from scripts.verify_webrtc_product_candidate import check_apk, check_manifest, check_native
 

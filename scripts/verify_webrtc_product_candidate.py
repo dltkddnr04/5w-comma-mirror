@@ -8,7 +8,7 @@ import subprocess
 import xml.etree.ElementTree as ET
 import zipfile
 
-from scripts.check_webrtc_aar import MACHINES, native_api, unique_read
+from scripts.android_native import MACHINES, native_api, unique_read
 from scripts.check_webrtc_jni_elf import JNI_PREFIX
 from scripts.preflight_webrtc_manager_package import check_launcher
 from scripts.stage_webrtc_jni_evidence import sha256

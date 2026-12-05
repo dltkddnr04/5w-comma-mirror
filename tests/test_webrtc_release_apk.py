@@ -6,7 +6,7 @@ from pathlib import Path
 from scripts.package import ROOT, versioned_descriptor
 from scripts.verify_webrtc_release_apk import ACTIVITY, PACKAGE, assert_badging, assert_payload, assert_signer, release_version
 
-from tests.test_webrtc_aar import android_elf
+from tests.test_android_native import android_elf
 
 CERT = "a" * 64
 VERSION = "0.2.0-preview.1"
@@ -39,11 +39,11 @@ class WebRtcReleaseTests(unittest.TestCase):
 
     def test_payload_requires_exact_maintained_receiver_and_api(self):
         native = "lib/armeabi-v7a/libcomma_receiver.so"
-        legacy = "lib/armeabi-v7a/libjingle_peerconnection_so.so"
+        retired_sdk = "lib/armeabi-v7a/libjingle_peerconnection_so.so"
         cases = [
             ([(native, android_elf())], True),
-            ([(legacy, android_elf())], False),
-            ([(native, android_elf()), (legacy, android_elf())], False),
+            ([(retired_sdk, android_elf())], False),
+            ([(native, android_elf()), (retired_sdk, android_elf())], False),
             ([(native, android_elf()), ("lib/x86/libcomma_receiver.so", android_elf(3))], False),
             ([(native, android_elf(3))], False),
             ([(native, android_elf(api=18))], False),

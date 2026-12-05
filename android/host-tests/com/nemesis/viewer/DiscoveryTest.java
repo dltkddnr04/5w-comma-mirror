@@ -21,7 +21,7 @@ public final class DiscoveryTest {
         verifierAcceptsAtMostOneResponse();
         nonceIsCopiedAndMustHaveExactLength();
         selectsOnePrivateRouteOrRequiresManualAddress();
-        legacyCallerUsesOnlyLegacyHttpDiscoveryPort();
+        rejectsLegacyDiscoveryAndNoncanonicalPortHints();
         listsSafeRoutesAndRetriesOnlySelectedRoute();
         cancellationClosesTheSocketAndStopsRetries();
         retriesSocketSetupFailuresWithinTheSameRoute();
@@ -29,26 +29,17 @@ public final class DiscoveryTest {
         System.out.println("DiscoveryTest: PASS");
     }
 
-    private static void legacyCallerUsesOnlyLegacyHttpDiscoveryPort() throws Exception {
+    private static void rejectsLegacyDiscoveryAndNoncanonicalPortHints() throws Exception {
         Discovery.NetworkRoute route = route("wlan0", "192.168.25.43", "192.168.25.255", 24);
         InetAddress source = InetAddress.getByName("192.168.25.43");
-        byte[] legacy = response(NONCE, 1, Discovery.LEGACY_HTTP_PORT);
-        Discovery.ResponseVerifier legacyVerifier = new Discovery.ResponseVerifier(
-                NONCE, route, 1, Discovery.LEGACY_HTTP_PORT);
-        Discovery.Result result = legacyVerifier.accept(legacy, legacy.length, source);
-        check(result != null && result.port == 8765, "legacy JPEG result retains its advertised HTTP port");
-
-        byte[] secureOnly = response(NONCE, Discovery.SECURE_HTTPS_PORT);
-        check(new Discovery.ResponseVerifier(NONCE, route, Discovery.LEGACY_HTTP_PORT,
-                        Discovery.LEGACY_HTTP_PORT).accept(secureOnly, secureOnly.length, source) == null,
-                "legacy JPEG caller rejects secure WebRTC-only discovery port");
-        check(new Discovery.ResponseVerifier(NONCE, route).accept(legacy, legacy.length, source) == null,
-                "secure product ignores legacy HTTP responders");
-        byte[] wrongHint = response(NONCE, 2, Discovery.LEGACY_HTTP_PORT);
-        check(new Discovery.ResponseVerifier(NONCE, route).accept(wrongHint, wrongHint.length, source) == null,
-                "an arbitrary v2 advertised port is ignored");
-        check(Discovery.HTTPS_UDP_PORT != Discovery.LEGACY_UDP_PORT,
-                "legacy and secure listeners do not contend for the same UDP port");
+        byte[] oldProtocol = response(NONCE, 1, 8765);
+        check(new Discovery.ResponseVerifier(NONCE, route).accept(
+                oldProtocol, oldProtocol.length, source) == null,
+                "legacy JPEG v1 discovery is not accepted by the WebRTC product");
+        byte[] wrongPort = response(NONCE, 2, 8765);
+        check(new Discovery.ResponseVerifier(NONCE, route).accept(
+                wrongPort, wrongPort.length, source) == null,
+                "legacy HTTP port cannot be used as an HTTPS endpoint");
     }
 
     private static void acceptsOnlyPrivateFreshResponseAndUsesFixedHttpsPort() throws Exception {

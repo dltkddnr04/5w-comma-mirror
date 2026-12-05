@@ -1,6 +1,6 @@
 # ADR 0004: Isolated WebRTC H.264 server boundary
 
-Status: implemented as an isolated development server; not connected to capture sources or product listeners.
+Status: superseded by the current WebRTC-only architecture documented in `docs/architecture.md`. This ADR records the original loopback prototype and is retained as history only.
 
 ## Decision
 
@@ -21,6 +21,6 @@ Peer count is bounded (eight, including offers being negotiated), signaling bodi
 
 ## Consequences and limitations
 
-Loopback-only ICE and signaling intentionally prevent testing peers on another device. A later LAN service requires a separate reviewed design for authenticated/authorized signaling, interface binding, privacy, network-change behavior, and deployment controls; changing only the bind address is insufficient. Current synthetic H.264 bytes validate signaling and packet arrival, not visual decoding or codec conformance. RTCP feedback is drained by the sender reader; PLI is not forwarded to a source because no source-control endpoint is integrated. After loss, recovery therefore depends on periodic source IDRs or reconnect and remains an M4 integration gate. The server does not yet connect to M1/M2 sources, and the existing JPEG viewer remains independent.
+At the time of this prototype, loopback-only ICE and signaling prevented testing peers on another device, and the existing JPEG viewer was independent. Those statements describe the original development stage, not the current product architecture. Current source adapters, authenticated LAN signaling, native encoder integration, browser viewer, and Android receiver are documented in `docs/architecture.md` and their implementation guides. Hardware capability and parked acceptance remain separate and unclaimed.
 
 No comma four encoder, four-feed source, Android decoder, or Gen5W hardware capability is claimed as tested. No actual camera or driver imagery is used. M4 must validate this server's integration with the source coordinator, source format/clock metadata, driver-consent lifecycle, actual H.264 decode/playback, multi-client behavior, and hardware/network performance before any product deployment decision.

@@ -79,6 +79,12 @@ completed first-install command is a no-op only when version, bundle,
 evidence, enrollment digest, hook, and active manual-only unit all match; any
 other existing install is refused rather than replaced by this flow.
 
+If a failed first run rolled the payload back but retained the private
+enrollment tombstone, the exact same bundle/version/evidence may be planned
+again only when the retained enrollment digest matches the prior transaction.
+Review a new plan and approve its new digest; do not reuse the old plan digest
+or copy credentials into the bundle. Any mismatch remains a hard refusal.
+
 For separately reviewed inactive placement or later updates, `plan-install`
 and `install` remain available. Their plan approval digest must match the
 exact plan output:
@@ -138,18 +144,22 @@ boot-enable command. CI runs the same bundled installer transaction code
 against a temporary fake root and in-memory service boundary; that rehearsal
 is synthetic software evidence and never target acceptance.
 
-This is a target-side placement tool for the optional WebRTC sender. It is
-separate from `comma/provision.py`; normal sender placement does not modify the
-installed JPEG preview, ZoomPilot checkout, renderer hook, account database,
-or OEM files. The separately approved hook action changes only the exact
-pinned renderer hook and its owned helpers.
+This is the target-side installation tool for the WebRTC-only sender. Normal
+placement does not modify ZoomPilot source, existing system accounts, or OEM
+files. The separately approved hook action changes only the exact pinned
+renderer hook and its owned helpers. It does not discover or remove files from
+another application or older installation; unowned paths are preserved or
+cause a collision refusal.
 Normal placement only puts an exact payload and disabled-by-default unit
 template under `/data/5w-comma-mirror-webrtc`; it does not register, reload,
 enable, or start a service. The project unit is written only to
 `/run/systemd/system`, which systemd documents as a system-unit search path
 ([`systemd.unit`](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#System%20Unit%20Search%20Path)).
-This runtime path avoids changing a read-only `/etc` root and the unit file does not persist
-across reboot. Explicit activation remains manual-only and never enables boot
+Before any registration, the runtime adapter requires one writable `/run`
+`tmpfs` mount and a writable effective mount for `/run/systemd/system` on the
+same filesystem. This fails closed if the target does not provide the volatile
+path; it does not remount `/` or write `/etc`. The unit does not persist across
+reboot. Explicit activation remains manual-only and never enables boot
 startup. No real activation was performed here.
 
 ## Current readiness
@@ -255,8 +265,8 @@ target evidence and reviewing the systemd/runtime assumptions.
 
 The real filesystem transaction implementation is shared with tests using a
 temporary directory, synthetic bundle and an in-memory service boundary. The
-tests cover first placement, update, preservation of private state and the
-legacy JPEG tree, plan approval mismatch, unknown destination ownership,
+tests cover first placement, update, preservation of private state and
+unowned data, plan approval mismatch, unknown destination ownership,
 tampered inputs, registered-service refusal, interruption and rollback,
 and removal that retains private configuration. Tests replace subprocess
 execution; they do not execute systemctl.
@@ -324,14 +334,13 @@ installed helper bytes before writing the approval marker. The updated hook
 reads that mode-0600 marker once when the UI process imports it and then sends
 owned RGBA frames only to the fixed `/data/5w-comma-mirror-webrtc/private/ui.sock`.
 It does not use the sender's network endpoint, alter ZoomPilot's systemd
-environment, or edit the old capture configuration. A missing or changed hook
+environment, or edit a capture configuration. A missing or changed hook
 blocks activation. After a successful activation, the UI process must be
 restarted through the normal supported UI lifecycle for the hook to observe
-the new marker. After deactivation, restart it again to restore the old
-loopback JPEG hook path. No legacy JPEG unit/config/source is removed or
-rewritten by these actions; the UI restart behavior itself still needs parked
-AGNOS validation. If the process cannot be restarted through the normal
-supported path, leave the sender inactive and retain the existing preview.
+the new marker. After deactivation, restart it again to stop the optional raw
+capture hook. The UI restart behavior itself still needs parked AGNOS
+validation. If the process cannot be restarted through the normal supported
+path, leave the sender inactive.
 
 The activation action writes the canonical private `approved` marker required
 by the sender, registers only the exact project unit, and starts it manually.
@@ -345,8 +354,7 @@ validated by the runtime supervisor. Activation refuses missing/stale target
 facts, an uninstalled or changing bundle, missing/invalid LAN enrollment or
 TLS files, unsafe file modes, fewer than one measured native V4L2 encoder
 session, an existing marker, or any non-exact/unknown systemd registration.
-It never changes ZoomPilot, the legacy service, stock system files, camera
-recording or vehicle controls.
+It never changes stock system files, camera recording or vehicle controls.
 
 Status is read-only:
 

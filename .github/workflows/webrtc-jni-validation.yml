@@ -261,7 +261,7 @@ jobs:
               "inactive_install": "pass", "explicit_activation": "pass",
               "fixed_ui_socket": "pass", "start_failure_rollback": "pass",
               "pinned_hook_plan_install_idempotence_rollback": "pass",
-              "legacy_jpeg_preserved": "pass", "system_manager_invocations": 0,
+              "unowned_state_preserved": "pass", "system_manager_invocations": 0,
               "boot_enable": False, "hardware_acceptance": "not-run",
               "release_eligible": False,
           }
@@ -353,7 +353,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/platform19/android-19"
           install -m 0644 "$android_jar" "$RUNNER_TEMP/platform19/android-19/android.jar"
           test -s "$RUNNER_TEMP/platform19/android-19/android.jar"
-      - name: Legacy JPEG discovery contract
+      - name: Secure WebRTC discovery contract
         run: bash android/host-tests/run-discovery-test.sh
       - name: CI repair regression contracts
         run: python3 -m unittest tests.test_webrtc_ci_repairs -v

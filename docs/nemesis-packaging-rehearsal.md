@@ -69,14 +69,10 @@ release gate can run against real files:
   rollback evidence. Keep unobserved results open; synthetic receipts cannot
   satisfy this gate.
 
-The old `.github/workflows/build.yml` signed path is scoped to the legacy
-preview and the `next-multiview` branch. It runs the legacy APK signing,
-certificate/API 19 verification, `scripts/package.py`, and checksum check;
-it is not a WebRTC product acceptance run. In the WebRTC product lane,
-`.github/workflows/webrtc-jni-validation.yml` builds unsigned candidates and
-host evidence. The new synthetic package rehearsal is run in its
-`host-acceptance` job. However, `scripts/sign_webrtc_release.sh`,
-`scripts/preflight_webrtc_manager_package.py`, and
-`scripts/check_webrtc_release_evidence.py` are not wired into that workflow
-for real signed product inputs or receipts. The PR/manual candidate workflows
-have read-only repository permissions and no signing secret or publish step.
+The old JPEG workflow and app build have been removed. The read-only
+`.github/workflows/webrtc-jni-validation.yml` workflow builds the maintained
+JNI diagnostic, API 19 product candidates and synthetic host evidence; the
+synthetic packaging rehearsal runs in its `host-acceptance` job. Protected
+signing remains separate in `webrtc-signed-candidate.yml`, and no CI job
+publishes a release. Actual signed package intake and parked hardware
+acceptance remain distinct gates.

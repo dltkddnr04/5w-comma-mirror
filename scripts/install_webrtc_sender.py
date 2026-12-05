@@ -46,6 +46,7 @@ MAX_TOTAL_BYTES = 96 * 1024 * 1024
 MAX_SYSTEMCTL_BYTES = 64 * 1024 * 1024
 SYSTEMCTL_CANDIDATES = ("/usr/bin/systemctl", "/bin/systemctl")
 SYSTEMD_UNIT_DIRECTORY = "/run/systemd/system"
+SYSTEMD_RUN_DIRECTORY = "/run"
 SENDER_READY_TIMEOUT_SECONDS = 30.0
 SENDER_READY_POLL_SECONDS = 0.25
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
@@ -61,6 +62,54 @@ MIN_TARGET_ENCODER_SESSIONS = 1
 
 class InstallError(RuntimeError):
     """Refused or failed an inactive sender installation transaction."""
+
+
+def _mountinfo_unescape(value: str) -> str:
+    return (value.replace("\\040", " ").replace("\\011", "\t")
+            .replace("\\012", "\n").replace("\\134", "\\"))
+
+
+def validate_volatile_systemd_path(mountinfo: str, run_device: int,
+                                   unit_device: int) -> None:
+    """Require writable tmpfs backing for /run and the transient unit directory."""
+    mounts = []
+    for line in mountinfo.splitlines():
+        before, separator, after = line.partition(" - ")
+        if not separator:
+            continue
+        left, right = before.split(), after.split()
+        if len(left) < 6 or len(right) < 3:
+            continue
+        mountpoint = _mountinfo_unescape(left[4])
+        mounts.append((mountpoint, right[0], set(left[5].split(",")),
+                       set(right[2].split(","))))
+    run_mounts = [mount for mount in mounts if mount[0] == SYSTEMD_RUN_DIRECTORY]
+    if len(run_mounts) != 1 or run_mounts[0][1] != "tmpfs":
+        raise InstallError("/run is not a single verified tmpfs mount; refusing systemd registration")
+    if "rw" not in run_mounts[0][2] or "ro" in run_mounts[0][2]:
+        raise InstallError("/run is read-only; refusing systemd registration")
+    unit_mounts = [mount for mount in mounts
+                   if SYSTEMD_UNIT_DIRECTORY == mount[0]
+                   or SYSTEMD_UNIT_DIRECTORY.startswith(mount[0].rstrip("/") + "/")]
+    if not unit_mounts:
+        raise InstallError("systemd runtime unit directory is outside verified /run")
+    unit_mount = max(unit_mounts, key=lambda mount: len(mount[0]))
+    if "rw" not in unit_mount[2] or "ro" in unit_mount[2]:
+        raise InstallError("systemd runtime unit directory is read-only")
+    if run_device != unit_device:
+        raise InstallError("systemd runtime unit directory is not on volatile /run")
+
+
+def _verify_runtime_systemd_mount(unit_directory: Path) -> None:
+    if unit_directory != Path(SYSTEMD_UNIT_DIRECTORY):
+        return
+    try:
+        mountinfo = Path("/proc/self/mountinfo").read_text(encoding="ascii")
+        run_device = Path(SYSTEMD_RUN_DIRECTORY).stat().st_dev
+        unit_device = unit_directory.stat().st_dev
+    except OSError as exc:
+        raise InstallError("cannot verify the volatile systemd runtime mount") from exc
+    validate_volatile_systemd_path(mountinfo, run_device, unit_device)
 
 
 class SimulatedCrash(BaseException):
@@ -506,6 +555,7 @@ class SystemdProjectBoundary:
         self.systemctl = verifier(systemctl_path, systemctl_sha256)
 
     def assert_inactive_and_unregistered(self):
+        _verify_runtime_systemd_mount(self.unit_directory)
         if self.unit_directory.is_symlink() or not self.unit_directory.is_dir():
             raise InstallError("systemd unit directory is missing or unsafe")
         unit = self.unit_directory / UNIT_NAME
@@ -532,6 +582,7 @@ class SystemdProjectBoundary:
         if (path != Path(SYSTEMD_UNIT_DIRECTORY) or resolved != path
                 or path.is_symlink()):
             raise InstallError("systemd runtime unit directory differs from the fixed trusted target")
+        _verify_runtime_systemd_mount(path)
         return SafeRoot(path, expected_uid=0, expected_gid=0)
 
     def _call(self, *args):

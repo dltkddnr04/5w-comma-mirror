@@ -58,61 +58,31 @@ hardware acceptance gates.
 
 ## Sender install/update integration (not target acceptance)
 
-The current WebRTC bundle is a staging package, not an installed service:
+The current `install.sh` bundle contains the WebRTC sender and its transaction
+code. It verifies an externally reviewed bundle manifest digest, exact target
+evidence, compatible enrollment, and a fresh plan before writing only
+`/data/5w-comma-mirror-webrtc` and the project's unit in
+`/run/systemd/system`. Normal placement stays inactive. Explicit parked
+activation is manual-only and never enables boot startup.
 
-- `scripts/stage_webrtc_sender.py:14-40` defines a separate data path and
-  `5w-comma-mirror-webrtc.service`; its unit currently assumes
-  `User=comma`, `/usr/local/venv/bin/python`, and pre-created private approval
-  and LAN configuration files.
-- `scripts/stage_webrtc_sender.py` validates a Linux ARM64 sender and copies
-  the pinned source/binary/unit into a new local stage. `manifest.json` hashes
-  each fixed project-owned file and mode; it states `activation_default:false`
-  and `unsigned-stage-untrusted`. Private operator data is deliberately
-  excluded from its inventory. The manifest is an integrity inventory, not a
-  signature or authenticity proof.
-- The staging `status` command rechecks its exact inventory, modes and
-  canonical manifest. `remove` accepts only that exact staged tree and an
-  empty private directory. Neither command invokes systemd or writes an AGNOS
-  target.
-- The transaction rehearsal's separate `install-state.json` is generated
-  only inside its disposable fake root. The rehearsal can now intake a staged
-  tree only when a reviewer supplies the exact `manifest.json` SHA-256 from
-  outside the bundle; it revalidates the binary as Linux ARM64 and keeps
-  activation disabled. This remains synthetic and is not an AGNOS installer.
-- `scripts/rehearse_webrtc_sender_transaction.py` tests an independent
-  temporary fake-root transaction and fake service manager. Its output is
-  always synthetic and `release_eligible: false`.
+The real systemd adapter refuses `/etc` and any unit directory other than the
+fixed runtime path. It also checks that `/run` is a single `tmpfs` mount and
+that `/run/systemd/system` shares its device before registering the unit. A
+read-only root therefore needs no remount; if the runtime mount is not volatile
+or writable, activation must fail closed. The installer does not alter other
+units, accounts, ZoomPilot recording, or OEM files. Unknown paths are preserved
+or rejected; the transaction does not migrate an older JPEG installation.
 
-The existing `comma/install.sh:4` entry point calls `comma.provision install`.
-That provisioner owns the existing JPEG service identity
-`5w-comma-mirror.service`, state `/data/5w-comma-mirror`, manifest versions
-1–3, and its renderer capture hook (`comma/provision.py:31-44, 765-908`). It
-performs systemd registration, readiness, and rollback (`comma/provision.py:
-828-907`); uninstall validates ownership and restores/removes its own hook and
-service (`comma/provision.py:958-1054`). It is not yet a transaction for the
-separate WebRTC stage. Reusing it unchanged would conflate the two service
-identities and capture lifecycles.
+Fake-root tests cover stage intake, installation, update, exact pinned hook
+transaction, explicit service lifecycle, readiness failure rollback,
+retry with the exact retained enrollment digest, removal and preservation of
+unowned data. The rehearsal never invokes a real service manager, and its
+results are synthetic only.
 
-The smallest safe integration is a separate, explicitly approved sender
-install operation which consumes the verified staged tree and writes only
-`/data/5w-comma-mirror-webrtc` plus its exact unit and ownership manifest. It
-must resolve the real non-root UI service account instead of assuming the
-stager's `comma` name, validate the exact target Python/imports, AGNOS ABI,
-systemd unit path and mount behavior, UI socket/capture hook contract, FFmpeg
-V4L2 encoder and device permissions, and enrolled private address/certificate
-before activation. Its readiness check must verify the child-owned authorized
-HTTPS listener and frame path without exposing credentials. Install/update,
-rollback, status and removal must be scoped to this new manifest; preserve the
-existing JPEG service and renderer state until a separately accepted cutover.
-If any fact is unknown or incompatible, leave the WebRTC tree staged and
-inactive. Do not create accounts, alter global system policy, or edit unrelated
-system files.
-
-Before that installer can be enabled on a parked comma four, collect the
-read-only target facts listed in `docs/webrtc-sender-stage.md` (AGNOS/ABI,
-actual service UID/GID and groups, Python imports, unit/data mounts, UI socket,
-VisionIPC layout, V4L2 capabilities, and certificate/address match). Then run
-the same install/readiness/rollback checks on that device while parked and
-confirm the JPEG preview can still be restored. None of the facts or tests in
-this document assert real AGNOS installation, target performance, Gen5W
-reception, OEM screen priority, or vehicle safety acceptance.
+Before target use, the operator must collect exact AGNOS/ABI/account/Python and
+filesystem evidence, validate `/run/systemd/system` mount and write behavior,
+verify pinned hook loading and raw UI capture, confirm the native V4L2
+constrained-baseline/CAVLC stream and recording coexistence, then test
+installation/update/rollback on parked hardware. Gen5W package compatibility,
+actual playback, resource impact, OEM priority and all performance goals remain
+separate hardware gates. No JPEG rollback or compatibility mode exists.

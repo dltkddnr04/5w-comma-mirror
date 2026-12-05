@@ -179,10 +179,10 @@ class WebRTCSenderInstallTest(unittest.TestCase):
                               2, approval, fault_hook=crash)
         return app
 
-    def test_install_update_and_remove_preserve_private_jpeg_and_exact_unit(self):
-        legacy = self.data / "5w-comma-mirror"
-        legacy.mkdir()
-        (legacy / "legacy-service-sentinel").write_bytes(b"keep legacy preview")
+    def test_install_update_and_remove_preserve_unowned_data_and_exact_unit(self):
+        unowned = self.data / "unowned-existing-state"
+        unowned.mkdir()
+        (unowned / "sentinel").write_bytes(b"keep unrelated state")
         with self._no_real_service_manager():
             app = self._app()
             self.assertEqual(self._install(app, 1), "installed-inactive")
@@ -218,7 +218,7 @@ class WebRTCSenderInstallTest(unittest.TestCase):
             self.assertEqual((destination / "private" / "lan.json").read_bytes(),
                              b"synthetic-private-configuration")
             self.assertFalse(app.status(self.evidence)["installed"])
-            self.assertEqual((legacy / "legacy-service-sentinel").read_bytes(), b"keep legacy preview")
+            self.assertEqual((unowned / "sentinel").read_bytes(), b"keep unrelated state")
             self.assertEqual(self.boundary.mutations, 0)
 
     def test_manual_service_activation_status_deactivation_and_recovery(self):
@@ -291,7 +291,7 @@ class WebRTCSenderInstallTest(unittest.TestCase):
         self.assertFalse((self.data / stager.NAME / "private/approved").exists())
 
         # A power loss after stop leaves only this exact unit registered; retry
-        # must unregister it without touching the existing JPEG tree.
+        # must unregister it without touching files outside this package.
         _, approval = app.plan_activate(self.evidence, self.evidence_sha)
         app.activate_service(self.evidence, self.evidence_sha, approval)
         _, deactivate_sha = app.plan_deactivate(self.evidence, self.evidence_sha)
@@ -369,10 +369,10 @@ class WebRTCSenderInstallTest(unittest.TestCase):
     def test_deactivation_requires_matching_approval_marker_or_explicit_recovery(self):
         from zoompilot import capture_hook
         app = self._installed_with_private_lan()
-        legacy = self.data / "5w-comma-mirror"
-        legacy.mkdir()
-        legacy_sentinel = legacy / "legacy-capture-config"
-        legacy_sentinel.write_bytes(b"preserve legacy JPEG configuration")
+        unowned = self.data / "unowned-existing-state"
+        unowned.mkdir()
+        sentinel = unowned / "capture-config"
+        sentinel.write_bytes(b"preserve unrelated configuration")
         _, activation_sha = app.plan_activate(self.evidence, self.evidence_sha)
         app.activate_service(self.evidence, self.evidence_sha, activation_sha)
         marker = self.data / stager.NAME / "private/approved"
@@ -392,7 +392,7 @@ class WebRTCSenderInstallTest(unittest.TestCase):
         self.assertFalse(self.boundary.active)
         self.assertFalse(self.boundary.registered)
         self.assertIsNone(capture_hook._load_managed_raw_ui_socket(marker))
-        self.assertEqual(legacy_sentinel.read_bytes(), b"preserve legacy JPEG configuration")
+        self.assertEqual(sentinel.read_bytes(), b"preserve unrelated configuration")
 
     def test_tampered_approval_marker_refuses_status_and_deactivation_without_mutation(self):
         app = self._installed_with_private_lan()
@@ -413,9 +413,9 @@ class WebRTCSenderInstallTest(unittest.TestCase):
 
     def test_activation_runtime_failure_rolls_back_only_sender_registration(self):
         app = self._installed_with_private_lan()
-        legacy = self.data / "5w-comma-mirror"
-        legacy.mkdir()
-        sentinel = legacy / "sentinel"
+        unowned = self.data / "unowned-existing-state"
+        unowned.mkdir()
+        sentinel = unowned / "sentinel"
         sentinel.write_bytes(b"preserve")
         _, activation_sha = app.plan_activate(self.evidence, self.evidence_sha)
         self.boundary.fail_at = "after-reload"
@@ -685,7 +685,7 @@ class WebRTCSenderInstallTest(unittest.TestCase):
                              b"synthetic sender executable fixture")
             self.assertFalse(app.fs.stat(install.TXN))
 
-    def test_unknown_destination_legacy_collision_is_refused_without_mutation(self):
+    def test_unknown_destination_collision_is_refused_without_mutation(self):
         destination = self.data / stager.NAME
         destination.mkdir()
         sentinel = destination / "not-ours"
@@ -839,6 +839,18 @@ class WebRTCSenderInstallTest(unittest.TestCase):
             with self.assertRaisesRegex(install.InstallError, "registered"):
                 guard.assert_inactive_and_unregistered()
 
+    def test_nonvolatile_runtime_path_refuses_before_systemd_inspection(self):
+        executable = Path("/usr/bin/systemctl")
+        guard = install.SystemdProjectBoundary(
+            str(executable), self.evidence["systemctl_sha256"],
+            path_verifier=lambda path, digest: executable)
+        with patch.object(install, "_verify_runtime_systemd_mount",
+                          side_effect=install.InstallError("/run is read-only ext4")), \
+                patch.object(install.subprocess, "run") as run:
+            with self.assertRaisesRegex(install.InstallError, "read-only ext4"):
+                guard.assert_inactive_and_unregistered()
+        run.assert_not_called()
+
     def test_runtime_target_checks_linux_arm64_and_local_account_identity(self):
         account = SimpleNamespace(pw_name="comma", pw_uid=1234, pw_gid=2345)
         groups = {2345: "comma", 3456: "video"}
@@ -964,6 +976,23 @@ class SenderReadinessBoundaryTests(unittest.TestCase):
         evidence["unit_directory"] = "/etc/systemd/system"
         with self.assertRaisesRegex(install.InstallError, "runtime unit path"):
             install.validate_target_evidence(evidence, allow_synthetic=True)
+
+    def test_runtime_unit_registration_requires_tmpfs_run_and_same_filesystem(self):
+        mountinfo = """35 25 8:1 / / rw,relatime - ext4 /dev/root rw
+36 35 0:32 / /run rw,nosuid,nodev - tmpfs tmpfs rw
+37 36 0:32 / /run/systemd/system rw,nosuid,nodev - tmpfs tmpfs rw
+"""
+        install.validate_volatile_systemd_path(mountinfo, 32, 32)
+        with self.assertRaisesRegex(install.InstallError, "single verified tmpfs"):
+            install.validate_volatile_systemd_path(mountinfo.replace("/run rw,nosuid,nodev - tmpfs", "/run rw,relatime - ext4"), 32, 32)
+        with self.assertRaisesRegex(install.InstallError, "read-only"):
+            install.validate_volatile_systemd_path(mountinfo.replace("/run rw,nosuid,nodev", "/run ro,nosuid,nodev"), 32, 32)
+        with self.assertRaisesRegex(install.InstallError, "unit directory is read-only"):
+            install.validate_volatile_systemd_path(mountinfo.replace("/run/systemd/system rw,nosuid,nodev", "/run/systemd/system ro,nosuid,nodev"), 32, 32)
+        with self.assertRaisesRegex(install.InstallError, "single verified tmpfs"):
+            install.validate_volatile_systemd_path(mountinfo + "38 36 0:44 / /run rw - tmpfs tmpfs rw\n", 32, 32)
+        with self.assertRaisesRegex(install.InstallError, "not on volatile /run"):
+            install.validate_volatile_systemd_path(mountinfo, 32, 44)
 
 
 if __name__ == "__main__":

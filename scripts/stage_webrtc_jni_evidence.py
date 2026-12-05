@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import zipfile
 
-from scripts.check_webrtc_aar import MACHINES, native_api, unique_read
+from scripts.android_native import MACHINES, native_api, unique_read
 from scripts.verify_webrtc_release_apk import PACKAGE as PRODUCT_PACKAGE
 
 

@@ -7,7 +7,7 @@ import re
 import subprocess
 import zipfile
 
-from scripts.check_webrtc_aar import MACHINES, native_api, unique_read
+from scripts.android_native import MACHINES, native_api, unique_read
 from scripts.stage_webrtc_jni_evidence import GATE_FILES, capture, sha256
 from scripts.verify_webrtc_release_apk import ACTIVITY, PACKAGE, assert_badging, assert_signer, release_version
 

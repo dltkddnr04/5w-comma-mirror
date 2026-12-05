@@ -112,10 +112,10 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
 
         data = fake_root / "data"
         data.mkdir(mode=0o700)
-        legacy = data / "5w-comma-mirror"
-        legacy.mkdir(mode=0o700)
-        legacy_file = legacy / "legacy-jpeg-state"
-        legacy_file.write_bytes(b"must remain unchanged")
+        unowned = data / "unowned-existing-state"
+        unowned.mkdir(mode=0o700)
+        unowned_file = unowned / "sentinel"
+        unowned_file.write_bytes(b"must remain unchanged")
 
         def new_app(root, boundary):
             fs = installer.SafeRoot(root)
@@ -157,10 +157,10 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
 
         failed_data = fake_root / "data-failed-start"
         failed_data.mkdir(mode=0o700)
-        failed_legacy = failed_data / "5w-comma-mirror"
-        failed_legacy.mkdir(mode=0o700)
-        failed_legacy_file = failed_legacy / "legacy-jpeg-state"
-        failed_legacy_file.write_bytes(b"must remain unchanged")
+        failed_unowned = failed_data / "unowned-existing-state"
+        failed_unowned.mkdir(mode=0o700)
+        failed_unowned_file = failed_unowned / "sentinel"
+        failed_unowned_file.write_bytes(b"must remain unchanged")
         failed_boundary = installer.FakeServiceBoundary(fail_at="after-reload")
         fs, app = new_app(failed_data, failed_boundary)
         try:
@@ -186,15 +186,15 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
             if ((private / "approved").exists() or failed_boundary.active or failed_boundary.registered
                     or failed_boundary.boot_enabled):
                 raise ValueError("failed start did not roll back only the project unit and marker")
-            if failed_legacy_file.read_bytes() != b"must remain unchanged":
-                raise ValueError("legacy JPEG state changed during failed activation")
+            if failed_unowned_file.read_bytes() != b"must remain unchanged":
+                raise ValueError("unowned state changed during failed activation")
         finally:
             fs.close()
 
         if sentinel.read_text(encoding="ascii") != "synthetic-only\n":
             raise ValueError("fake-root sentinel changed")
-        if legacy_file.read_bytes() != b"must remain unchanged":
-            raise ValueError("legacy JPEG state changed during fake lifecycle")
+        if unowned_file.read_bytes() != b"must remain unchanged":
+            raise ValueError("unowned state changed during fake lifecycle")
         if not sentinel.is_file() or not fake_root.is_relative_to(Path(temporary).resolve()):
             raise ValueError("rehearsal escaped its fake root")
         with patch.object(install_capture, "UPSTREAM_BLOB", synthetic_renderer_sha):
@@ -367,7 +367,7 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
         "pinned_hook_plan_install_idempotence_rollback": "pass",
         "parked_install_run": "pass", "parked_repeat_noop": "pass",
         "parked_start_failure_rollback": "pass",
-        "legacy_jpeg_preserved": "pass", "system_manager_invocations": 0,
+        "unowned_state_preserved": "pass", "system_manager_invocations": 0,
         "boot_enable": False, "hardware_acceptance": "not-run", "release_eligible": False,
     }
 

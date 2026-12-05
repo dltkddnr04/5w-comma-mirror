@@ -72,5 +72,5 @@ filesystem ownership, the installed manifest and mount behavior, staged
 binary/runtime compatibility, sender and capture readiness, boot and private
 LAN behavior, and actual rollback/removal without disturbing the existing
 installation. This rehearsal exercises only the WebRTC project-owned paths
-and its synthetic manifest. It does not migrate the installed JPEG preview
-or exercise a real service manager.
+and its synthetic manifest. There is no JPEG migration path. It does not
+exercise a real service manager.

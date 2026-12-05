@@ -133,7 +133,7 @@ class WebRTCSenderBundleTests(unittest.TestCase):
             self.assertEqual(report["parked_install_run"], "pass")
             self.assertEqual(report["parked_repeat_noop"], "pass")
             self.assertEqual(report["parked_start_failure_rollback"], "pass")
-            self.assertEqual(report["legacy_jpeg_preserved"], "pass")
+            self.assertEqual(report["unowned_state_preserved"], "pass")
             self.assertEqual(report["system_manager_invocations"], 0)
             self.assertFalse(report["release_eligible"])
             self.assertEqual(stager.status(stage), staged)

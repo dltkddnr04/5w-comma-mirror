@@ -28,7 +28,7 @@ verify=(--manifest "$manifest" --abi "$abi" --native "$native" --elf-report "$re
         --version "$version" --version-code "$code")
 python3 -m scripts.verify_webrtc_product_candidate "${verify[@]}"
 mkdir -p "$stage/classes" "$stage/zip/lib/$abi"
-viewer="$repo/android/app/src/main/java/com/nemesis/viewer"
+viewer="$repo/android/webrtc-product/java/com/nemesis/viewer"
 peer="$repo/android/native-receiver/java/com/nemesis/viewer/diagnostic"
 surface="$repo/android/receiver-surface/java/com/nemesis/viewer/diagnostic"
 javac --release 8 -classpath "$platform" -d "$stage/classes" \

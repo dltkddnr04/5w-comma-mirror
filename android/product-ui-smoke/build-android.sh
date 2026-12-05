@@ -21,7 +21,7 @@ done
 (cd "$repo" && python3 - "$library" <<'PY'
 from pathlib import Path
 import sys
-from scripts.check_webrtc_aar import native_api
+from scripts.android_native import native_api
 path = Path(sys.argv[1])
 if not path.is_file() or path.stat().st_size > 64 * 1024 * 1024 or native_api(path.read_bytes(), "x86") != 19:
     sys.exit("Expected Android API 19 x86 receiver library")

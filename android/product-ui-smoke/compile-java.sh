@@ -7,7 +7,7 @@ java_bin="${JAVA_HOME:+$JAVA_HOME/bin/}"
 platform="$1"
 [[ -f "$platform" && -d "$2" ]]
 product="$repo/android/webrtc-product/java/com/nemesis/viewer"
-viewer="$repo/android/app/src/main/java/com/nemesis/viewer"
+viewer="$repo/android/webrtc-product/java/com/nemesis/viewer"
 peer="$repo/android/native-receiver/java/com/nemesis/viewer/diagnostic"
 surface="$repo/android/receiver-surface/java/com/nemesis/viewer/diagnostic"
 "${java_bin}javac" --release 8 -classpath "$platform" -d "$2" \

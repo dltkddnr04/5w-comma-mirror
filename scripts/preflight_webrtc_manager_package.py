@@ -14,7 +14,7 @@ import subprocess
 import zipfile
 import xml.etree.ElementTree as ET
 
-from scripts.check_webrtc_aar import native_api, unique_read
+from scripts.android_native import native_api, unique_read
 from scripts.verify_webrtc_release_apk import (
     ACTIVITY, PACKAGE, assert_badging, assert_signer, release_version,
 )

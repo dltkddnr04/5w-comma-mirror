@@ -18,15 +18,11 @@ import java.util.List;
 
 /** Tokenless nonce-based UDP discovery. Call off the UI thread. */
 public final class Discovery {
-    static final int LEGACY_UDP_PORT = 8767;
     static final int HTTPS_UDP_PORT = 8770;
-    /** Existing JPEG viewer's HTTP service port and legacy discovery contract. */
-    public static final int LEGACY_HTTP_PORT = 8765;
     /** HTTPS offer endpoint port; the unauthenticated UDP port hint never selects a port. */
     public static final int SECURE_HTTPS_PORT = 8769;
     public static final int DEFAULT_TIMEOUT_MS = 800;
     private static final byte[] MAGIC = new byte[] {'C', '5', 'W', 'D'};
-    private static final int LEGACY_VERSION = 1;
     private static final int HTTPS_VERSION = 2;
     static final int HTTPS_ATTEMPTS = 3;
     private static final int SOCKET_RETRY_PAUSE_MS = 100;
@@ -86,26 +82,17 @@ public final class Discovery {
         private boolean accepted;
 
         private final NetworkRoute route;
-        private final int version;
-        private final int expectedPort;
-
         ResponseVerifier(byte[] nonce, NetworkRoute route) {
-            this(nonce, route, HTTPS_VERSION, SECURE_HTTPS_PORT);
-        }
-
-        ResponseVerifier(byte[] nonce, NetworkRoute route, int version, int expectedPort) {
             if (nonce == null || nonce.length != NONCE_BYTES || route == null || !route.eligible()) {
                 throw new IllegalArgumentException("a 16-byte nonce and one valid private IPv4 route are required");
             }
             this.nonce = nonce.clone();
             this.route = route;
-            this.version = version;
-            this.expectedPort = expectedPort;
         }
 
         synchronized Result accept(byte[] data, int length, InetAddress source) {
             if (accepted) return null;
-            Result result = verify(data, length, nonce, source, route, version, expectedPort);
+            Result result = verify(data, length, nonce, source, route);
             if (result != null) accepted = true;
             return result;
         }
@@ -161,8 +148,7 @@ public final class Discovery {
     /** Send at most three v2 broadcasts, bound to just the requested eligible route. */
     public static Result discover(NetworkRoute route, Cancellation cancellation) throws IOException {
         return retry(route, cancellation, Discovery::eligibleRoutes,
-                (chosen, nonce, stop) -> query(chosen, nonce, HTTPS_VERSION, SECURE_HTTPS_PORT,
-                        DEFAULT_TIMEOUT_MS, stop));
+                (chosen, nonce, stop) -> query(chosen, nonce, DEFAULT_TIMEOUT_MS, stop));
     }
 
     static Result retry(NetworkRoute route, Cancellation cancellation, RouteSnapshot snapshot,
@@ -205,38 +191,26 @@ public final class Discovery {
         throw new IOException("Selected route changed; choose it again");
     }
 
-    /** Legacy clients keep their one-shot v1 JPEG/HTTP discovery behavior. */
-    public static Result discoverLegacy() throws IOException {
-        return discoverLegacy(DEFAULT_TIMEOUT_MS);
-    }
-
-    public static Result discoverLegacy(int timeoutMs) throws IOException {
-        NetworkRoute route = selectRoute(enumerateRoutes());
-        return query(route, nonce(), LEGACY_VERSION, LEGACY_HTTP_PORT,
-                Math.max(1, Math.min(DEFAULT_TIMEOUT_MS, timeoutMs)), new Cancellation());
-    }
-
     private static byte[] nonce() {
         byte[] nonce = new byte[NONCE_BYTES];
         RANDOM.nextBytes(nonce);
         return nonce;
     }
 
-    private static Result query(NetworkRoute route, byte[] nonce, int version, int expectedPort,
-                                int timeout, Cancellation cancellation) throws IOException {
-        int discoveryPort = version == HTTPS_VERSION ? HTTPS_UDP_PORT : LEGACY_UDP_PORT;
+    private static Result query(NetworkRoute route, byte[] nonce, int timeout,
+                                Cancellation cancellation) throws IOException {
         byte[] request = new byte[REQUEST_BYTES];
         System.arraycopy(MAGIC, 0, request, 0, MAGIC.length);
-        request[4] = (byte) version;
+        request[4] = (byte) HTTPS_VERSION;
         System.arraycopy(nonce, 0, request, 5, nonce.length);
-        ResponseVerifier verifier = new ResponseVerifier(nonce, route, version, expectedPort);
+        ResponseVerifier verifier = new ResponseVerifier(nonce, route);
         long deadline = System.nanoTime() + timeout * 1_000_000L;
         DatagramSocket socket = new DatagramSocket(null);
         try {
             if (!cancellation.attach(socket)) return null;
             socket.bind(new InetSocketAddress(route.local, 0));
             socket.setBroadcast(true);
-            socket.send(new DatagramPacket(request, request.length, route.broadcast, discoveryPort));
+            socket.send(new DatagramPacket(request, request.length, route.broadcast, HTTPS_UDP_PORT));
             byte[] buffer = new byte[RESPONSE_BYTES + 1];
             DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
             while (!cancellation.cancelled()) {
@@ -250,7 +224,7 @@ public final class Discovery {
                 } catch (SocketTimeoutException expired) {
                     return null;
                 }
-                if (packet.getPort() != discoveryPort) continue;
+                if (packet.getPort() != HTTPS_UDP_PORT) continue;
                 Result result = verifier.accept(packet.getData(), packet.getLength(), packet.getAddress());
                 if (result != null && !cancellation.cancelled()) return result;
             }
@@ -327,15 +301,15 @@ public final class Discovery {
     }
 
     private static Result verify(byte[] data, int length, byte[] nonce, InetAddress source,
-                                 NetworkRoute route, int version, int expectedPort) {
+                                 NetworkRoute route) {
         if (data == null || data.length < length || length != RESPONSE_BYTES || !(source instanceof Inet4Address)
                 || !route.contains(source) || !isPrivateIpv4(source.getAddress())) return null;
         for (int i = 0; i < MAGIC.length; i++) if (data[i] != MAGIC[i]) return null;
-        if ((data[4] & 0xff) != version) return null;
+        if ((data[4] & 0xff) != HTTPS_VERSION) return null;
         for (int i = 0; i < NONCE_BYTES; i++) if (data[5 + i] != nonce[i]) return null;
         int advertisedPort = ((data[21] & 0xff) << 8) | (data[22] & 0xff);
-        if (advertisedPort != expectedPort) return null;
-        return new Result(source.getHostAddress(), expectedPort);
+        if (advertisedPort != SECURE_HTTPS_PORT) return null;
+        return new Result(source.getHostAddress(), SECURE_HTTPS_PORT);
     }
 
     private static boolean usableHost(byte[] address, int prefix) {

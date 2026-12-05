@@ -6,7 +6,7 @@ import re
 import runpy
 import subprocess
 
-from scripts.check_webrtc_aar import MACHINES, native_api
+from scripts.android_native import MACHINES, native_api
 from scripts.stage_webrtc_jni_evidence import sha256
 
 

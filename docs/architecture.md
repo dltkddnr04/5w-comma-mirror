@@ -1,60 +1,49 @@
-# Architecture status
+# Architecture and acceptance status
 
-## Current release path
+## Product path
 
-The previously released preview is a single-feed JPEG pull system. Its
-ZoomPilot renderer hook copies the final CPU framebuffer while the old sender
-reports viewer interest, then a worker encodes and publishes JPEG over
-loopback HTTP. The Gen5W/browser clients consume that JPEG endpoint. This is
-legacy preview behavior; it is not the next-generation media path or a JPEG
-fallback for the new adapters. Its documented capture limit is 5 FPS.
+The product runtime is WebRTC-only. The comma sender acquires the final
+ZoomPilot UI through an opt-in renderer hook and can read the existing wide and
+narrow VisionIPC sources without changing their producers. A persistent native
+V4L2 H.264 backend feeds bounded CMIP access units into the authenticated
+WebRTC publisher. The Gen5W app receives H.264 through the maintained JNI
+receiver and renders to Android surfaces. Browser viewing uses authenticated
+HTTPS signaling and WebRTC. The former JPEG/HTTP polling implementation and
+its Android application/build are removed; no JPEG fallback is provided.
 
-## M2 read-only sources
+## Feed and privacy policy
 
-The source-adapter stage keeps the canonical registry `[ui, wide, narrow,
-driver]` and provides separate inputs:
+The canonical IDs remain `[ui, wide, narrow, driver]`. Public product playback
+supports UI, Wide Road, and Narrow Road. Driver is unavailable by default and
+is not subscribed, encoded, or transmitted by the product viewer. The driver
+source/DM research adapters are not a product path. No remote touch/input,
+vehicle control, driving restriction, OEM warning, rear-camera priority, or
+stock ZoomPilot recording behavior is changed.
 
-- `ui`: owned raw RGBA bytes copied from the final `rl.cpu.screen()` buffer and
-  emitted by a worker through typed local `AF_UNIX` IPC. The pinned optional
-  capture hook and private receiver are connected behind the explicit
-  `ZOOMPILOT_RAW_UI_IPC=1` opt-in; the legacy JPEG path remains the default.
-  No encoding or IP networking runs in the renderer callback. No hook is
-  installed or enabled on a device.
-- `wide` / `narrow`: a passive reader for already-published H.264
-  `livestream*EncodeData` topics, plus an independent raw NV12 `camerad`
-  VisionIPC source. The H.264 reader does not start the conditional live
-  publisher; absent packets are reported unavailable. A source selector is
-  provided by the hardware-independent `FeedCoordinator`, with H.264 versus
-  NV12 chosen explicitly rather than discovered automatically. Raw frames are copied from borrowed shared buffers, and
-  H.264 waits for codec config plus IDR after loss. Buffer orientation, reader
-  capacity and live-topic availability still require device validation.
-- `driver`: consent-gated cabin and read-only `DriverStateV2` data. Samples
-  join by frame ID and expire using their own timestamp clock domains. No
-  overlay is emitted because coordinate alignment is unproven; the cabin
-  dialog and its state changes are not reused. Consent is an adapter-level
-  grant only; no user consent UI or delivery path is integrated yet.
+UI capture is opt-in and copies owned RGBA bytes to a bounded local Unix
+socket. Camera paths retain source format metadata and use bounded source and
+encoder workers. The production encoder selection is explicit V4L2; libx264 is
+only for synthetic test fixtures. Unavailable or incompatible formats fail
+closed. Network signaling is authenticated HTTPS with enrolled trust and a
+private interface/subnet allowlist. Development listeners remain loopback.
 
-Ordinary device road encoding is HEVC. Separate H.264 `livestream*EncodeData`
-topics are conditional on ZoomPilot's existing live-stream process. The
-adapters may read those topics only if another actor already publishes them;
-they do not change `IsLiveStreaming`, start `webrtcd`, request keyframes, or
-alter existing stream sessions. No source selection or existing stream state
-has been hardware-verified. See [ADR 0003](adr/0003-read-only-source-adapters.md)
-and [pinned source evidence](../zoompilot/ROAD_FEED.md).
+Systemd registration is manual and current-boot only. The installer targets
+`/run/systemd/system`, verifies `/run` is a single tmpfs mount and the unit
+directory shares its filesystem, never remounts `/`, and does not write
+`/etc`. There is no boot-enable operation. A platform that does not satisfy
+the runtime-mount check is rejected.
 
-## Not connected yet
+## Verification versus target behavior
 
-M2 source adapters and the hardware-independent `FeedCoordinator` are not
-connected to a real encoder, sender, WebRTC server/client, Android decoder,
-browser renderer, or Gen5W display. The coordinator fails closed when asked to
-use an unavailable encoding/transport backend.
-The new path does not add JPEG or MJPEG fallback. Source adapters are software
-tested with synthetic bindings only; they are not evidence that real camera or
-driver frames are being captured on comma four.
+The repository includes synthetic H.264/browser/Android checks, Go concurrency
+and transport tests, Python source/installer tests, API 19 compilation, and
+fake-root transaction rehearsal. These tests establish software contracts and
+synthetic rendering only. They do not prove camera capture, V4L2 negotiation,
+encoder profile/SPS, recorder coexistence, installed UI hook loading, actual
+Gen5W ABI/MediaCodec behavior, OEM display priority, or target install/update/
+rollback.
 
-The target policy remains 20 FPS for the primary feed, 5 FPS for each
-secondary feed, 50 ms primary pacing, and end-to-end latency at or below
-100 ms. These are acceptance goals, not achieved measurements. Hardware
-encoding/decoding, reader-slot headroom, CPU/GPU use, memory bandwidth,
-recording coexistence, actual Gen5W decode support, and latency all remain
-unverified.
+The design goals remain primary 20 FPS, secondary 5 FPS, and end-to-end
+latency at or below 100 ms. They are not measured performance claims. See
+[validation gates](validation.md) and
+[pinned source evidence](../zoompilot/ROAD_FEED.md).

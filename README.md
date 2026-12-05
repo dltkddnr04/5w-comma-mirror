@@ -1,14 +1,15 @@
 # 5W Comma Mirror
 
-Read-only mirroring for parked evaluation on a Hyundai Gen5W and comma four. The released single-feed viewer remains the legacy preview path. M2 now contains source-adapter modules for ZoomPilot UI, road-camera VisionIPC, and consent-gated driver data, but they are not connected to a sender, WebRTC transport, Android decoder, or display yet. See [current architecture status](docs/architecture.md).
+Read-only, WebRTC-only mirroring for parked evaluation on Hyundai Gen5W and comma four. The current product path uses a maintained native WebRTC receiver and a separately installed comma sender. The former JPEG/HTTP polling implementation has been removed; there is no JPEG fallback or migration mode.
 
-- [Architecture](docs/architecture.md)
-- [M2 source-adapter decision](docs/adr/0003-read-only-source-adapters.md)
-- [Superseded M1 transport exploration](docs/adr/0002-read-only-multiview.md)
-- [Upstream compatibility](docs/compatibility.md)
-- [Installation](docs/installation.md)
-- [Acceptance gates](docs/validation.md)
+- [Architecture and acceptance status](docs/architecture.md)
+- [Installation and update](docs/webrtc-sender-installation.md)
+- [Validation gates](docs/validation.md)
+- [Android WebRTC build and compatibility](docs/android-webrtc.md)
 - [APK signing and recovery](docs/signing.md)
-- [Builds](https://github.com/dltkddnr04/5w-comma-mirror/actions/workflows/build.yml)
+- [Pinned ZoomPilot source evidence](zoompilot/ROAD_FEED.md)
+- [Actions candidate workflow](https://github.com/dltkddnr04/5w-comma-mirror/actions/workflows/webrtc-candidate.yml)
 
-The preview targets an existing NEMESIS 1.16.9 installation. Hardware acceptance is pending. Confirm the vehicle is parked and use an isolated local network for any test with actual camera imagery.
+The app retains package ID `io.github.dltkddnr04.commamirror` and HMG-API launcher activity `com.nemesis.viewer.MainActivity`. A previously installed JPEG edition is not compatible with the WebRTC-only build and must be removed before installing the replacement. Historical releases remain available as historical artifacts; this repository no longer builds or maintains their runtime.
+
+Software tests do not establish hardware acceptance. Actual comma capture/encoding, Gen5W decode/display, parked installation/update/rollback and OEM display priority remain separate acceptance gates. Do not infer road-use suitability or measured FPS/latency from synthetic tests.

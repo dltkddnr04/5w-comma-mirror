@@ -76,5 +76,5 @@ V4LEncoder, while actual supported formats, downscaling, controls, profile,
 keyframe response, multi-session limits, and recorder coexistence still
 require a parked test on the target AGNOS/kernel.
 
-This does not change the existing JPEG sender or install/activate a service.
-No Driver feed or remote input is supported.
+This helper is used only by the WebRTC sender package. The helper itself does
+not install or activate a service. No Driver feed or remote input is supported.

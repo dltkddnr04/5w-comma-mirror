@@ -164,14 +164,12 @@ are still required.
 
 | Viewer | Discovery | Offered endpoint |
 |---|---|---|
-| JPEG preview | C5WD v1, UDP 8767 | Existing HTTP 8765 |
 | WebRTC product | C5WD v2, UDP 8770 | Existing HTTPS 8769 |
 
 The sender responds to v2 only on the enrolled subnet and interface. A sender
 configured with a different HTTPS port is available through manual entry.
-Older WebRTC builds that use the v1 discovery probe also require manual entry
-with the new sender. The JPEG protocol and ports remain available to the
-legacy viewer independently.
+The Android product accepts only the authenticated WebRTC discovery hint and
+HTTPS offer endpoint. The retired JPEG viewer and sender are not supported.
 
 Run `bash webrtc/lan-smoke.sh --discovery` on a disposable Linux runner with
 network namespace support. It configures both veth broadcast addresses and

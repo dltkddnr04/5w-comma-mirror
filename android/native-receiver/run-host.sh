@@ -17,7 +17,7 @@ cmake --build "$build" --target comma_receiver --parallel 4
 build="$(cd "$build" && pwd)"
 mkdir -p "$build/classes"
 java_dir="$probe/java/com/nemesis/viewer/diagnostic"
-viewer="$repo/android/app/src/main/java/com/nemesis/viewer"
+viewer="$repo/android/webrtc-product/java/com/nemesis/viewer"
 "$JAVA_HOME/bin/javac" --release 8 -d "$build/classes" \
     "$java_dir/NativeReceiver.java" "$java_dir/JniReceiveSmoke.java" \
     "$viewer/LanOfferClient.java" "$viewer/ViewerSession.java" \

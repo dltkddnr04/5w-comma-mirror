@@ -3,20 +3,20 @@
 All source references in this document are pinned to
 [`62258a0d7ca1cbcf2267013bf2f77319fddb3ba0`](https://github.com/zoompilot/zoompilot/commit/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0).
 The raw UI source has an opt-in hook through `capture_hook.py` and a private
-local `AF_UNIX` receiver. Development can enable it with
-`ZOOMPILOT_RAW_UI_IPC=1`. The sender's manual activation marker selects only
+local `AF_UNIX` receiver. The sender's manual activation marker selects only
 the fixed private `ui.sock`; the marker is read once when the UI process imports
-the hook. Without the marker, the existing JPEG capture branch is unchanged.
-The optional sender installer checks for the exact pinned hook and preserves
-the separate legacy JPEG service. Creating or removing the marker requires a
-ZoomPilot UI process restart to change the selected capture path. None of
-these facts prove target activation or hardware operation.
+the hook. Without the marker, this project's capture hook does nothing. There
+is no JPEG capture branch or HTTP publisher in this repository. The optional
+sender installer checks for the exact pinned hook and owns only its exact
+renderer patch and helper files. Creating or removing the marker takes effect
+when the UI process next imports the hook. None of these facts prove target
+activation or hardware operation.
 
 ## Feed mapping and selected road source
 
 | Canonical feed | ZoomPilot source | Adapter state |
 | --- | --- | --- |
-| `ui` | Final Raylib CPU framebuffer | Opt-in renderer hook, owned RGBA snapshot, bounded local `AF_UNIX` receiver and installer helper packaging are implemented; default remains the legacy JPEG branch. |
+| `ui` | Final Raylib CPU framebuffer | Opt-in renderer hook, owned RGBA snapshot, bounded local `AF_UNIX` receiver and installer helper packaging are implemented; no capture occurs until explicitly approved. |
 | `wide` | `camerad` / `VISION_STREAM_WIDE_ROAD` (VisionIPC stream 2); conditional `livestreamWideRoadEncodeData` H.264 | Raw NV12 and passive H.264 adapters can be selected explicitly by `feed_coordinator.py`; target binding, reader budget, and H.264 publisher availability are untested. |
 | `narrow` | `camerad` / `VISION_STREAM_NARROW_ROAD` (VisionIPC stream 0); conditional `livestreamNarrowRoadEncodeData` H.264 | Same as `wide`. |
 | `driver` | `camerad` / `VISION_STREAM_CABIN` (stream 1), joined to `driverStateV2` by `frameId` | Consent-gated owned-frame/model adapter and lazy pinned API readers implemented in `driver_source.py`; physical VisionIPC unsubscribe remains gated. No overlay is emitted. |

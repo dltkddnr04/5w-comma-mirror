@@ -6,21 +6,14 @@ Distribution APKs use the project's RSA-3072 key. Local release builds and trust
 
 The SHA-256 fingerprint is `e432234fbeec48a539c39bc7071c7d077f0e897e73e4bfa0b324dd0a03b5302e`. The build reads it from [android/release-cert-sha256.txt](../android/release-cert-sha256.txt).
 
-## Local release builds
+## Candidate and release builds
 
-Use JDK 17 and the Android SDK with platform 35 and Build Tools 35.0.0. Keep `secrets/comma-mirror-release.jks` and the credentials file `secrets/signing.env` under the ignored `secrets/` directory. The directory should have mode `0700` and both files mode `0600`.
-
-The credentials file exports `ANDROID_SIGNING_STORE_PASSWORD`, `ANDROID_SIGNING_KEY_ALIAS` and `ANDROID_SIGNING_KEY_PASSWORD`. Load it in a subshell so the values remain scoped to that build. Set `ANDROID_SIGNING_KEYSTORE` only to use an alternate path to the same key.
-
-```bash
-(
-    . ./secrets/signing.env
-    bash scripts/build_preview_apk.sh
-    python3 scripts/package.py android/app/build/sdk-preview/CommaMirror.apk
-)
-```
-
-The build fails if credentials or the keystore are missing, the signer differs from the pinned certificate, or v1 verification fails. The Gradle debug build is for local development.
+The repository builds unsigned WebRTC candidates. A candidate is not a
+distribution APK and must not be installed over the signed product. Do not
+use an ad-hoc local signing command. Distribution signing is performed only
+by the protected workflow below, which checks the exact candidate artifact,
+package identity, ABI, version, existing certificate fingerprint and API 19
+v1 signature requirement before packaging.
 
 ## GitHub Actions
 
@@ -101,4 +94,6 @@ It then verifies the existing pinned signer and v1 signature before
 creating Manager and USB archives with the same signed bytes. The wrapper
 does not publish a release, install anything, or use secrets outside its
 configured build step. Receipt of a signed APK is not hardware acceptance.
-The previous APK-only packaging command remains available for legacy use.
+The old JPEG APK build path and APK-only packaging command were removed. The
+published JPEG releases remain historical artifacts and are not supported as
+an update or runtime fallback.

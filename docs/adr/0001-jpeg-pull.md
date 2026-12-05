@@ -1,9 +1,11 @@
 # ADR 0001 — Latest-frame JPEG pull for the parked preview
 
-> **Status:** This remains the transport decision for the released single-feed
-> preview only. It is not a JPEG fallback for the M2 multi-feed source path;
-> M2 does not connect new sources to this publisher. See
-> [ADR 0003](0003-read-only-source-adapters.md).
+> **Status: Retired.** This ADR records the historical design of the former
+> single-feed preview. Its JPEG sender, HTTP endpoint, Android poller and build
+> path have been removed. No compatibility or fallback path is maintained.
+> The current product decision is authenticated WebRTC; see
+> [ADR 0003](0003-read-only-source-adapters.md) and
+> [the architecture](../architecture.md).
 
 | Option | Source and receiver cost | Compatibility and latency |
 | --- | --- | --- |
