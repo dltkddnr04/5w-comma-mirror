@@ -64,7 +64,7 @@ fi
         fi
         exec "$@"
     )
-    runner_uid=$1 runner_gid=$2
+    runner_uid=$1 runner_gid=$2 smoke_dir=$4
     export COMMA_LAN_DISCOVERY_SMOKE="$3"
 
     # Neither namespace has a default route. Move the peer before assigning
@@ -125,4 +125,4 @@ fi
     wait "$publisher_pid"
     publisher_pid=
     grep -Fx LAN_LOOPBACK_PUBLISHER_PASS publisher.log
-' lan-smoke "$(id -u)" "$(id -g)" "$discovery"
+' lan-smoke "$(id -u)" "$(id -g)" "$discovery" "$smoke_dir"
