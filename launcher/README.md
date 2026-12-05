@@ -44,7 +44,9 @@ The checked Android component remains
 
 Use the official [HMG-API 1.1.0 mod SDK](https://github.com/Open-HMG/HMG-API/releases/download/v1.1.0/hmgapi-mod-sdk-1.1.0.zip)
 with SHA-256 `2e4eba9f370b5536d1e38bdf12cba5436fdb2c784505842e1ccd6660e9d5ef8f`.
-Verify the archive before extraction and build on Linux with Java, Python 3,
+The [official release asset metadata](https://api.github.com/repos/Open-HMG/HMG-API/releases/tags/v1.1.0)
+provides this digest. Verify the archive before extracting it separately for
+signing, and build on Linux with Java, Python 3,
 `zip` and `unzip`. From the repository root:
 
 ```sh
@@ -55,14 +57,16 @@ OUT="$PWD/out/hmgapi-launcher-work" \
 
 # Use the UUID from the established author identity (not a new key).
 python3 launcher/package.py \
-  --sdk "$HMGAPI_SDK" \
+  --sdk-archive "$HMGAPI_SDK_ZIP" \
   --signed-mod out/hmgapi-launcher-work/packages/comma-mirror-0.1.1.zip \
   --author-uuid "$HMGAPI_AUTHOR_UUID" \
   --out out/hmgapi-launcher-release
 ```
 
 The output has the signed mod, the separate NEMESIS package, a separate
-NEMESIS USB archive, and SHA-256 checksums. The wrapper checks the signature
+NEMESIS USB archive, and SHA-256 checksums. The wrapper verifies the official
+SDK ZIP digest and extracts only the dependencies it needs before running any
+SDK commands. It then checks the signature
 and expected public author UUID via the official SDK and ensures both
 NEMESIS archives embed the same checked tile bits, leaving the Viewer Manager
 and USB ZIP formats intact. Do not sign an update with a throwaway key.

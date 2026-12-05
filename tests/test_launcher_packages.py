@@ -1,3 +1,4 @@
+import hashlib
 import io
 import tempfile
 import unittest
@@ -6,7 +7,8 @@ from unittest.mock import patch
 import zipfile
 
 from launcher.package import (
-    MOD_DIR, MOD_FILES, PACKAGE_FILES, SIGNATURE_FILES, package, signed_entries, verify_wrappers,
+    MOD_DIR, MOD_FILES, PACKAGE_FILES, SDK_MEMBERS, SIGNATURE_FILES, extract_sdk,
+    package, signed_entries, verify_wrappers,
 )
 
 
@@ -54,23 +56,44 @@ class LauncherPackageTest(unittest.TestCase):
     def test_build_is_blocked_if_sdk_rejects_signer(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary)
-            (path / "VERSION").write_text("1.1.0\n")
             source = path / "signed.zip"
             source.write_bytes(synthetic_signed())
             from subprocess import CalledProcessError
-            with patch("launcher.package.subprocess.run", side_effect=CalledProcessError(1, "verify")) as run:
+            with (patch("launcher.package.extract_sdk"),
+                  patch("launcher.package.subprocess.run",
+                        side_effect=CalledProcessError(1, "verify")) as run):
                 with self.assertRaises(CalledProcessError):
                     package(path, source, path / "out", "11111111-1111-8111-8111-111111111111")
                 self.assertEqual(run.call_count, 1)
                 self.assertIn("verify", run.call_args.args[0])
                 self.assertFalse((path / "out").exists())
 
-    def test_package_rejects_wrong_sdk_before_work(self):
+    def test_package_rejects_unverified_archive_before_running_sdk(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary)
-            (path / "VERSION").write_text("1.0.2\n")
-            with self.assertRaisesRegex(ValueError, "1.1.0"):
-                package(path, path / "signed.zip", path / "out", "11111111-1111-8111-8111-111111111111")
+            source = path / "signed.zip"
+            source.write_bytes(synthetic_signed())
+            sdk = path / "wrong-sdk.zip"
+            sdk.write_bytes(zipped({"VERSION": b"1.1.0\n", "bin/mknemesismod.sh": b"invalid"}))
+            with patch("launcher.package.subprocess.run") as run:
+                with self.assertRaisesRegex(ValueError, "SDK archive SHA-256"):
+                    package(sdk, source, path / "out", "11111111-1111-8111-8111-111111111111")
+                run.assert_not_called()
+                self.assertFalse((path / "out").exists())
+
+    def test_sdk_extracts_only_dependencies_after_exact_digest(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary)
+            members = {name: b"fixture" for name in SDK_MEMBERS}
+            members["VERSION"] = b"1.1.0\n"
+            members["bin/other-program"] = b"not required"
+            data = zipped(members)
+            archive = path / "test-fixture.zip"
+            archive.write_bytes(data)
+            with patch("launcher.package.SDK_SHA256", hashlib.sha256(data).hexdigest()):
+                extract_sdk(archive, path / "sdk")
+                self.assertTrue((path / "sdk/bin/nemesis-meta.py").stat().st_mode & 0o100)
+                self.assertFalse((path / "sdk/bin/other-program").exists())
 
 
 if __name__ == "__main__":

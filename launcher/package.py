@@ -17,6 +17,13 @@ import zipfile
 
 MOD_DIR = Path(__file__).resolve().parent / "comma-mirror"
 SDK_VERSION = "1.1.0"
+SDK_SHA256 = "2e4eba9f370b5536d1e38bdf12cba5436fdb2c784505842e1ccd6660e9d5ef8f"
+SDK_EXECUTABLES = {"bin/mknemesismod.sh", "bin/nemesis-meta.py", "bin/nemesis-version.py"}
+SDK_MEMBERS = SDK_EXECUTABLES | {
+    "VERSION", "lib/hmgapi-engine.jar", "nemesis/bin/open.sh", "nemesis/mod/NEMESIS.data.in",
+    "nemesis/mod/README.txt", "nemesis/mod/scripts/preinstall.sh",
+    "nemesis/mod/scripts/postinstall.sh", "nemesis/mod/scripts/preuninstall.sh",
+}
 MOD_ID = "comma-mirror"
 PACKAGE_ID = "hmgapi." + MOD_ID
 MAX_ZIP = 4 * 1024 * 1024
@@ -71,11 +78,28 @@ def verify_wrappers(signed, manager, usb):
         raise ValueError("USB wrapper does not install the exact NEMESIS mod package")
 
 
-def package(sdk, source, out, author_uuid):
+def extract_sdk(archive, sdk):
+    """Extract only executable dependencies from the exact official archive."""
+    with archive.open("rb") as f:
+        data = f.read(MAX_ZIP + 1)
+    if len(data) > MAX_ZIP or hashlib.sha256(data).hexdigest() != SDK_SHA256:
+        raise ValueError(f"HMG-API {SDK_VERSION} SDK archive SHA-256 does not match the official release")
+    sdk.mkdir(mode=0o700)
+    with zipfile.ZipFile(io.BytesIO(data)) as zipped:
+        if zipped.read("VERSION").decode("ascii").strip() != SDK_VERSION:
+            raise ValueError("SDK version does not match the official release")
+        for member in sorted(SDK_MEMBERS):
+            destination = sdk / member
+            destination.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            with destination.open("xb") as f:
+                f.write(zipped.read(member))
+            if member in SDK_EXECUTABLES:
+                destination.chmod(0o700)
+
+
+def package(sdk_archive, source, out, author_uuid):
     if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", author_uuid):
         raise ValueError("Use the pinned HMG-API author UUID, not the Android certificate")
-    if (sdk / "VERSION").read_text(encoding="utf-8").strip() != SDK_VERSION:
-        raise ValueError(f"Expected the verified HMG-API {SDK_VERSION} SDK")
     if source.stat().st_size > MAX_ZIP:
         raise ValueError("Signed launcher archive exceeds the size limit")
     payload = source.read_bytes()
@@ -86,6 +110,8 @@ def package(sdk, source, out, author_uuid):
         raise ValueError("Output directory must not already exist")
     with tempfile.TemporaryDirectory(prefix="comma-hmgapi-") as scratch:
         root = Path(scratch)
+        sdk = root / "sdk"
+        extract_sdk(sdk_archive, sdk)
         verified = root / "verify"
         verified.mkdir()
         for member, value in entries.items():
@@ -123,13 +149,14 @@ def package(sdk, source, out, author_uuid):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--sdk", type=Path, required=True)
+    parser.add_argument("--sdk-archive", type=Path, required=True,
+                        help=f"Exact official HMG-API {SDK_VERSION} SDK ZIP")
     parser.add_argument("--signed-mod", type=Path, required=True)
     parser.add_argument("--author-uuid", required=True)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     try:
-        package(args.sdk.resolve(), args.signed_mod.resolve(), args.out.absolute(), args.author_uuid)
+        package(args.sdk_archive.resolve(), args.signed_mod.resolve(), args.out.absolute(), args.author_uuid)
     except (OSError, ValueError, KeyError, configparser.Error, zipfile.BadZipFile, subprocess.SubprocessError) as exc:
         parser.exit(2, f"Launcher package rejected: {exc}\n")
 
