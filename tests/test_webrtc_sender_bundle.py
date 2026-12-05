@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -74,6 +75,39 @@ class WebRTCSenderBundleTests(unittest.TestCase):
             bundle = unpacked / "comma-mirror-webrtc-sender"
             self.assertEqual(verifier.verify(bundle, manifest_sha)["source_sha"], source_sha)
             self.assertEqual((bundle / "install.sh").stat().st_mode & 0o777, 0o755)
+
+            target_root = base / "synthetic-target-root"
+            for relative, data in {
+                "etc/os-release": b'ID=agnos\nVERSION_ID="20.6"\n',
+                "etc/passwd": b"root:x:0:0:root:/root:/bin/sh\ncomma:x:1000:44:comma:/data:/bin/sh\n",
+                "etc/group": b"root:x:0:\ncomma:x:1000:comma\nvideo:x:44:comma\n",
+                "data/openpilot/.git/HEAD": b"62258a0d7ca1cbcf2267013bf2f77319fddb3ba0\n",
+                "usr/local/venv/bin/python": b"synthetic interpreter metadata only\n",
+                "usr/bin/systemctl": b"synthetic systemctl bytes; never execute\n",
+            }.items():
+                target = target_root / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+            (target_root / "run/systemd/system").mkdir(parents=True)
+            mountinfo = base / "synthetic-mountinfo"
+            mountinfo.write_text("36 25 8:1 / /data rw,relatime - ext4 /dev/sda1 rw\n", encoding="ascii")
+            before = {path.relative_to(target_root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                      for path in target_root.rglob("*") if path.is_file()}
+            collected = subprocess.run(
+                [sys.executable, str(bundle / "scripts/collect_webrtc_target_evidence.py"),
+                 "--root", str(target_root), "--mountinfo", str(mountinfo)],
+                cwd=bundle, capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(collected.returncode, 0, collected.stderr)
+            diagnostic = json.loads(collected.stdout)
+            self.assertFalse(diagnostic["installer_evidence_eligible"])
+            self.assertEqual(diagnostic["report_kind"], "diagnostic-not-install-evidence")
+            self.assertEqual(diagnostic["installer_fields"]["agnos_release"]["status"], "unknown")
+            self.assertEqual(diagnostic["installer_fields"]["data_mount"]["value"]["atomic_rename"], "unknown")
+            self.assertEqual(diagnostic["installer_fields"]["h264_encoder"]["status"], "unknown")
+            after = {path.relative_to(target_root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                     for path in target_root.rglob("*") if path.is_file()}
+            self.assertEqual(after, before)
 
             verified = subprocess.run(
                 [str(bundle / "install.sh"), "verify", manifest_sha],

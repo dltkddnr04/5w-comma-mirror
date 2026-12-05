@@ -70,6 +70,7 @@ class WebRTCSenderCIArtifactTests(unittest.TestCase):
         self.assertIn("--version-code", job)
         self.assertIn("tests.test_webrtc_sender_bundle", job)
         self.assertIn("tests.test_capture_hook_transaction", job)
+        self.assertIn("tests.test_webrtc_target_evidence", job)
         self.assertIn("scripts/package_webrtc_sender_bundle.py", job)
         self.assertIn("-m scripts.verify_webrtc_sender_bundle", job)
         self.assertIn("scripts/rehearse_webrtc_sender_bundle.py", job)
@@ -78,6 +79,8 @@ class WebRTCSenderCIArtifactTests(unittest.TestCase):
         self.assertIn("SENDER-BUNDLE-MANIFEST-SHA256", job)
         self.assertIn("install.sh", job)
         self.assertIn("scripts/capture_hook_transaction.py",
+                      (ROOT / "scripts/verify_webrtc_sender_bundle.py").read_text(encoding="utf-8"))
+        self.assertIn("scripts/collect_webrtc_target_evidence.py",
                       (ROOT / "scripts/verify_webrtc_sender_bundle.py").read_text(encoding="utf-8"))
         self.assertIn("activation_default", job)
         self.assertIn("release_eligible", job)

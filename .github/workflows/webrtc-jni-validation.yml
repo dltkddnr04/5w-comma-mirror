@@ -99,7 +99,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Sender-stage package contract
-        run: python3 -m unittest tests.test_webrtc_sender_ci_artifact tests.test_webrtc_sender_bundle tests.test_capture_hook_transaction -v
+        run: python3 -m unittest tests.test_webrtc_sender_ci_artifact tests.test_webrtc_sender_bundle tests.test_capture_hook_transaction tests.test_webrtc_target_evidence -v
       - name: Install ARM64 native helper cross compiler
         run: |
           set -euo pipefail
