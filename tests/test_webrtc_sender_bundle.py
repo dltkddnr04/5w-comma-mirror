@@ -81,6 +81,14 @@ class WebRTCSenderBundleTests(unittest.TestCase):
             )
             self.assertEqual(verified.returncode, 0, verified.stderr)
             self.assertIn("SENDER_BUNDLE_INTEGRITY_PASS", verified.stdout)
+            parked_help = subprocess.run(
+                [str(bundle / "install.sh"), "plan-parked-run", manifest_sha, "--help"],
+                cwd=bundle, capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(parked_help.returncode, 0, parked_help.stderr)
+            self.assertIn("--interface", parked_help.stdout)
+            self.assertIn("--bind", parked_help.stdout)
+            self.assertIn("--scope", parked_help.stdout)
             self.assertFalse((bundle / "scripts/collect_webrtc_target_evidence.py").exists())
             self.assertFalse((bundle / "scripts/rehearse_webrtc_sender_bundle.py").exists())
 

@@ -66,10 +66,14 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
     uid, gid = os.geteuid(), os.getegid()
     evidence = _synthetic_evidence(uid, gid)
     evidence_sha = _sha(_canonical(evidence))
-    enrollment = {
+    lan_options = {"interface": "wlan0", "bind": "192.168.25.43",
+                   "scope": "192.168.25.0/24"}
+    # This remains an inert activation-boundary fixture, not real credentials.
+    synthetic_enrollment = {
         "bind": "192.168.25.43:8769", "scope": "192.168.25.0/24",
         "interface": "wlan0", "certificate": "private/cert.pem",
         "private_key": "private/key.pem", "token": "t" * 32,
+        "browser_viewer": False,
     }
     with tempfile.TemporaryDirectory(prefix="webrtc-bundle-fake-root-") as temporary:
         fake_root = Path(temporary).resolve()
@@ -138,7 +142,7 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
                 path.write_bytes(b"test-only TLS placeholder")
                 path.chmod(0o600)
             config = private / "lan.json"
-            config.write_bytes(_canonical(enrollment))
+            config.write_bytes(_canonical(synthetic_enrollment))
             config.chmod(0o600)
             activation_plan, activation_sha = app.plan_activate(evidence, evidence_sha)
             active_result = app.activate_service(evidence, evidence_sha, activation_sha)
@@ -174,7 +178,7 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
                 path.write_bytes(b"test-only TLS placeholder")
                 path.chmod(0o600)
             config = private / "lan.json"
-            config.write_bytes(_canonical(enrollment))
+            config.write_bytes(_canonical(synthetic_enrollment))
             config.chmod(0o600)
             _, activation_sha = app.plan_activate(evidence, evidence_sha)
             try:
@@ -226,23 +230,10 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
                 fs, boundary, allow_synthetic=True, capture_hook_check=capture_check)
 
         def enrollment_fixture(root):
+            root.mkdir(parents=True, mode=0o700, exist_ok=True)
             private_input = root / "private-enrollment"
-            private = private_input / "private"
-            private.mkdir(parents=True, mode=0o700)
-            private_input.chmod(0o700)
-            config = {
-                "bind": "192.168.25.43:8769", "scope": "192.168.25.0/24",
-                "interface": "wlan0", "certificate": "private/cert.pem",
-                "private_key": "private/key.pem", "token": "e" * 32,
-                "browser_viewer": False,
-            }
-            for name, data in (("lan.json", _canonical(config)),
-                               ("cert.pem", b"synthetic-only PEM bytes"),
-                               ("key.pem", b"synthetic-only private key bytes")):
-                target = private / name
-                target.write_bytes(data)
-                target.chmod(0o600)
-            private.chmod(0o700)
+            parked_flow.create_initial_enrollment(
+                private_input, **lan_options, service_uid=uid, service_gid=gid)
             return private_input
 
         parked_data = fake_root / "parked-data"
@@ -257,18 +248,18 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
                     redirect_stdout(io.StringIO()):
                 parked_plan, parked_sha, _ = parked_flow.plan_deploy(
                     parked_app, bundle_root, expected_bundle_sha256, evidence, evidence_sha,
-                    version_code, parked_enrollment)
+                    version_code, parked_enrollment, **lan_options)
                 if parked_plan["operation"] != "fresh-parked-install-start" or parked_plan["boot_enable"]:
                     raise ValueError("combined parked flow did not produce a manual-only fresh install plan")
                 parked_result = parked_flow.run_deploy(
                     parked_app, bundle_root, expected_bundle_sha256, evidence, evidence_sha,
-                    version_code, parked_enrollment, parked_sha)
+                    version_code, parked_enrollment, parked_sha, **lan_options)
                 repeated_plan, repeated_sha, _ = parked_flow.plan_deploy(
                     parked_app, bundle_root, expected_bundle_sha256, evidence, evidence_sha,
-                    version_code, parked_enrollment)
+                    version_code, parked_enrollment, **lan_options)
                 repeated_result = parked_flow.run_deploy(
                     parked_app, bundle_root, expected_bundle_sha256, evidence, evidence_sha,
-                    version_code, parked_enrollment, repeated_sha)
+                    version_code, parked_enrollment, repeated_sha, **lan_options)
             if (parked_result["result"] != "active-manual-only"
                     or parked_result["readiness"] != "loopback-process-and-CMIP-only"
                     or not parked_result["ui_process_restart_required"]
@@ -299,11 +290,11 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
                     redirect_stdout(io.StringIO()):
                 _flow_plan, flow_approval, _ = parked_flow.plan_deploy(
                     failed_flow_app, bundle_root, expected_bundle_sha256, evidence, evidence_sha,
-                    version_code + 1, failed_enrollment)
+                    version_code + 1, failed_enrollment, **lan_options)
                 try:
                     parked_flow.run_deploy(
                         failed_flow_app, bundle_root, expected_bundle_sha256, evidence, evidence_sha,
-                        version_code + 1, failed_enrollment, flow_approval)
+                        version_code + 1, failed_enrollment, flow_approval, **lan_options)
                 except installer.InstallError as exc:
                     if "private enrollment is retained" not in str(exc):
                         raise
@@ -328,9 +319,11 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
                     try:
                         parked_flow.plan_deploy(
                             failed_flow_app, bundle_root, expected_bundle_sha256, evidence, evidence_sha,
-                            version_code + 1, failed_enrollment)
+                            version_code + 1, failed_enrollment, **lan_options)
                     except installer.InstallError as exc:
-                        if "existing sender install differs" not in str(exc):
+                        if not any(message in str(exc) for message in (
+                                "existing sender install differs",
+                                "viewer enrollment export does not match")):
                             raise
                     else:
                         raise ValueError("retry plan accepted a changed enrollment token")
@@ -340,7 +333,7 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
             with patch.object(install_capture, "UPSTREAM_BLOB", synthetic_renderer_sha):
                 retry_plan, retry_sha, _ = parked_flow.plan_deploy(
                     failed_flow_app, bundle_root, expected_bundle_sha256, evidence, evidence_sha,
-                    version_code + 1, failed_enrollment)
+                    version_code + 1, failed_enrollment, **lan_options)
             if (retry_plan["operation"] != "retry-exact-rolled-back-first-install"
                     or retry_plan["private_enrollment_copied"]):
                 raise ValueError("readiness rollback did not produce an exact enrollment-preserving retry plan")
@@ -349,7 +342,7 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
                     redirect_stdout(io.StringIO()):
                 retry_result = parked_flow.run_deploy(
                     failed_flow_app, bundle_root, expected_bundle_sha256, evidence, evidence_sha,
-                    version_code + 1, failed_enrollment, retry_sha)
+                    version_code + 1, failed_enrollment, retry_sha, **lan_options)
             if (retry_result["result"] != "active-manual-only"
                     or retry_result["private_enrollment"] != "preserved-owner-only"
                     or not failed_flow_app.service_status(evidence, evidence_sha)["installed"]

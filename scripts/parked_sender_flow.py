@@ -1,21 +1,27 @@
 """Plan and run one explicitly approved, manual-only fresh sender deployment.
 
-The command is fail-closed and never enables boot. Enrollment is supplied in a
-private local directory; it is copied only after the exact deployment plan is
-approved. All rollback is limited to this project's exact service, pinned hook,
-and owned payload. Private enrollment is retained for recovery.
+The command is fail-closed and never enables boot. First-use enrollment can be
+generated for an explicitly selected private interface/address; it is copied
+only after the exact deployment plan is approved. Existing credentials are
+never rotated. Rollback is limited to this project's exact service, pinned
+hook, and owned payload. Private enrollment is retained for recovery.
 """
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+import secrets
+import shutil
 import stat
+import subprocess
 import sys
+import tempfile
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -29,6 +35,13 @@ from scripts import verify_webrtc_sender_bundle as bundle_verifier
 MAX_CONFIG_BYTES = 16 * 1024
 MAX_CERT_KEY_BYTES = 128 * 1024
 ENROLLMENT_FILES = {"private/lan.json", "private/cert.pem", "private/key.pem"}
+DEFAULT_ENROLLMENT_DIR = Path("/data/5w-comma-mirror-webrtc-enrollment")
+ENROLLMENT_EXPORT = "viewer-enrollment.json"
+ENROLLMENT_EXPORT_FIELDS = {"schema", "host", "port", "endpoint", "credential", "certificate_pem"}
+INTERFACE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,14}\Z")
+PRIVATE_NETWORKS = (ipaddress.IPv4Network("10.0.0.0/8"),
+                    ipaddress.IPv4Network("172.16.0.0/12"),
+                    ipaddress.IPv4Network("192.168.0.0/16"))
 
 
 def _openpilot_root(installer: sender.SenderInstaller, evidence: dict) -> Path:
@@ -47,17 +60,227 @@ def _canonical(value: object) -> bytes:
     return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
 
 
+def _validate_requested_network(interface: str, bind: str, scope: str) -> tuple[str, str, str]:
+    """Validate explicit operator intent before generating any private material."""
+    try:
+        address = ipaddress.IPv4Address(bind)
+        network = ipaddress.IPv4Network(scope, strict=True)
+    except (TypeError, ValueError) as exc:
+        raise sender.InstallError("LAN setup requires a canonical IPv4 address and subnet") from exc
+    if (not isinstance(interface, str) or INTERFACE.fullmatch(interface) is None
+            or not address.is_private or address.is_loopback or address.is_link_local
+            or not network.is_private or network.prefixlen < 16 or network.prefixlen > 30
+            or not any(network.subnet_of(private) for private in PRIVATE_NETWORKS)
+            or address not in network or address in (network.network_address, network.broadcast_address)):
+        raise sender.InstallError("LAN setup requires the selected private interface and an address inside its /16–/30 subnet")
+    return interface, str(address), str(network)
+
+
+def _trusted_openssl() -> Path:
+    """Resolve only fixed system paths; never inherit a caller-controlled PATH."""
+    for candidate in (Path("/usr/bin/openssl"), Path("/bin/openssl")):
+        try:
+            info = candidate.stat()
+        except OSError:
+            continue
+        if (stat.S_ISREG(info.st_mode) and os.access(candidate, os.X_OK)
+                and info.st_uid == 0 and not stat.S_IMODE(info.st_mode) & 0o022):
+            return candidate
+    raise sender.InstallError("trusted system OpenSSL is unavailable; no LAN enrollment was created")
+
+
+def _openssl(executable: Path, *arguments: str) -> bytes:
+    try:
+        result = subprocess.run(
+            [str(executable), *arguments], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+            timeout=20, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise sender.InstallError("LAN certificate generation failed; no private enrollment was created") from exc
+    if result.returncode != 0:
+        # OpenSSL diagnostics can include local paths or key metadata. Keep them
+        # out of the install log and expose only the stable failure category.
+        raise sender.InstallError("LAN certificate generation or verification failed")
+    return result.stdout
+
+
+def _write_private(path: Path, data: bytes) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0), 0o600)
+    try:
+        with os.fdopen(fd, "wb", closefd=False) as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _publish_new_directory(temporary: Path, destination: Path) -> None:
+    """Atomically publish without replacing an existing registration directory."""
+    if sys.platform == "linux":
+        import ctypes
+        import errno
+        libc = ctypes.CDLL(None, use_errno=True)
+        renameat2 = getattr(libc, "renameat2", None)
+        if renameat2 is None:
+            raise sender.InstallError("atomic no-replace directory publish is unavailable")
+        renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+        renameat2.restype = ctypes.c_int
+        at_fdcwd, rename_noreplace = -100, 1
+        result = renameat2(at_fdcwd, os.fsencode(temporary), at_fdcwd,
+                           os.fsencode(destination), rename_noreplace)
+        if result != 0:
+            error = ctypes.get_errno()
+            if error == errno.EEXIST:
+                raise sender.InstallError("LAN enrollment already exists; refusing to replace registered credentials")
+            raise sender.InstallError("could not atomically publish first-use LAN enrollment")
+        return
+    # Host-only test path; production mutation is restricted to Linux above.
+    if destination.exists() or destination.is_symlink():
+        raise sender.InstallError("LAN enrollment already exists; refusing to replace registered credentials")
+    os.rename(temporary, destination)
+
+
+def create_initial_enrollment(directory: Path, interface: str, bind: str, scope: str,
+                              *, service_uid: int, service_gid: int,
+                              openssl_binary: Path | None = None) -> tuple[str, str]:
+    """Create first-use LAN files atomically in a new owner-only directory.
+
+    Returns only the directory and a digest. Credentials never go to stdout,
+    argv, or logs. The sibling viewer export is private and is for explicit
+    manual certificate/credential enrollment in the Android app.
+    """
+    interface, bind, scope = _validate_requested_network(interface, bind, scope)
+    if (os.geteuid(), os.getegid()) not in {(service_uid, service_gid), (0, 0)}:
+        raise sender.InstallError("initial enrollment must be generated by the target service owner or root")
+    directory = Path(directory)
+    if directory.exists() or directory.is_symlink():
+        raise sender.InstallError("LAN enrollment already exists; refusing to replace or rotate registered credentials")
+    parent = directory.parent
+    if (not parent.is_dir() or parent.is_symlink()
+            or parent.resolve(strict=True) != parent.absolute()):
+        raise sender.InstallError("LAN enrollment parent must already be a real directory")
+    parent_info = parent.stat()
+    if (parent_info.st_uid not in (0, service_uid)
+            or stat.S_IMODE(parent_info.st_mode) & 0o022):
+        raise sender.InstallError("LAN enrollment parent has unsafe ownership or permissions")
+    openssl = openssl_binary or _trusted_openssl()
+    if openssl_binary is not None:
+        # Explicit executable injection is for unit tests only; the public CLI
+        # never accepts a caller-selected crypto implementation.
+        openssl = Path(openssl_binary)
+    temporary = Path(tempfile.mkdtemp(prefix=".comma-mirror-enrollment-", dir=parent))
+    os.chmod(temporary, 0o700)
+    try:
+        private = temporary / "private"
+        private.mkdir(mode=0o700)
+        cert_path, key_path = private / "cert.pem", private / "key.pem"
+        old_umask = os.umask(0o077)
+        try:
+            _openssl(openssl, "req", "-x509", "-newkey", "rsa:2048", "-sha256",
+                     "-nodes", "-days", "825", "-subj", "/CN=5W-Comma-Mirror",
+                     "-addext", f"subjectAltName=IP:{bind}",
+                     "-keyout", str(key_path), "-out", str(cert_path))
+        finally:
+            os.umask(old_umask)
+        key_bytes, cert_bytes = key_path.read_bytes(), cert_path.read_bytes()
+        if (not key_bytes.startswith(b"-----BEGIN PRIVATE KEY-----")
+                and not key_bytes.startswith(b"-----BEGIN RSA PRIVATE KEY-----")):
+            raise sender.InstallError("generated LAN private key has an unsupported encoding")
+        if not cert_bytes.startswith(b"-----BEGIN CERTIFICATE-----"):
+            raise sender.InstallError("generated LAN certificate has an unsupported encoding")
+        sans = _openssl(openssl, "x509", "-in", str(cert_path), "-noout", "-text")
+        san_entries = re.findall(r"IP Address:([0-9.]+)", sans.decode("ascii", "strict"))
+        if san_entries != [bind]:
+            raise sender.InstallError("generated LAN certificate does not contain the exact selected IP SAN")
+        cert_pub = _openssl(openssl, "x509", "-in", str(cert_path), "-pubkey", "-noout")
+        key_pub = _openssl(openssl, "pkey", "-in", str(key_path), "-pubout")
+        if cert_pub != key_pub:
+            raise sender.InstallError("generated LAN certificate and private key do not match")
+        os.chmod(cert_path, 0o600)
+        os.chmod(key_path, 0o600)
+
+        # The server expects a 32-byte UTF-8 token; the viewer sends its
+        # canonical base64url encoding accepted by LanOfferClient.
+        token = base64.urlsafe_b64encode(secrets.token_bytes(24)).rstrip(b"=").decode("ascii")
+        config = {
+            "bind": f"{bind}:8769", "scope": scope, "interface": interface,
+            "certificate": "private/cert.pem", "private_key": "private/key.pem",
+            "token": token, "browser_viewer": False,
+        }
+        config_bytes = _canonical(config)
+        _write_private(private / "lan.json", config_bytes)
+        credential = base64.urlsafe_b64encode(token.encode("ascii")).rstrip(b"=").decode("ascii")
+        viewer = {
+            "schema": 1, "host": bind, "port": 8769,
+            "endpoint": f"https://{bind}:8769/v1/offer",
+            "credential": credential,
+            "certificate_pem": cert_bytes.decode("ascii"),
+        }
+        _write_private(temporary / ENROLLMENT_EXPORT, _canonical(viewer))
+        os.chmod(private, 0o700)
+        os.chmod(temporary, 0o700)
+        for path in (private / "lan.json", cert_path, key_path,
+                     temporary / ENROLLMENT_EXPORT, private, temporary):
+            os.chown(path, service_uid, service_gid, follow_symlinks=False)
+        # The final name is created only after every generated item is verified.
+        _publish_new_directory(temporary, directory)
+        parent_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(parent_fd)
+        finally:
+            os.close(parent_fd)
+        digest = _sha(_canonical({
+            "private/lan.json": _sha(config_bytes),
+            "private/cert.pem": _sha(cert_bytes),
+            "private/key.pem": _sha(key_bytes),
+        }))
+        return str(directory), digest
+    except BaseException:
+        if temporary.exists() and not temporary.is_symlink():
+            shutil.rmtree(temporary)
+        raise
+
+
 def _read_enrollment(directory: Path, *, expected_uid: int, expected_gid: int) -> tuple[dict[str, bytes], str]:
     directory = Path(directory)
     if directory.is_symlink() or not directory.is_dir() or directory.resolve(strict=True) != directory.absolute():
         raise sender.InstallError("private enrollment input directory is missing or unsafe")
     root_fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
     private_fd = -1
+    viewer_export = None
     try:
         root_info = os.fstat(root_fd)
         if (stat.S_IMODE(root_info.st_mode) != 0o700
                 or (root_info.st_uid, root_info.st_gid) not in {(0, 0), (expected_uid, expected_gid)}):
             raise sender.InstallError("private enrollment input directory must be owner-only and locally owned")
+        root_entries = set(os.listdir(root_fd))
+        if root_entries not in ({"private"}, {"private", ENROLLMENT_EXPORT}):
+            raise sender.InstallError("private enrollment directory contains an unexpected entry")
+        if ENROLLMENT_EXPORT in root_entries:
+            fd = os.open(ENROLLMENT_EXPORT, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0), dir_fd=root_fd)
+            try:
+                info = os.fstat(fd)
+                max_export = MAX_CERT_KEY_BYTES + MAX_CONFIG_BYTES
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > max_export
+                        or (info.st_uid, info.st_gid) not in {(0, 0), (expected_uid, expected_gid)}):
+                    raise sender.InstallError("viewer enrollment export must be bounded and owner-only")
+                chunks = []
+                remaining = max_export + 1
+                while remaining:
+                    chunk = os.read(fd, min(16 * 1024, remaining))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+                viewer_export = b"".join(chunks)
+                if len(viewer_export) != info.st_size or len(viewer_export) > max_export:
+                    raise sender.InstallError("viewer enrollment export changed or exceeded its bound")
+            finally:
+                os.close(fd)
         private_fd = os.open("private", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
                              | getattr(os, "O_NOFOLLOW", 0), dir_fd=root_fd)
         private_info = os.fstat(private_fd)
@@ -108,11 +331,8 @@ def _read_enrollment(directory: Path, *, expected_uid: int, expected_gid: int) -
         address = ipaddress.IPv4Address(raw_ip)
         port = int(raw_port)
         network = ipaddress.IPv4Network(config["scope"])
-        private_networks = (ipaddress.IPv4Network("10.0.0.0/8"),
-                            ipaddress.IPv4Network("172.16.0.0/12"),
-                            ipaddress.IPv4Network("192.168.0.0/16"))
         if (not 1 <= port <= 65535 or str(port) != raw_port or address not in network
-                or not any(network.subnet_of(scope) for scope in private_networks)
+                or not any(network.subnet_of(private) for private in PRIVATE_NETWORKS)
                 or not isinstance(config["interface"], str)
                 or re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}", config["interface"]) is None
                 or not isinstance(config["token"], str) or len(config["token"].encode("utf-8")) != 32
@@ -121,7 +341,48 @@ def _read_enrollment(directory: Path, *, expected_uid: int, expected_gid: int) -
             raise ValueError
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise sender.InstallError("private LAN enrollment failed its bounded startup preflight") from exc
+    if viewer_export is not None:
+        viewer = sender._strict_json(viewer_export, "viewer enrollment export")
+        expected_credential = base64.urlsafe_b64encode(config["token"].encode("utf-8")).rstrip(b"=").decode("ascii")
+        try:
+            host, viewer_port = config["bind"].rsplit(":", 1)
+            expected_viewer = {
+                "schema": 1, "host": host, "port": int(viewer_port),
+                "endpoint": f"https://{host}:{viewer_port}/v1/offer",
+                "credential": expected_credential,
+                "certificate_pem": payload["private/cert.pem"].decode("ascii"),
+            }
+        except (ValueError, UnicodeError) as exc:
+            raise sender.InstallError("viewer enrollment export does not match the server files") from exc
+        if viewer != expected_viewer or viewer_export != _canonical(expected_viewer):
+            raise sender.InstallError("viewer enrollment export does not match the server files")
     digest = _sha(_canonical({name: _sha(data) for name, data in sorted(payload.items())}))
+    return payload, digest
+
+
+def _load_or_create_enrollment(directory: Path, *, expected_uid: int, expected_gid: int,
+                               interface: str | None, bind: str | None, scope: str | None,
+                               allow_create: bool) -> tuple[dict[str, bytes], str]:
+    selected = (interface, bind, scope)
+    if any(value is not None for value in selected) and not all(value is not None for value in selected):
+        raise sender.InstallError("initial LAN setup requires --interface, --bind, and --scope together")
+    directory = Path(directory)
+    if not directory.exists() and not directory.is_symlink():
+        if not allow_create:
+            raise sender.InstallError("existing sender registration has no enrollment source; refusing to rotate trust")
+        if not all(value is not None for value in selected):
+            raise sender.InstallError("first LAN setup requires --interface, --bind, and --scope")
+        create_initial_enrollment(directory, interface, bind, scope,
+                                  service_uid=expected_uid, service_gid=expected_gid)
+    payload, digest = _read_enrollment(directory, expected_uid=expected_uid, expected_gid=expected_gid)
+    if all(value is not None for value in selected):
+        config = sender._strict_json(payload["private/lan.json"], "private LAN enrollment")
+        try:
+            requested = _validate_requested_network(interface, bind, scope)
+        except sender.InstallError:
+            raise
+        if (config["interface"], config["bind"].rsplit(":", 1)[0], config["scope"]) != requested:
+            raise sender.InstallError("selected LAN interface/address differs from the existing enrollment; refusing changes")
     return payload, digest
 
 
@@ -144,13 +405,23 @@ def _candidate_state_sha(installer, bundle, evidence, evidence_sha, install_plan
 
 def plan_deploy(installer: sender.SenderInstaller, bundle_root: Path, bundle_sha: str,
                 evidence: dict, evidence_sha: str, version_code: int,
-                enrollment_dir: Path) -> tuple[dict, str, dict]:
+                enrollment_dir: Path, *, interface: str | None = None,
+                bind: str | None = None, scope: str | None = None) -> tuple[dict, str, dict]:
     verified = bundle_verifier.verify(bundle_root, bundle_sha)
     stage = Path(bundle_root) / "payload" / sender.PRODUCT
     stage_manifest_sha = _sha((stage / stager.MANIFEST).read_bytes())
-    supplied, enrollment_sha = _read_enrollment(
-        enrollment_dir, expected_uid=evidence["service_uid"], expected_gid=evidence["service_gid"])
     current, current_sha = installer._current(evidence)
+    if current is None:
+        preexisting_service = installer.service_boundary.inspect(stager.UNIT.encode("utf-8"))
+        if (preexisting_service["registered"] or preexisting_service["active"]
+                or preexisting_service["boot_enabled"]):
+            raise sender.InstallError("sender service already exists; refusing initial enrollment or deployment")
+    supplied, enrollment_sha = _load_or_create_enrollment(
+        enrollment_dir, expected_uid=evidence["service_uid"], expected_gid=evidence["service_gid"],
+        interface=interface, bind=bind, scope=scope, allow_create=current is None)
+    lan_config = sender._strict_json(supplied["private/lan.json"], "private LAN enrollment")
+    lan_selection = {"interface": lan_config["interface"],
+                     "bind": lan_config["bind"], "scope": lan_config["scope"]}
     if current is not None:
         stage_manifest_sha = _sha((stage / stager.MANIFEST).read_bytes())
         if (current.get("status") == "removed-private-retained"
@@ -187,6 +458,9 @@ def plan_deploy(installer: sender.SenderInstaller, bundle_root: Path, bundle_sha
                 "capture_hook_plan_sha256": hook_sha,
                 "activation_plan_sha256": activation_sha,
                 "enrollment_sha256": enrollment_sha,
+                "lan_selection": lan_selection,
+                "viewer_enrollment_export": (str(Path(enrollment_dir) / ENROLLMENT_EXPORT)
+                                             if (Path(enrollment_dir) / ENROLLMENT_EXPORT).is_file() else None),
                 "unit_sha256": _sha(stager.UNIT.encode("utf-8")),
                 "readiness_timeout_seconds": sender.SENDER_READY_TIMEOUT_SECONDS,
                 "boot_enable": False,
@@ -196,7 +470,8 @@ def plan_deploy(installer: sender.SenderInstaller, bundle_root: Path, bundle_sha
             return plan, _sha(_canonical(plan)), {
                 "stage": stage, "stage_manifest_sha256": stage_manifest_sha,
                 "install_plan_sha256": install_sha, "supplied": supplied,
-                "enrollment_sha256": enrollment_sha, "hook_plan": hook_plan,
+                "enrollment_sha256": enrollment_sha, "lan_selection": lan_selection,
+                "hook_plan": hook_plan,
                 "hook_plan_sha256": hook_sha, "activation_plan_sha256": activation_sha,
                 "retry": True,
             }
@@ -212,6 +487,7 @@ def plan_deploy(installer: sender.SenderInstaller, bundle_root: Path, bundle_sha
                 "bundle_manifest_sha256": bundle_sha, "target_evidence_sha256": evidence_sha,
                 "current_manifest_sha256": current_sha, "version_code": version_code,
                 "enrollment_sha256": enrollment_sha, "activation": "manual-only",
+                "lan_selection": lan_selection,
                 "boot_enable": False, "mutates_target": False,
             }
             return plan, _sha(_canonical(plan)), {"no_op": True}
@@ -243,6 +519,9 @@ def plan_deploy(installer: sender.SenderInstaller, bundle_root: Path, bundle_sha
         "capture_hook_plan_sha256": hook_sha,
         "activation_plan_sha256": activation_sha,
         "enrollment_sha256": enrollment_sha,
+        "lan_selection": lan_selection,
+        "viewer_enrollment_export": (str(Path(enrollment_dir) / ENROLLMENT_EXPORT)
+                                     if (Path(enrollment_dir) / ENROLLMENT_EXPORT).is_file() else None),
         "unit_sha256": _sha(stager.UNIT.encode("utf-8")),
         "readiness_timeout_seconds": sender.SENDER_READY_TIMEOUT_SECONDS,
         "boot_enable": False,
@@ -279,9 +558,11 @@ def _rollback_fresh_install(installer, evidence, evidence_sha, openpilot_root, b
 
 def run_deploy(installer: sender.SenderInstaller, bundle_root: Path, bundle_sha: str,
                evidence: dict, evidence_sha: str, version_code: int, enrollment_dir: Path,
-               approved_plan_sha: str) -> dict:
+               approved_plan_sha: str, *, interface: str | None = None,
+               bind: str | None = None, scope: str | None = None) -> dict:
     plan, plan_sha, context = plan_deploy(installer, bundle_root, bundle_sha, evidence,
-                                          evidence_sha, version_code, enrollment_dir)
+                                          evidence_sha, version_code, enrollment_dir,
+                                          interface=interface, bind=bind, scope=scope)
     if approved_plan_sha != plan_sha:
         raise sender.InstallError("approval digest does not match the complete install-hook-start plan")
     if context.get("no_op"):
@@ -339,8 +620,11 @@ def _cli(argv=None) -> int:
     parser.add_argument("--target-evidence", type=Path, required=True)
     parser.add_argument("--target-evidence-sha256", required=True)
     parser.add_argument("--version-code", type=int, required=True)
-    parser.add_argument("--enrollment-dir", type=Path, required=True,
-                        help="owner-only directory containing private/{lan.json,cert.pem,key.pem}")
+    parser.add_argument("--enrollment-dir", type=Path, default=DEFAULT_ENROLLMENT_DIR,
+                        help="private persistent enrollment directory (default: /data/5w-comma-mirror-webrtc-enrollment)")
+    parser.add_argument("--interface", help="explicit private LAN interface for first-use enrollment")
+    parser.add_argument("--bind", help="explicit private IPv4 address assigned to the selected interface")
+    parser.add_argument("--scope", help="explicit private IPv4 subnet in CIDR notation")
     parser.add_argument("--approve-plan-sha256")
     args = parser.parse_args(argv)
     mutating = args.action == "run"
@@ -363,12 +647,14 @@ def _cli(argv=None) -> int:
             if args.action == "plan":
                 plan, digest, _ = plan_deploy(installer, bundle_root, args.bundle_sha256,
                                               evidence, evidence_sha, args.version_code,
-                                              args.enrollment_dir)
+                                              args.enrollment_dir, interface=args.interface,
+                                              bind=args.bind, scope=args.scope)
                 print(json.dumps({"plan": plan, "approval_sha256": digest}, sort_keys=True))
             else:
                 result = run_deploy(installer, bundle_root, args.bundle_sha256,
                                     evidence, evidence_sha, args.version_code,
-                                    args.enrollment_dir, args.approve_plan_sha256)
+                                    args.enrollment_dir, args.approve_plan_sha256,
+                                    interface=args.interface, bind=args.bind, scope=args.scope)
                 print(json.dumps(result, sort_keys=True))
     except (sender.InstallError, OSError, ValueError) as exc:
         print(f"parked sender flow refused: {exc}", file=sys.stderr)

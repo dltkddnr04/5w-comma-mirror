@@ -27,41 +27,56 @@ The real commands below need separately collected, reviewed target evidence.
 `plan-install` remains an inactive-only placement path. Normal `install`
 places the exact sender without registering or starting a service, enabling
 boot, or touching the prior preview. For a clean WebRTC first install, the
-preferred parked-test path below makes one combined reviewed plan for payload,
-the exact pinned capture hook, manual registration/start, and bounded local
-readiness. It needs a pre-created owner-only enrollment directory; the bundle
-does not generate or contain a certificate, key, bearer, or LAN configuration.
+preferred parked-test path makes one combined reviewed plan for payload, the
+exact pinned capture hook, manual registration/start, and bounded local
+readiness. On first use, the plan creates its private enrollment files from
+the operator-selected LAN interface, bind address, and subnet. It uses the
+target's fixed system OpenSSL to create a self-signed RSA-2048 certificate
+whose IP SAN is exactly the selected address, and a random 32-byte server
+token. The server configuration and key remain in owner-only files; the
+Android credential/public-certificate export is `viewer-enrollment.json` in
+the private enrollment directory with mode 0600. The private key is never
+included in that export. The plan output contains only the enrollment digest,
+selected non-secret network values, and export path. No credential or key is
+printed or logged.
 
-Prepare this local directory without printing its contents:
+First setup is generated once at `/data/5w-comma-mirror-webrtc-enrollment`.
+The directory must not already exist. Existing enrollment is read and checked
+but never replaced or rotated; a different interface/address/subnet is refused.
+If a different enrollment location is needed, pass the same
+`--enrollment-dir` path to both commands. The setup validates private IPv4
+scope and address membership before creating files. It does not probe or
+change network interfaces; the sender rechecks the selected interface/address
+before binding and fails closed if they do not match.
 
-```text
-<enrollment-dir>/                 mode 0700; root or comma owned
-└── private/                      mode 0700; same owner
-    ├── lan.json                  mode 0600
-    ├── cert.pem                  mode 0600
-    └── key.pem                   mode 0600
-```
-
-`lan.json` must use the exact reviewed private interface/subnet and refer to
-`private/cert.pem` and `private/key.pem`. The plan reports only a digest of
-these files; it never prints their contents. First review the combined plan,
-then pass its exact digest once to the single run command:
+First review the combined plan, then pass its exact digest once to the run
+command with the same network selection:
 
 ```sh
-./install.sh plan-parked-run '<bundle-manifest SHA-256>' \
+sudo ./install.sh plan-parked-run '<bundle-manifest SHA-256>' \
   --target-evidence /path/to/reviewed-target-evidence.json \
   --target-evidence-sha256 '<reviewed evidence file SHA-256>' \
-  --version-code 1 --enrollment-dir /path/to/private-enrollment
+  --version-code 1 --interface wlan0 \
+  --bind 192.168.25.43 --scope 192.168.25.0/24
 
 sudo ./install.sh parked-run '<bundle-manifest SHA-256>' \
   --target-evidence /path/to/reviewed-target-evidence.json \
   --target-evidence-sha256 '<reviewed evidence file SHA-256>' \
-  --version-code 1 --enrollment-dir /path/to/private-enrollment \
+  --version-code 1 --interface wlan0 \
+  --bind 192.168.25.43 --scope 192.168.25.0/24 \
   --approve-plan-sha256 '<exact combined plan SHA-256>'
 ```
 
+Use the protected `viewer-enrollment.json` only to enter the private address,
+43-character base64url credential, and PEM certificate in the viewer's
+connection settings. That UI continues to require explicit certificate trust;
+discovery does not enroll a certificate or credentials. Transfer the export
+only through a protected local method and do not paste its contents into a
+terminal, issue, log, or release artifact. The first run leaves this local
+owner-only enrollment directory in place for exact retries and recovery.
+
 This combined action accepts only a clean first WebRTC install. It places the
-payload, copies only the three bounded owner-only enrollment files, installs
+payload, copies only the three bounded owner-only server enrollment files, installs
 the exact pinned hook when absent, registers the project unit for this boot
 only, starts it manually, and waits at most 30 seconds for the loopback
 readiness API and local CMIP publisher connection. The readiness result does
