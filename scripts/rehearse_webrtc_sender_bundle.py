@@ -1,0 +1,236 @@
+"""Run the packaged sender install/start path only against a temporary fake root."""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import redirect_stdout
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from unittest.mock import patch
+
+
+def _canonical(value):
+    return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+
+def _sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _synthetic_evidence(uid, gid):
+    return {
+        "schema_version": 1, "synthetic": True, "agnos_release": "20.6",
+        "architecture": "aarch64", "init_system": "systemd",
+        "openpilot_root": "/data/openpilot",
+        "zoompilot_commit": "62258a0d7ca1cbcf2267013bf2f77319fddb3ba0",
+        "service_account": "comma", "service_uid": uid, "service_gid": gid,
+        "primary_group": "comma", "service_groups": ["comma"],
+        "python_executable": "/usr/local/venv/bin/python", "python_version": "3.12.3",
+        "python_imports": ["openpilot.cereal.messaging", "openpilot.cereal.visionipc", "msgq.visionipc"],
+        "data_mount": {"path": "/data", "filesystem": "synthetic", "writable": True,
+                       "atomic_rename": True},
+        "unit_directory": "/etc/systemd/system", "systemctl_path": "/usr/bin/systemctl",
+        "systemctl_sha256": "0" * 64,
+        "h264_encoder": {
+            "name": "msm-v4l2-helper",
+            "device_path": "/dev/v4l/by-path/platform-aa00000.qcom_vidc-video-index1",
+            "driver": "msm_vidc_driver", "card": "msm_vidc_venc",
+            "input_format": "NV12", "output_format": "H264",
+            "requested_profile": "ConstrainedBaseline", "requested_entropy": "CAVLC",
+            "available": True, "service_access": True, "max_sessions": 1,
+        },
+    }
+
+
+def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) -> dict:
+    bundle_root = Path(bundle_root).resolve(strict=True)
+    sys.path.insert(0, str(bundle_root))
+    from scripts import install_webrtc_sender as installer
+    from scripts import stage_webrtc_sender as stager
+    from scripts import verify_webrtc_sender_bundle as verifier
+    from scripts import capture_hook_transaction as hook_transaction
+    from zoompilot import capture_hook
+    from zoompilot import install_capture
+
+    verified = verifier.verify(bundle_root, expected_bundle_sha256)
+    stage = bundle_root / "payload" / stager.NAME
+    stage_manifest_sha = stager.status(stage)["manifest_sha256"]
+    uid, gid = os.geteuid(), os.getegid()
+    evidence = _synthetic_evidence(uid, gid)
+    evidence_sha = _sha(_canonical(evidence))
+    enrollment = {
+        "bind": "192.168.25.43:8769", "scope": "192.168.25.0/24",
+        "interface": "wlan0", "certificate": "private/cert.pem",
+        "private_key": "private/key.pem", "token": "t" * 32,
+    }
+    with tempfile.TemporaryDirectory(prefix="webrtc-bundle-fake-root-") as temporary:
+        fake_root = Path(temporary).resolve()
+        sentinel = fake_root / ".fake-root-sentinel"
+        sentinel.write_text("synthetic-only\n", encoding="ascii")
+        openpilot_root = fake_root / "openpilot"
+        renderer = openpilot_root / install_capture.RENDERER_RELATIVE
+        renderer.parent.mkdir(parents=True)
+        pristine_renderer = ("import raylib_nb as rl\n"
+                             "class Gui:\n  def draw(self):\n"
+                             "        rl.end_drawing()\n").encode("utf-8")
+        renderer.write_bytes(pristine_renderer)
+        synthetic_renderer_sha = install_capture.blob_sha(pristine_renderer)
+        hook_plan_bindings = {
+            "display_root": "/data/openpilot",
+            "bundle_manifest_sha256": expected_bundle_sha256,
+            "target_evidence_sha256": evidence_sha,
+        }
+        with patch.object(install_capture, "UPSTREAM_BLOB", synthetic_renderer_sha):
+            hook_plan, hook_plan_sha = hook_transaction.make_plan(
+                openpilot_root, "install", **hook_plan_bindings)
+            if hook_plan["operation"] != "install-exact-pinned-hook":
+                raise ValueError("synthetic hook dry-run did not select the pinned install")
+            with redirect_stdout(io.StringIO()):
+                hook_result = hook_transaction.apply(
+                    openpilot_root, "install", hook_plan_sha, **hook_plan_bindings)
+            repeat_plan, repeat_sha = hook_transaction.make_plan(
+                openpilot_root, "install", **hook_plan_bindings)
+            if (hook_result != "installed" or repeat_plan["operation"] != "no-op"
+                    or hook_transaction.apply(openpilot_root, "install", repeat_sha,
+                                              **hook_plan_bindings) != "already-installed"):
+                raise ValueError("pinned hook idempotence check failed")
+
+        def check_synthetic_capture_hook(_target_path):
+            # Exercise the exact installed-file/helper check, mapping the fixed
+            # target path to this synthetic fixture. Only the renderer source hash
+            # is substituted; production CLI never accepts synthetic evidence.
+            with patch.object(install_capture, "UPSTREAM_BLOB", synthetic_renderer_sha):
+                return installer._installed_capture_hook_matches(openpilot_root)
+
+        data = fake_root / "data"
+        data.mkdir(mode=0o700)
+        legacy = data / "5w-comma-mirror"
+        legacy.mkdir(mode=0o700)
+        legacy_file = legacy / "legacy-jpeg-state"
+        legacy_file.write_bytes(b"must remain unchanged")
+
+        def new_app(root, boundary):
+            fs = installer.SafeRoot(root)
+            return fs, installer.SenderInstaller(
+                fs, boundary, allow_synthetic=True,
+                capture_hook_check=check_synthetic_capture_hook)
+
+        success_boundary = installer.FakeServiceBoundary()
+        fs, app = new_app(data, success_boundary)
+        try:
+            plan, install_sha, _ = app.plan_install(
+                stage, stage_manifest_sha, evidence, evidence_sha, version_code)
+            result = app.apply_install(stage, stage_manifest_sha, evidence, evidence_sha,
+                                       version_code, install_sha)
+            if result != "installed-inactive" or success_boundary.active or success_boundary.registered:
+                raise ValueError("normal package install did not remain inactive")
+            private = data / stager.NAME / "private"
+            for name in ("cert.pem", "key.pem"):
+                path = private / name
+                path.write_bytes(b"test-only TLS placeholder")
+                path.chmod(0o600)
+            config = private / "lan.json"
+            config.write_bytes(_canonical(enrollment))
+            config.chmod(0o600)
+            activation_plan, activation_sha = app.plan_activate(evidence, evidence_sha)
+            active_result = app.activate_service(evidence, evidence_sha, activation_sha)
+            marker = private / "approved"
+            capture_socket = capture_hook._load_managed_raw_ui_socket(marker)
+            if (active_result != "active-manual-only" or not success_boundary.active
+                    or success_boundary.boot_enabled
+                    or capture_socket != "/data/5w-comma-mirror-webrtc/private/ui.sock"):
+                raise ValueError("explicit fake activation did not bind the pinned UI socket")
+            stop_plan, stop_sha = app.plan_deactivate(evidence, evidence_sha)
+            app.deactivate_service(evidence, evidence_sha, stop_sha)
+            if marker.exists() or success_boundary.registered or success_boundary.boot_enabled:
+                raise ValueError("fake deactivation retained project activation state")
+        finally:
+            fs.close()
+
+        failed_data = fake_root / "data-failed-start"
+        failed_data.mkdir(mode=0o700)
+        failed_legacy = failed_data / "5w-comma-mirror"
+        failed_legacy.mkdir(mode=0o700)
+        failed_legacy_file = failed_legacy / "legacy-jpeg-state"
+        failed_legacy_file.write_bytes(b"must remain unchanged")
+        failed_boundary = installer.FakeServiceBoundary(fail_at="after-reload")
+        fs, app = new_app(failed_data, failed_boundary)
+        try:
+            _, install_sha, _ = app.plan_install(
+                stage, stage_manifest_sha, evidence, evidence_sha, version_code)
+            app.apply_install(stage, stage_manifest_sha, evidence, evidence_sha,
+                              version_code, install_sha)
+            private = failed_data / stager.NAME / "private"
+            for name in ("cert.pem", "key.pem"):
+                path = private / name
+                path.write_bytes(b"test-only TLS placeholder")
+                path.chmod(0o600)
+            config = private / "lan.json"
+            config.write_bytes(_canonical(enrollment))
+            config.chmod(0o600)
+            _, activation_sha = app.plan_activate(evidence, evidence_sha)
+            try:
+                app.activate_service(evidence, evidence_sha, activation_sha)
+            except installer.InstallError:
+                pass
+            else:
+                raise ValueError("simulated sender start failure unexpectedly passed")
+            if ((private / "approved").exists() or failed_boundary.active or failed_boundary.registered
+                    or failed_boundary.boot_enabled):
+                raise ValueError("failed start did not roll back only the project unit and marker")
+            if failed_legacy_file.read_bytes() != b"must remain unchanged":
+                raise ValueError("legacy JPEG state changed during failed activation")
+        finally:
+            fs.close()
+
+        if sentinel.read_text(encoding="ascii") != "synthetic-only\n":
+            raise ValueError("fake-root sentinel changed")
+        if legacy_file.read_bytes() != b"must remain unchanged":
+            raise ValueError("legacy JPEG state changed during fake lifecycle")
+        if not sentinel.is_file() or not fake_root.is_relative_to(Path(temporary).resolve()):
+            raise ValueError("rehearsal escaped its fake root")
+        with patch.object(install_capture, "UPSTREAM_BLOB", synthetic_renderer_sha):
+            hook_remove_plan, hook_remove_sha = hook_transaction.make_plan(
+                openpilot_root, "remove", **hook_plan_bindings)
+            if hook_remove_plan["operation"] != "remove-exact-pinned-hook":
+                raise ValueError("pinned hook rollback dry-run did not select exact removal")
+            with redirect_stdout(io.StringIO()):
+                hook_remove_result = hook_transaction.apply(
+                    openpilot_root, "remove", hook_remove_sha, **hook_plan_bindings)
+            if hook_remove_result != "absent" or renderer.read_bytes() != pristine_renderer:
+                raise ValueError("pinned hook rollback did not restore the exact source fixture")
+
+    return {
+        "mode": "offline-fake-root-only", "classification": "synthetic-never-release-evidence",
+        "bundle_manifest_sha256": expected_bundle_sha256,
+        "stage_manifest_sha256": verified["stage_manifest_sha256"],
+        "inactive_install": "pass", "explicit_activation": "pass",
+        "fixed_ui_socket": "pass", "start_failure_rollback": "pass",
+        "pinned_hook_plan_install_idempotence_rollback": "pass",
+        "legacy_jpeg_preserved": "pass", "system_manager_invocations": 0,
+        "boot_enable": False, "hardware_acceptance": "not-run", "release_eligible": False,
+    }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bundle-root", type=Path, required=True)
+    parser.add_argument("--expected-bundle-manifest-sha256", required=True)
+    parser.add_argument("--version-code", type=int, required=True)
+    args = parser.parse_args(argv)
+    try:
+        print(json.dumps(rehearse(args.bundle_root, args.expected_bundle_manifest_sha256,
+                                  args.version_code), sort_keys=True))
+    except (OSError, ValueError) as exc:
+        print(f"sender bundle rehearsal failed: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

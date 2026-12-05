@@ -97,7 +97,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Sender-stage package contract
-        run: python3 -m unittest tests.test_webrtc_sender_ci_artifact -v
+        run: python3 -m unittest tests.test_webrtc_sender_ci_artifact tests.test_webrtc_sender_bundle tests.test_capture_hook_transaction -v
       - name: Install ARM64 native helper cross compiler
         run: |
           set -euo pipefail
@@ -241,12 +241,65 @@ jobs:
               raise SystemExit("sender transaction rehearsal did not remain synthetic and inactive")
           print("SENDER_STAGE_FAKE_ROOT_REHEARSAL_PASS")
           PY
+          bundle="$workspace/bundle/comma-mirror-webrtc-sender"
+          python3 scripts/package_webrtc_sender_bundle.py \
+            --stage "$stage" --source-sha "$GITHUB_SHA" --output "$bundle"
+          bundle_manifest_sha="$(cat "$bundle/BUNDLE-MANIFEST-SHA256")"
+          python3 -m scripts.verify_webrtc_sender_bundle \
+            --root "$bundle" --expected-manifest-sha256 "$bundle_manifest_sha"
+          python3 "$bundle/scripts/rehearse_webrtc_sender_bundle.py" \
+            --bundle-root "$bundle" \
+            --expected-bundle-manifest-sha256 "$bundle_manifest_sha" \
+            --version-code 18 > "$workspace/bundle-rehearsal.json"
+          python3 - "$workspace/bundle-rehearsal.json" <<'PY'
+          import json
+          import sys
+          result = json.load(open(sys.argv[1], encoding="utf-8"))
+          required = {
+              "inactive_install": "pass", "explicit_activation": "pass",
+              "fixed_ui_socket": "pass", "start_failure_rollback": "pass",
+              "pinned_hook_plan_install_idempotence_rollback": "pass",
+              "legacy_jpeg_preserved": "pass", "system_manager_invocations": 0,
+              "boot_enable": False, "hardware_acceptance": "not-run",
+              "release_eligible": False,
+          }
+          if (result.get("mode") != "offline-fake-root-only"
+                  or result.get("classification") != "synthetic-never-release-evidence"
+                  or any(result.get(key) != value for key, value in required.items())):
+              raise SystemExit("single-bundle install lifecycle rehearsal failed closed")
+          print("SENDER_BUNDLE_FAKE_ROOT_LIFECYCLE_PASS")
+          PY
+          printf '%s\n' "$bundle_manifest_sha" > "$artifact/SENDER-BUNDLE-MANIFEST-SHA256"
+          source_epoch="$(git show -s --format=%ct "$GITHUB_SHA")"
+          tar --sort=name --mtime="@$source_epoch" --owner=0 --group=0 --numeric-owner \
+            --format=gnu -cf - -C "$workspace/bundle" comma-mirror-webrtc-sender \
+            | gzip -n > "$artifact/comma-mirror-webrtc-sender-installer-unsigned.tar.gz"
+          python3 - "$artifact/comma-mirror-webrtc-sender-installer-unsigned.tar.gz" <<'PY'
+          from pathlib import PurePosixPath
+          import sys
+          import tarfile
+
+          with tarfile.open(sys.argv[1], "r:gz") as archive:
+              members = archive.getmembers()
+              paths = [member.name.rstrip("/") for member in members]
+              expected_root = "comma-mirror-webrtc-sender"
+              if (not members or len(paths) != len(set(paths))
+                      or any(PurePosixPath(path).is_absolute() or ".." in PurePosixPath(path).parts
+                             or PurePosixPath(path).parts[0] != expected_root for path in paths)
+                      or any(not (member.isfile() or member.isdir()) for member in members)
+                      or f"{expected_root}/install.sh" not in paths
+                      or f"{expected_root}/payload/5w-comma-mirror-webrtc/manifest.json" not in paths):
+                  raise SystemExit("single sender installer archive failed its path/inventory contract")
+          PY
+          printf '%s\n' 'Single-download sender installer: comma-mirror-webrtc-sender-installer-unsigned.tar.gz' \
+            >> "$artifact/README.txt"
           (
             cd "$artifact"
             sha256sum BUILD-INFO.txt ELF-HEADER.txt ENCODER-BUILD-INFO.txt \
               ENCODER-ELF-HEADER.txt ENCODER-ELF-NEEDED.txt README.txt SOURCE-SHA \
               STAGE-MANIFEST-SHA256 comma-mirror-webrtc-sender-unsigned.tar.gz \
-              comma-mirror-webrtc-installer-sources.tar.gz > SHA256SUMS
+              comma-mirror-webrtc-installer-sources.tar.gz SENDER-BUNDLE-MANIFEST-SHA256 \
+              comma-mirror-webrtc-sender-installer-unsigned.tar.gz > SHA256SUMS
             sha256sum --strict -c SHA256SUMS
           )
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

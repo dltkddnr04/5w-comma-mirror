@@ -1,8 +1,89 @@
 # WebRTC sender inactive installation transaction
 
+## Single-download CI bundle
+
+The trusted-main `webrtc-sender-stage-unsigned` artifact includes
+`comma-mirror-webrtc-sender-installer-unsigned.tar.gz`. It bundles the
+installer, its Python modules, the exact inactive ARM64 payload, hook helpers,
+and this guide. The artifact-level `SHA256SUMS` covers the archive and
+`SENDER-BUNDLE-MANIFEST-SHA256` is the bundle's canonical-manifest digest.
+These are integrity values, not signatures. Obtain the artifact and expected
+manifest digest from the reviewed CI run over a trusted channel; never accept
+a digest merely because it came from the same untrusted archive.
+
+Extract the archive, then verify it before using the bundled entry point:
+
+```sh
+tar -xzf comma-mirror-webrtc-sender-installer-unsigned.tar.gz
+cd comma-mirror-webrtc-sender
+./install.sh verify '<independently reviewed bundle manifest SHA-256>'
+```
+
+The real commands below need separately collected, reviewed target evidence.
+`plan-install` is read-only. Normal `install` places the exact sender inactive;
+it does not register or start a service, enable boot, or alter the existing
+JPEG preview. The plan approval digest must match the exact plan output:
+
+```sh
+sudo ./install.sh plan-install '<bundle SHA-256>' \
+  --target-evidence /path/to/sanitized-target-evidence.json \
+  --target-evidence-sha256 '<reviewed evidence file SHA-256>' \
+  --version-code 1
+sudo ./install.sh install '<bundle SHA-256>' \
+  --target-evidence /path/to/sanitized-target-evidence.json \
+  --target-evidence-sha256 '<reviewed evidence file SHA-256>' \
+  --version-code 1 --approve-plan-sha256 '<exact install plan SHA-256>'
+```
+
+The capture hook has its own dry-run and approval digest. It changes only the
+exact pinned renderer blob and the three matching helper paths. The command
+rechecks the target evidence and running AGNOS identity; repeating an install
+on the already-correct hook is a no-op:
+
+```sh
+./install.sh hook-status '<bundle SHA-256>' \
+  --target-evidence /path/to/sanitized-target-evidence.json \
+  --target-evidence-sha256 '<reviewed evidence file SHA-256>'
+sudo ./install.sh hook-plan-install '<bundle SHA-256>' \
+  --target-evidence /path/to/sanitized-target-evidence.json \
+  --target-evidence-sha256 '<reviewed evidence file SHA-256>'
+sudo ./install.sh hook-install '<bundle SHA-256>' \
+  --target-evidence /path/to/sanitized-target-evidence.json \
+  --target-evidence-sha256 '<reviewed evidence file SHA-256>' \
+  --approve-plan-sha256 '<exact hook plan SHA-256>'
+```
+
+The hook command does not restart the UI process. Use only the normal supported
+parked UI lifecycle. To restore the original renderer, review
+`hook-plan-remove` and apply `hook-remove` with that exact plan digest. A
+changed renderer/helper, symlink, or unknown content blocks both paths.
+
+Manual start is a separate parked-test decision. Review its plan and explicitly
+approve only after compatibility and operator preconditions are met:
+
+```sh
+sudo ./install.sh plan-start '<bundle SHA-256>' \
+  --target-evidence /path/to/sanitized-target-evidence.json \
+  --target-evidence-sha256 '<reviewed evidence file SHA-256>'
+sudo ./install.sh start '<bundle SHA-256>' \
+  --target-evidence /path/to/sanitized-target-evidence.json \
+  --target-evidence-sha256 '<reviewed evidence file SHA-256>' \
+  --approve-plan-sha256 '<exact activation plan SHA-256>'
+```
+
+`status`, `plan-stop`/`stop`, `plan-uninstall`/`uninstall`, and `recover` use the
+same bundle digest and evidence arguments. Stop and removal remain scoped to
+the exact project-owned unit and payload. The entry point does not invoke
+`sudo`; the operator supplies it only for target-side mutation. There is no
+boot-enable command. CI runs the same bundled installer transaction code
+against a temporary fake root and in-memory service boundary; that rehearsal
+is synthetic software evidence and never target acceptance.
+
 This is a target-side placement tool for the optional WebRTC sender. It is
-separate from `comma/provision.py` and does not modify the installed JPEG
-preview, ZoomPilot checkout, renderer hook, account database, or OEM files.
+separate from `comma/provision.py`; normal sender placement does not modify the
+installed JPEG preview, ZoomPilot checkout, renderer hook, account database,
+or OEM files. The separately approved hook action changes only the exact
+pinned renderer hook and its owned helpers.
 Normal placement only puts an exact payload and disabled-by-default unit
 template under `/data/5w-comma-mirror-webrtc`; it does not register, reload,
 enable, or start a service. Separate explicitly approved `activate` and
