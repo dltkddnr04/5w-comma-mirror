@@ -716,12 +716,12 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
                             discoveryStatus.setText("No eligible private route. Enter the sender address manually.");
                             return;
                         }
-                        discoveryStatus.setText("Choose one local route to search.");
-                        chooseDiscoveryRoute(routes, discoveryStatus, route -> {
+                        DiscoveryResult<Discovery.NetworkRoute> searchRoute = route -> {
                             runDiscovery(dialog, discover, discoveryStatus, "Looking for a sender on " + route + "…",
                                     attempt -> Discovery.discover(route, attempt.cancellation), found -> {
                                         if (found == null) {
-                                            discoveryStatus.setText("No HTTPS sender replied on this route. Enter the address manually.");
+                                            discoveryStatus.setText("No WebRTC sender replied on this route. " +
+                                                    "Check that the WebRTC service is running or enter the HTTPS address manually.");
                                             return;
                                         }
                                         discoveryStatus.setText("Suggested HTTPS address: " + found.host + ":" + found.port);
@@ -733,7 +733,15 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
                                         });
                                         useSuggestion.setVisibility(View.VISIBLE);
                                     });
-                        });
+                        };
+                        if (routes.size() == 1) {
+                            // Tapping Discover authorizes a probe on the sole eligible route.
+                            // A UDP reply still never sets the endpoint or starts enrollment.
+                            searchRoute.use(routes.get(0));
+                        } else {
+                            discoveryStatus.setText("Choose one local route to search.");
+                            chooseDiscoveryRoute(routes, discoveryStatus, searchRoute);
+                        }
                     });
         });
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {

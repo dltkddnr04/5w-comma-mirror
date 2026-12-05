@@ -29,6 +29,7 @@ public final class Discovery {
     private static final int LEGACY_VERSION = 1;
     private static final int HTTPS_VERSION = 2;
     static final int HTTPS_ATTEMPTS = 3;
+    private static final int SOCKET_RETRY_PAUSE_MS = 100;
     private static final int NONCE_BYTES = 16;
     private static final int REQUEST_BYTES = 4 + 1 + NONCE_BYTES;
     private static final int RESPONSE_BYTES = REQUEST_BYTES + 2;
@@ -118,9 +119,25 @@ public final class Discovery {
         public synchronized void cancel() {
             cancelled = true;
             if (active != null) active.close();
+            notifyAll();
         }
 
         synchronized boolean cancelled() { return cancelled; }
+
+        synchronized void awaitSocketRetry() {
+            long deadline = System.nanoTime() + SOCKET_RETRY_PAUSE_MS * 1_000_000L;
+            while (!cancelled) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) return;
+                try {
+                    wait((remaining + 999_999L) / 1_000_000L);
+                } catch (InterruptedException interrupted) {
+                    cancel();
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+        }
 
         synchronized boolean attach(DatagramSocket socket) {
             if (cancelled) return false;
@@ -137,31 +154,55 @@ public final class Discovery {
         Result query(NetworkRoute route, byte[] nonce, Cancellation cancellation) throws IOException;
     }
 
-    /** Send at most three v2 broadcasts. Each retry is tied to the explicitly selected route. */
-    public static Result discover(NetworkRoute route, Cancellation cancellation) throws IOException {
-        return retry(route, cancellation, (chosen, nonce, stop) -> {
-            boolean present = false;
-            for (NetworkRoute current : eligibleRoutes()) {
-                if (current.sameRoute(chosen)) {
-                    present = true;
-                    break;
-                }
-            }
-            if (!present) throw new IOException("Selected route changed; choose it again");
-            return query(chosen, nonce, HTTPS_VERSION, SECURE_HTTPS_PORT, DEFAULT_TIMEOUT_MS, stop);
-        });
+    interface RouteSnapshot {
+        List<NetworkRoute> get() throws IOException;
     }
 
-    static Result retry(NetworkRoute route, Cancellation cancellation, Probe probe) throws IOException {
+    /** Send at most three v2 broadcasts, bound to just the requested eligible route. */
+    public static Result discover(NetworkRoute route, Cancellation cancellation) throws IOException {
+        return retry(route, cancellation, Discovery::eligibleRoutes,
+                (chosen, nonce, stop) -> query(chosen, nonce, HTTPS_VERSION, SECURE_HTTPS_PORT,
+                        DEFAULT_TIMEOUT_MS, stop));
+    }
+
+    static Result retry(NetworkRoute route, Cancellation cancellation, RouteSnapshot snapshot,
+                        Probe probe) throws IOException {
         if (route == null || !route.eligible() || cancellation == null) {
             throw new IllegalArgumentException("Select an eligible private IPv4 route");
         }
+        SocketException lastSocketFailure = null;
+        boolean checkedForResponse = false;
         for (int attempt = 0; attempt < HTTPS_ATTEMPTS && !cancellation.cancelled(); attempt++) {
-            Result result = probe.query(route, nonce(), cancellation);
+            // DHCP or another interface may have made this exact route unsafe since the picker.
+            requireCurrentRoute(route, snapshot);
             if (cancellation.cancelled()) return null;
-            if (result != null) return result;
+            Result result;
+            try {
+                result = probe.query(route, nonce(), cancellation);
+                checkedForResponse = true;
+            } catch (SocketException failure) {
+                lastSocketFailure = failure;
+                if (attempt + 1 < HTTPS_ATTEMPTS) cancellation.awaitSocketRetry();
+                continue;
+            }
+            if (cancellation.cancelled()) return null;
+            if (result != null) {
+                requireCurrentRoute(route, snapshot);
+                return cancellation.cancelled() ? null : result;
+            }
+        }
+        if (!cancellation.cancelled() && !checkedForResponse && lastSocketFailure != null) {
+            throw lastSocketFailure;
         }
         return null;
+    }
+
+    private static void requireCurrentRoute(NetworkRoute selected, RouteSnapshot snapshot)
+            throws IOException {
+        for (NetworkRoute route : snapshot.get()) {
+            if (route.sameRoute(selected)) return;
+        }
+        throw new IOException("Selected route changed; choose it again");
     }
 
     /** Legacy clients keep their one-shot v1 JPEG/HTTP discovery behavior. */

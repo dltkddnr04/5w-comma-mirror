@@ -26,14 +26,17 @@ cover their own Surface.
 The Connect dialog preloads existing IP and port fields from `viewer_settings`.
 It requires an explicit private IPv4 address, the sender's HTTPS port,
 enrolled PEM certificate, and LAN sender credential. It retains credentials in
-memory only. The local Discover action selects exactly one active private
-IPv4 broadcast interface and sends one nonce-based address query; ambiguous
-routes fall back to manual entry. A reply can suggest only a same-subnet
-private IPv4 address. It does not authenticate, enroll, broadcast credentials,
-or choose the endpoint port from the legacy UDP hint. The HTTPS port is set to
-the app's fixed 8769 default. The user must review the suggested address, enter
-the enrolled certificate and credential, and tap Connect. Android TLS verifies
-the enrolled trust and endpoint address.
+memory only. **Discover on local network** probes the sole eligible private
+IPv4 broadcast route, or asks the user to select one if several distinct
+routes exist. It sends at most three v2 directed queries with fresh nonces,
+800 ms per reply window, and a short retry pause after a temporary socket
+failure. Overlapping subnets on different interfaces or a changed route are
+not probed implicitly. A reply can suggest only a same-subnet private IPv4
+address; it does not authenticate, enroll, broadcast credentials or set the
+endpoint automatically. The expected HTTPS port is fixed at 8769. The user
+must review the suggested address, enter the enrolled certificate and
+credential, and tap Connect. Android TLS verifies the enrolled trust and
+endpoint address.
 ICE binds to the route-selected private local interface and accepts the
 enrolled sender's UDP host address. The previous preview's IP and port are
 never used to open cleartext or JPEG connections.
@@ -45,13 +48,13 @@ returns to its canonical secondary position. Other public cards explicitly say
 per-Activity opt-in subscribes only to admitted public road profiles; it does
 not change the default decoder demand. Driver remains unavailable and passive.
 
-With explicit LAN signaling configuration, the maintained Go sender also
-attempts the existing nonce-only UDP 8767 protocol on its configured interface
-and private subnet. If that port is already occupied by the legacy sender, the
-WebRTC offer service remains available and manual private address entry remains
-available; the existing responder can still provide an address hint. The viewer
-accepts only a same-subnet private address, ignores the untrusted advertised
-port (including the legacy HTTP port), and sets HTTPS to the app's 8769 default.
+The maintained sender accepts only v2 discovery on UDP 8770, on the enrolled
+interface and subnet, and only advertises the canonical HTTPS port 8769.
+Legacy JPEG discovery (v1 UDP 8767 / HTTP 8765) is not a WebRTC hint; its
+presence does not occupy the v2 port. If only the legacy sender is running,
+the sender is on a noncanonical HTTPS port, no safe route is available, or
+the AP filters directed broadcasts, v2 does not discover it. For a known
+WebRTC sender, enter its HTTPS address and port manually in those cases.
 
 ## Local build
 

@@ -2,6 +2,7 @@ package com.nemesis.viewer;
 
 import java.net.InetAddress;
 import java.net.DatagramSocket;
+import java.net.SocketException;
 import java.net.Inet4Address;
 import java.io.IOException;
 import java.util.Arrays;
@@ -23,6 +24,8 @@ public final class DiscoveryTest {
         legacyCallerUsesOnlyLegacyHttpDiscoveryPort();
         listsSafeRoutesAndRetriesOnlySelectedRoute();
         cancellationClosesTheSocketAndStopsRetries();
+        retriesSocketSetupFailuresWithinTheSameRoute();
+        doesNotSuggestSenderIfRouteChangedDuringProbe();
         System.out.println("DiscoveryTest: PASS");
     }
 
@@ -164,7 +167,8 @@ public final class DiscoveryTest {
                 Collections.singletonList(ethernet)), "overlapping interfaces omitted");
         List<byte[]> nonces = new ArrayList<>();
         InetAddress sender = InetAddress.getByName("192.168.25.42");
-        Discovery.Result result = Discovery.retry(wifi, new Discovery.Cancellation(), (chosen, fresh, stop) -> {
+        Discovery.Result result = Discovery.retry(wifi, new Discovery.Cancellation(),
+                () -> Collections.singletonList(wifi), (chosen, fresh, stop) -> {
             check(chosen == wifi, "all probes use the user's selected route");
             Discovery.ResponseVerifier verifier = new Discovery.ResponseVerifier(fresh, chosen);
             if (!nonces.isEmpty()) {
@@ -178,7 +182,8 @@ public final class DiscoveryTest {
         check(result != null && result.host.equals("192.168.25.42") && nonces.size() == 2,
                 "later retry succeeds on the same route");
         int[] count = {0};
-        check(Discovery.retry(wifi, new Discovery.Cancellation(), (chosen, fresh, stop) -> {
+        check(Discovery.retry(wifi, new Discovery.Cancellation(),
+                () -> Collections.singletonList(wifi), (chosen, fresh, stop) -> {
             count[0]++;
             return null;
         }) == null && count[0] == Discovery.HTTPS_ATTEMPTS, "retry limit is enforced");
@@ -192,16 +197,85 @@ public final class DiscoveryTest {
             check(socket.isClosed(), "dismissal closes the active socket");
         }
         Discovery.NetworkRoute wifi = route("wlan0", "192.168.25.43", "192.168.25.255", 24);
-        check(Discovery.retry(wifi, cancellation, (route, nonce, stop) -> {
+        check(Discovery.retry(wifi, cancellation,
+                () -> Collections.singletonList(wifi), (route, nonce, stop) -> {
             throw new AssertionError("cancelled discovery performed another probe");
         }) == null, "cancelled attempt returns no suggestion");
-        check(Discovery.retry(wifi, new Discovery.Cancellation(), (route, nonce, stop) -> {
+        check(Discovery.retry(wifi, new Discovery.Cancellation(),
+                () -> Collections.singletonList(wifi), (route, nonce, stop) -> {
             InetAddress source = InetAddress.getByName("192.168.25.42");
             byte[] valid = response(nonce, 8769);
             Discovery.Result late = new Discovery.ResponseVerifier(nonce, route).accept(valid, valid.length, source);
             stop.cancel();
             return late;
         }) == null, "cancellation discards a simultaneous valid hint");
+    }
+
+    private static void retriesSocketSetupFailuresWithinTheSameRoute() throws Exception {
+        Discovery.NetworkRoute wifi = route("wlan0", "192.168.25.2", "192.168.25.255", 24);
+        InetAddress sender = InetAddress.getByName("192.168.25.43");
+        List<byte[]> attempts = new ArrayList<>();
+        Discovery.Result result = Discovery.retry(wifi, new Discovery.Cancellation(),
+                () -> Collections.singletonList(wifi), (chosen, nonce, stop) -> {
+            check(chosen == wifi, "socket failure cannot switch routes");
+            attempts.add(nonce);
+            if (attempts.size() == 1) throw new SocketException("simulated temporary bind failure");
+            Discovery.ResponseVerifier verifier = new Discovery.ResponseVerifier(nonce, chosen);
+            byte[] stale = response(attempts.get(0), 8769);
+            check(verifier.accept(stale, stale.length, sender) == null, "retry rejects an old nonce");
+            byte[] valid = response(nonce, 8769);
+            return verifier.accept(valid, valid.length, sender);
+        });
+        check(result != null && result.host.equals("192.168.25.43") && attempts.size() == 2,
+                "temporary socket setup errors can recover on the selected route");
+
+        int[] failureCount = {0};
+        try {
+            Discovery.retry(wifi, new Discovery.Cancellation(), () -> Collections.singletonList(wifi),
+                    (chosen, nonce, stop) -> {
+                        failureCount[0]++;
+                        throw new SocketException("simulated persistent socket failure");
+                    });
+            throw new AssertionError("persistent socket failure reported as an empty response");
+        } catch (SocketException expected) {
+            check(failureCount[0] == Discovery.HTTPS_ATTEMPTS, "socket failures share the retry cap");
+        }
+
+        Discovery.Cancellation cancelled = new Discovery.Cancellation();
+        check(Discovery.retry(wifi, cancelled, () -> Collections.singletonList(wifi),
+                (chosen, nonce, stop) -> {
+                    stop.cancel();
+                    throw new SocketException("simulated closed socket");
+                }) == null, "cancellation suppresses a socket failure and any further retry");
+    }
+
+    private static void doesNotSuggestSenderIfRouteChangedDuringProbe() throws Exception {
+        Discovery.NetworkRoute wifi = route("wlan0", "192.168.25.2", "192.168.25.255", 24);
+        Discovery.NetworkRoute renewed = route("wlan0", "192.168.25.3", "192.168.25.255", 24);
+        InetAddress sender = InetAddress.getByName("192.168.25.43");
+        int[] snapshots = {0};
+        try {
+            Discovery.retry(wifi, new Discovery.Cancellation(),
+                    () -> Collections.singletonList(snapshots[0]++ == 0 ? wifi : renewed),
+                    (chosen, nonce, stop) -> {
+                        byte[] valid = response(nonce, 8769);
+                        return new Discovery.ResponseVerifier(nonce, chosen).accept(valid, valid.length, sender);
+                    });
+            throw new AssertionError("reply from a stale local route was offered to the user");
+        } catch (IOException expected) {
+            check(expected.getMessage().contains("route changed") && snapshots[0] == 2,
+                    "a DHCP change after a UDP response invalidates the suggestion");
+        }
+
+        try {
+            Discovery.retry(wifi, new Discovery.Cancellation(), () -> Collections.singletonList(renewed),
+                    (chosen, nonce, stop) -> {
+                        throw new AssertionError("probed after the user-selected route disappeared");
+                    });
+            throw new AssertionError("a different route replaced the selected one");
+        } catch (IOException expected) {
+            check(expected.getMessage().contains("route changed"), "route change is reported");
+        }
     }
 
     private static Discovery.NetworkRoute route(String name, String local, String broadcast, int prefix)
