@@ -33,12 +33,11 @@ esac
 command -v python3 >/dev/null 2>&1 || { echo "python3 is required" >&2; exit 2; }
 command -v sha256sum >/dev/null 2>&1 || { echo "sha256sum is required" >&2; exit 2; }
 command -v awk >/dev/null 2>&1 || { echo "awk is required" >&2; exit 2; }
-python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' || {
+python3 -I -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' || {
   echo "Python 3.9 or newer is required" >&2
   exit 2
 }
-PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$ROOT${PYTHONPATH+:$PYTHONPATH}" \
-  python3 "$ROOT/scripts/verify_webrtc_sender_bundle.py" \
+python3 -I -B "$ROOT/scripts/verify_webrtc_sender_bundle.py" \
   --root "$ROOT" --expected-manifest-sha256 "$EXPECTED_BUNDLE_SHA" >/dev/null
 
 if [ "$COMMAND" = verify ]; then
@@ -48,47 +47,45 @@ if [ "$COMMAND" = verify ]; then
 fi
 
 STAGE_SHA=$(sha256sum "$STAGE/manifest.json" | awk '{print $1}')
-export PYTHONDONTWRITEBYTECODE=1
-export PYTHONPATH="$ROOT${PYTHONPATH+:$PYTHONPATH}"
 cd "$ROOT"
 
 case "$COMMAND" in
   plan-install)
-    exec python3 -m scripts.install_webrtc_sender plan --stage "$STAGE" \
+    exec python3 -E -s -B -m scripts.install_webrtc_sender plan --stage "$STAGE" \
       --manifest-sha256 "$STAGE_SHA" "$@" ;;
   install)
-    exec python3 -m scripts.install_webrtc_sender apply --stage "$STAGE" \
+    exec python3 -E -s -B -m scripts.install_webrtc_sender apply --stage "$STAGE" \
       --manifest-sha256 "$STAGE_SHA" "$@" ;;
   status)
-    exec python3 -m scripts.install_webrtc_sender status-service "$@" ;;
+    exec python3 -E -s -B -m scripts.install_webrtc_sender status-service "$@" ;;
   hook-status)
-    exec python3 -m scripts.capture_hook_transaction status \
+    exec python3 -E -s -B -m scripts.capture_hook_transaction status \
       --bundle-manifest-sha256 "$EXPECTED_BUNDLE_SHA" "$@" ;;
   hook-plan-install)
-    exec python3 -m scripts.capture_hook_transaction plan-install \
+    exec python3 -E -s -B -m scripts.capture_hook_transaction plan-install \
       --bundle-manifest-sha256 "$EXPECTED_BUNDLE_SHA" "$@" ;;
   hook-install)
-    exec python3 -m scripts.capture_hook_transaction install \
+    exec python3 -E -s -B -m scripts.capture_hook_transaction install \
       --bundle-manifest-sha256 "$EXPECTED_BUNDLE_SHA" "$@" ;;
   hook-plan-remove)
-    exec python3 -m scripts.capture_hook_transaction plan-remove \
+    exec python3 -E -s -B -m scripts.capture_hook_transaction plan-remove \
       --bundle-manifest-sha256 "$EXPECTED_BUNDLE_SHA" "$@" ;;
   hook-remove)
-    exec python3 -m scripts.capture_hook_transaction remove \
+    exec python3 -E -s -B -m scripts.capture_hook_transaction remove \
       --bundle-manifest-sha256 "$EXPECTED_BUNDLE_SHA" "$@" ;;
   plan-start)
-    exec python3 -m scripts.install_webrtc_sender plan-activate "$@" ;;
+    exec python3 -E -s -B -m scripts.install_webrtc_sender plan-activate "$@" ;;
   start)
-    exec python3 -m scripts.install_webrtc_sender activate "$@" ;;
+    exec python3 -E -s -B -m scripts.install_webrtc_sender activate "$@" ;;
   plan-stop)
-    exec python3 -m scripts.install_webrtc_sender plan-deactivate "$@" ;;
+    exec python3 -E -s -B -m scripts.install_webrtc_sender plan-deactivate "$@" ;;
   stop)
-    exec python3 -m scripts.install_webrtc_sender deactivate "$@" ;;
+    exec python3 -E -s -B -m scripts.install_webrtc_sender deactivate "$@" ;;
   plan-uninstall)
-    exec python3 -m scripts.install_webrtc_sender plan-remove "$@" ;;
+    exec python3 -E -s -B -m scripts.install_webrtc_sender plan-remove "$@" ;;
   uninstall)
-    exec python3 -m scripts.install_webrtc_sender remove "$@" ;;
+    exec python3 -E -s -B -m scripts.install_webrtc_sender remove "$@" ;;
   recover)
-    exec python3 -m scripts.install_webrtc_sender recover "$@" ;;
+    exec python3 -E -s -B -m scripts.install_webrtc_sender recover "$@" ;;
   *) usage ;;
 esac

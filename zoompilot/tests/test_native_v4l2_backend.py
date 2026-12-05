@@ -324,4 +324,3 @@ class NativeProtocolTests(TestCase):
             self.assertEqual(len(Session.instances), 1)
             self.assertEqual(dispatcher.admission_snapshot()["encoder_processes"], 1)
             dispatcher.close()
-

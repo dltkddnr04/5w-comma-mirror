@@ -6,6 +6,8 @@ on:
     paths:
       - 'android/**'
       - 'webrtc/**'
+      - 'native/**'
+      - 'zoompilot/**'
       - 'scripts/**'
       - 'tests/**'
       - '.github/workflows/webrtc-jni-validation.yml'

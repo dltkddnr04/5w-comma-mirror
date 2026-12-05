@@ -11,9 +11,13 @@ These are integrity values, not signatures. Obtain the artifact and expected
 manifest digest from the reviewed CI run over a trusted channel; never accept
 a digest merely because it came from the same untrusted archive.
 
-Extract the archive, then verify it before using the bundled entry point:
+Check the archive against its independently obtained SHA-256 **before**
+extracting or executing anything. On AGNOS:
 
 ```sh
+printf '%s  %s\n' '<independently reviewed archive SHA-256>' \
+  comma-mirror-webrtc-sender-installer-unsigned.tar.gz | sha256sum -c -
+# Continue only if the archive check reports OK.
 tar -xzf comma-mirror-webrtc-sender-installer-unsigned.tar.gz
 cd comma-mirror-webrtc-sender
 ./install.sh verify '<independently reviewed bundle manifest SHA-256>'

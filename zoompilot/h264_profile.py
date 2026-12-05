@@ -54,4 +54,3 @@ def matches_negotiated_profile(config: bytes) -> bool:
         and nal[3] == NEGOTIATED_PROFILE_LEVEL_ID[2]
         for nal in found
     )
-

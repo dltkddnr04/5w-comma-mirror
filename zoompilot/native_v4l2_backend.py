@@ -559,4 +559,3 @@ class NativeV4L2Session:
             pass
         finally:
             self._reaped.set()
-

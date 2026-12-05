@@ -1,6 +1,7 @@
 # ADR 0003: Native MSM VIDC encoder integration gates
 
-Status: **software integration present; target encoder acceptance blocked**  
+Status: **software integration present; target encoder acceptance blocked**
+
 Date: 2026-12-05
 
 ## Decision
