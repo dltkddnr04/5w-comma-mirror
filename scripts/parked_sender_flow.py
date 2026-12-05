@@ -152,6 +152,54 @@ def plan_deploy(installer: sender.SenderInstaller, bundle_root: Path, bundle_sha
         enrollment_dir, expected_uid=evidence["service_uid"], expected_gid=evidence["service_gid"])
     current, current_sha = installer._current(evidence)
     if current is not None:
+        stage_manifest_sha = _sha((stage / stager.MANIFEST).read_bytes())
+        if (current.get("status") == "removed-private-retained"
+                and current.get("version_code") == version_code
+                and current.get("source_manifest_sha256") == stage_manifest_sha
+                and _installed_enrollment_digest(installer, evidence["service_uid"], evidence["service_gid"])
+                    == enrollment_sha):
+            service_state = installer.service_boundary.inspect(stager.UNIT.encode("utf-8"))
+            if service_state["registered"] or service_state["active"] or service_state["boot_enabled"]:
+                raise sender.InstallError("rolled-back sender still has service state; recover before retry")
+            hook_plan, hook_sha = hook.make_plan(
+                _openpilot_root(installer, evidence), "install", bundle_manifest_sha256=bundle_sha,
+                target_evidence_sha256=evidence_sha)
+            if hook_plan["state"] not in {"absent", "installed"}:
+                raise sender.InstallError("rolled-back capture hook state is not recognized")
+            install_plan, install_sha, bundle = installer.plan_install(
+                stage, stage_manifest_sha, evidence, evidence_sha, version_code)
+            if (install_plan["operation"] != "install"
+                    or install_plan["current_manifest_sha256"] != current_sha):
+                raise sender.InstallError("rolled-back package state changed before explicit retry")
+            candidate_sha = _candidate_state_sha(
+                installer, bundle, evidence, evidence_sha, install_sha, version_code)
+            activation_plan = installer._service_plan(
+                "activate", candidate_sha, evidence_sha, stager.UNIT.encode("utf-8"), service_state)
+            activation_sha = _sha(_canonical(activation_plan))
+            plan = {
+                "schema": 1, "product": sender.PRODUCT,
+                "operation": "retry-exact-rolled-back-first-install",
+                "bundle_manifest_sha256": bundle_sha,
+                "stage_manifest_sha256": verified["stage_manifest_sha256"],
+                "target_evidence_sha256": evidence_sha, "version_code": version_code,
+                "current_manifest_sha256": current_sha,
+                "install_plan_sha256": install_sha,
+                "capture_hook_plan_sha256": hook_sha,
+                "activation_plan_sha256": activation_sha,
+                "enrollment_sha256": enrollment_sha,
+                "unit_sha256": _sha(stager.UNIT.encode("utf-8")),
+                "readiness_timeout_seconds": sender.SENDER_READY_TIMEOUT_SECONDS,
+                "boot_enable": False,
+                "ui_process_restart": "never; use the supported parked UI lifecycle if the exact hook was newly installed",
+                "private_enrollment_copied": False,
+            }
+            return plan, _sha(_canonical(plan)), {
+                "stage": stage, "stage_manifest_sha256": stage_manifest_sha,
+                "install_plan_sha256": install_sha, "supplied": supplied,
+                "enrollment_sha256": enrollment_sha, "hook_plan": hook_plan,
+                "hook_plan_sha256": hook_sha, "activation_plan_sha256": activation_sha,
+                "retry": True,
+            }
         service = installer.service_status(evidence, evidence_sha)
         if (current.get("status") == "installed" and current.get("version_code") == version_code
                 and current.get("source_manifest_sha256") == stage_manifest_sha
@@ -239,7 +287,7 @@ def run_deploy(installer: sender.SenderInstaller, bundle_root: Path, bundle_sha:
     if context.get("no_op"):
         return {"result": "already-active-no-op", "mutations": False, "boot_enabled": False,
                 "readiness": "previously-verified-loopback-process-and-CMIP"}
-    if installer.fs.stat(sender.DEST) is not None:
+    if installer.fs.stat(sender.DEST) is not None and not context.get("retry"):
         raise sender.InstallError("sender destination changed after review; no deployment mutation made")
     installed = False
     openpilot_root = _openpilot_root(installer, evidence)
@@ -250,9 +298,10 @@ def run_deploy(installer: sender.SenderInstaller, bundle_root: Path, bundle_sha:
                                 evidence_sha, version_code, context["install_plan_sha256"])
         installed = True
         phase = "private-enrollment-placement"
-        for relative, data in sorted(context["supplied"].items()):
-            installer.fs.write_new(f"{sender.DEST}/{relative}", data, 0o600,
-                                   evidence["service_uid"], evidence["service_gid"])
+        if not context.get("retry"):
+            for relative, data in sorted(context["supplied"].items()):
+                installer.fs.write_new(f"{sender.DEST}/{relative}", data, 0o600,
+                                       evidence["service_uid"], evidence["service_gid"])
         phase = "exact-capture-hook"
         if context["hook_plan"].get("operation") != "no-op":
             hook.apply(openpilot_root, "install", context["hook_plan_sha256"],

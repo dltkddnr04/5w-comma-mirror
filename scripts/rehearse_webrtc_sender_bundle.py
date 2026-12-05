@@ -318,6 +318,43 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
                            for name in ("lan.json", "cert.pem", "key.pem"))
                     or failed_renderer.read_bytes() != pristine_renderer):
                 raise ValueError("combined parked readiness failure did not roll back service, hook, and payload")
+            enrollment_config_path = failed_enrollment / "private" / "lan.json"
+            original_enrollment_config = enrollment_config_path.read_bytes()
+            altered = json.loads(original_enrollment_config)
+            altered["token"] = "f" * 32
+            enrollment_config_path.write_bytes(_canonical(altered))
+            try:
+                with patch.object(install_capture, "UPSTREAM_BLOB", synthetic_renderer_sha):
+                    try:
+                        parked_flow.plan_deploy(
+                            failed_flow_app, bundle_root, expected_bundle_sha256, evidence, evidence_sha,
+                            version_code + 1, failed_enrollment)
+                    except installer.InstallError as exc:
+                        if "existing sender install differs" not in str(exc):
+                            raise
+                    else:
+                        raise ValueError("retry plan accepted a changed enrollment token")
+            finally:
+                enrollment_config_path.write_bytes(original_enrollment_config)
+                enrollment_config_path.chmod(0o600)
+            with patch.object(install_capture, "UPSTREAM_BLOB", synthetic_renderer_sha):
+                retry_plan, retry_sha, _ = parked_flow.plan_deploy(
+                    failed_flow_app, bundle_root, expected_bundle_sha256, evidence, evidence_sha,
+                    version_code + 1, failed_enrollment)
+            if (retry_plan["operation"] != "retry-exact-rolled-back-first-install"
+                    or retry_plan["private_enrollment_copied"]):
+                raise ValueError("readiness rollback did not produce an exact enrollment-preserving retry plan")
+            failed_flow_boundary.fail_at = None
+            with patch.object(install_capture, "UPSTREAM_BLOB", synthetic_renderer_sha), \
+                    redirect_stdout(io.StringIO()):
+                retry_result = parked_flow.run_deploy(
+                    failed_flow_app, bundle_root, expected_bundle_sha256, evidence, evidence_sha,
+                    version_code + 1, failed_enrollment, retry_sha)
+            if (retry_result["result"] != "active-manual-only"
+                    or retry_result["private_enrollment"] != "preserved-owner-only"
+                    or not failed_flow_app.service_status(evidence, evidence_sha)["installed"]
+                    or not failed_flow_boundary.active or failed_flow_boundary.boot_enabled):
+                raise ValueError("exact approved retry did not resume after a rolled-back readiness failure")
         finally:
             failed_flow_fs.close()
 
