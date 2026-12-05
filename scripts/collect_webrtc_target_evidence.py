@@ -386,7 +386,7 @@ def collect(root: Path = Path("/"), mountinfo_path: Path = Path("/proc/self/moun
                                       {"path": "/data", "filesystem": "unknown",
                                        "writable": "unknown", "atomic_rename": "unknown"})
 
-    fields["unit_directory"] = _field_path(root, "/etc/systemd/system", "systemd unit directory", expect_directory=True)
+    fields["unit_directory"] = _field_path(root, "/run/systemd/system", "systemd runtime unit directory", expect_directory=True)
     systemctl = None
     for candidate in ("/usr/bin/systemctl", "/bin/systemctl"):
         entry = _field_path(root, candidate, "fixed systemctl candidate")

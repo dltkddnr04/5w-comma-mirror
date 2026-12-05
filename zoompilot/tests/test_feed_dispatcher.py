@@ -1,4 +1,6 @@
 from collections import deque
+from contextlib import redirect_stderr
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -13,7 +15,8 @@ from comma.media_contract import ClockDomain, PRIMARY, SECONDARY
 from comma.media_ipc_v3 import EncodedEnvelope
 from zoompilot.feed_coordinator import FeedCoordinator, MediaInput, RawLayout, SourceFormat
 from zoompilot.feed_dispatcher import (FeedDispatcher, LocalFrameTrace, SyntheticRoadClient, SyntheticUiReader,
-                                       _ActiveFeed, _parse_keyframe_requests, pack_nv12, secondary_size)
+                                       _ActiveFeed, _parse_args, _parse_keyframe_requests, main as dispatcher_main,
+                                       pack_nv12, secondary_size)
 from zoompilot.road_source import VisionIpcRoadSource
 from zoompilot.ffmpeg_backend import FFmpegBackendError, _EncodedOutput
 
@@ -197,6 +200,21 @@ class FeedDispatcherTests(unittest.TestCase):
     def setUp(self):
         FakePersistentSession.instances = []
         FakePersistentSession.fail_width = None
+
+    def test_probe_encode_is_rejected_before_dispatcher_or_hardware_setup(self):
+        stderr = io.StringIO()
+        with (patch("zoompilot.feed_dispatcher._run_generation") as run_generation,
+              patch("zoompilot.feed_dispatcher.validate_helper_runtime") as validate_helper,
+              patch("zoompilot.feed_dispatcher.probe_backend") as probe_backend,
+              redirect_stderr(stderr)):
+            with self.assertRaises(SystemExit) as raised:
+                dispatcher_main(["--probe-encode"])
+
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("--probe-encode is not implemented", stderr.getvalue())
+        run_generation.assert_not_called()
+        validate_helper.assert_not_called()
+        probe_backend.assert_not_called()
 
     def test_ui_uses_demand_owned_session_and_emits_typed_cmip(self):
         coordinator = FakeCoordinator({"ui": [raw_ui()]})

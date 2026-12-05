@@ -24,6 +24,7 @@ SUPPORT_FILES = (
     "scripts/rehearse_webrtc_sender_bundle.py",
     "scripts/capture_hook_transaction.py",
     "scripts/collect_webrtc_target_evidence.py",
+    "scripts/parked_sender_flow.py",
     "docs/webrtc-sender-installation.md",
     "comma/__init__.py",
     "comma/media_contract.py",

@@ -82,6 +82,11 @@ class WebRTCSenderCIArtifactTests(unittest.TestCase):
                       (ROOT / "scripts/verify_webrtc_sender_bundle.py").read_text(encoding="utf-8"))
         self.assertIn("scripts/collect_webrtc_target_evidence.py",
                       (ROOT / "scripts/verify_webrtc_sender_bundle.py").read_text(encoding="utf-8"))
+        verifier = (ROOT / "scripts/verify_webrtc_sender_bundle.py").read_text(encoding="utf-8")
+        self.assertIn("scripts/parked_sender_flow.py", verifier)
+        install_entrypoint = (ROOT / "scripts/webrtc_sender_install.sh").read_text(encoding="utf-8")
+        self.assertIn("plan-parked-run", install_entrypoint)
+        self.assertIn("parked-run", install_entrypoint)
         self.assertIn("activation_default", job)
         self.assertIn("release_eligible", job)
         self.assertIn("actions/upload-artifact", job)

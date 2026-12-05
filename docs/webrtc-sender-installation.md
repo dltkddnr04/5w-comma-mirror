@@ -24,9 +24,64 @@ cd comma-mirror-webrtc-sender
 ```
 
 The real commands below need separately collected, reviewed target evidence.
-`plan-install` is read-only. Normal `install` places the exact sender inactive;
-it does not register or start a service, enable boot, or alter the existing
-JPEG preview. The plan approval digest must match the exact plan output:
+`plan-install` remains an inactive-only placement path. Normal `install`
+places the exact sender without registering or starting a service, enabling
+boot, or touching the prior preview. For a clean WebRTC first install, the
+preferred parked-test path below makes one combined reviewed plan for payload,
+the exact pinned capture hook, manual registration/start, and bounded local
+readiness. It needs a pre-created owner-only enrollment directory; the bundle
+does not generate or contain a certificate, key, bearer, or LAN configuration.
+
+Prepare this local directory without printing its contents:
+
+```text
+<enrollment-dir>/                 mode 0700; root or comma owned
+└── private/                      mode 0700; same owner
+    ├── lan.json                  mode 0600
+    ├── cert.pem                  mode 0600
+    └── key.pem                   mode 0600
+```
+
+`lan.json` must use the exact reviewed private interface/subnet and refer to
+`private/cert.pem` and `private/key.pem`. The plan reports only a digest of
+these files; it never prints their contents. First review the combined plan,
+then pass its exact digest once to the single run command:
+
+```sh
+./install.sh plan-parked-run '<bundle-manifest SHA-256>' \
+  --target-evidence /path/to/reviewed-target-evidence.json \
+  --target-evidence-sha256 '<reviewed evidence file SHA-256>' \
+  --version-code 1 --enrollment-dir /path/to/private-enrollment
+
+sudo ./install.sh parked-run '<bundle-manifest SHA-256>' \
+  --target-evidence /path/to/reviewed-target-evidence.json \
+  --target-evidence-sha256 '<reviewed evidence file SHA-256>' \
+  --version-code 1 --enrollment-dir /path/to/private-enrollment \
+  --approve-plan-sha256 '<exact combined plan SHA-256>'
+```
+
+This combined action accepts only a clean first WebRTC install. It places the
+payload, copies only the three bounded owner-only enrollment files, installs
+the exact pinned hook when absent, registers the project unit for this boot
+only, starts it manually, and waits at most 30 seconds for the loopback
+readiness API and local CMIP publisher connection. The readiness result does
+not claim camera capture, encoded frames, browser playback, or a displayed
+image. Boot enablement is always false. A newly installed hook is not applied
+to an already-running renderer process; the installer never restarts that
+process. If needed, use the supported parked UI lifecycle separately.
+
+If a phase fails, the flow stops/unregisters the exact project unit, restores
+the renderer hook only when this run installed it, and removes only the fresh
+project payload. It retains the private enrollment for operator recovery. If
+recovery itself cannot verify ownership, the status/recovery commands leave
+unknown files untouched and report the remaining state. Re-running the same
+completed first-install command is a no-op only when version, bundle,
+evidence, enrollment digest, hook, and active manual-only unit all match; any
+other existing install is refused rather than replaced by this flow.
+
+For separately reviewed inactive placement or later updates, `plan-install`
+and `install` remain available. Their plan approval digest must match the
+exact plan output:
 
 ```sh
 sudo ./install.sh plan-install '<bundle SHA-256>' \
@@ -90,23 +145,34 @@ or OEM files. The separately approved hook action changes only the exact
 pinned renderer hook and its owned helpers.
 Normal placement only puts an exact payload and disabled-by-default unit
 template under `/data/5w-comma-mirror-webrtc`; it does not register, reload,
-enable, or start a service. Separate explicitly approved `activate` and
-`deactivate` actions exist for a reviewed target. Activation is manual-only
-and never enables boot startup. No real activation was performed here.
+enable, or start a service. The project unit is written only to
+`/run/systemd/system`, which systemd documents as a system-unit search path
+([`systemd.unit`](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#System%20Unit%20Search%20Path)).
+This runtime path avoids changing a read-only `/etc` root and the unit file does not persist
+across reboot. Explicit activation remains manual-only and never enables boot
+startup. No real activation was performed here.
 
 ## Current readiness
 
-No comma four target evidence has been collected for this installer. AGNOS
-release `20.6`, `aarch64`, `/usr/local/venv/bin/python`, the `comma` UID,
-primary GID/group and supplemental groups, `/data` filesystem behavior, unit
-search path, ZoomPilot imports, and
-the service account's V4L2 H.264 access are installer preconditions encoded
-from the current proposed stage. They are **not verified device facts**. The
-production CLI rejects synthetic evidence and mismatches. It must remain
-unused until sanitized read-only target facts have been collected and reviewed.
-The owner-reported node path and pinned-source driver strings below are not
-substitutes for the target `QUERYCAP`, service-access, format, and profile
-checks.
+Owner-provided read-only target observations for the named comma four report
+AGNOS 20.6 / Ubuntu 24.04.5, Linux 4.9.103, AArch64, Python 3.12.3, ZoomPilot
+commit `62258a0d7ca1cbcf2267013bf2f77319fddb3ba0`, `comma` UID 1000, and video
+GID 44. As UID 1000, `O_RDONLY` V4L2 `QUERYCAP` and `ENUM_FMT` reportedly
+succeeded on `/dev/video33` (`msm_vidc_driver` / `msm_vidc_venc`) and listed
+raw NV12 plus encoded H.264. The same report says glibc 2.39, `/data` ext4
+read/write, and `/etc` on a read-only ext4 root. The renderer matched the
+pristine pinned blob and the three capture-hook helpers were absent. These are
+operator-supplied observations; this code change did not access the target.
+
+They do not prove `/data` write/atomic-rename behavior, the effective service
+supplementary groups, systemd binary/path identity, exact service Python
+imports, `/run/systemd/system` runtime ownership/writability, negotiated V4L2
+formats/controls, emitted constrained-baseline/CAVLC SPS, encoder session
+capacity, or coexistence with recording. No actual encode or stream was
+reported. The production CLI still requires the full strict evidence object
+and rejects synthetic evidence. Do not promote an owner observation into an
+unmeasured field or treat listed `ENUM_FMT` formats as proof of a working
+stream.
 
 The stage manifest is an unsigned integrity inventory. A digest supplied
 independently can bind an install plan to exact bytes, but it is not a code
@@ -162,7 +228,7 @@ release and architecture, init system, ZoomPilot path and pinned commit,
 service account UID, primary GID/group and supplemental groups, Python version
 and imports, the canonical root-owned `systemctl` executable path and
 SHA-256, `/data` filesystem and same-filesystem atomic rename result, systemd
-unit search directory, and read-only H.264 V4L2 format/access probe under the
+runtime unit directory `/run/systemd/system`, and read-only H.264 V4L2 format/access probe under the
 intended service account. For encoding, the contract requires the exact
 `msm-v4l2-helper` backend and `/dev/v4l/by-path/platform-aa00000.qcom_vidc-video-index1`,
 `msm_vidc_driver` / `msm_vidc_venc`, NV12 input, H264 output, and requested

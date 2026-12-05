@@ -34,7 +34,6 @@ class ReadOnlyTargetEvidenceTests(unittest.TestCase):
         write("/etc/passwd", b"root:x:0:0:root:/root:/bin/sh\ncomma:x:1000:44:comma:/data:/bin/sh\n")
         write("/etc/group", b"root:x:0:\ncomma:x:1000:comma\nvideo:x:44:comma\n")
         (root / "run/systemd/system").mkdir(parents=True)
-        (root / "etc/systemd/system").mkdir(parents=True)
         (root / "data/openpilot/.git/refs/heads").mkdir(parents=True)
         write("/data/openpilot/.git/HEAD", b"ref: refs/heads/main\n")
         commit = "62258a0d7ca1cbcf2267013bf2f77319fddb3ba0"

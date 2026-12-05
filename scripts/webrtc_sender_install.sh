@@ -14,6 +14,8 @@ usage:
   ./install.sh status <bundle-manifest-sha256> --target-evidence FILE --target-evidence-sha256 SHA
   ./install.sh hook-status|hook-plan-install|hook-install|hook-plan-remove|hook-remove <bundle-manifest-sha256> [target evidence options]
   ./install.sh plan-start|start|plan-stop|stop|plan-uninstall|uninstall|recover <bundle-manifest-sha256> [target evidence options]
+  ./install.sh plan-parked-run <bundle-manifest-sha256> --target-evidence FILE --target-evidence-sha256 SHA --version-code N --enrollment-dir DIR
+  sudo ./install.sh parked-run <bundle-manifest-sha256> --target-evidence FILE --target-evidence-sha256 SHA --version-code N --enrollment-dir DIR --approve-plan-sha256 SHA
 
 Install only places the sender inactive. Start is a separate, manually
 approved action and never enables boot startup. This script never calls sudo.
@@ -87,5 +89,9 @@ case "$COMMAND" in
     exec python3 -E -s -B -m scripts.install_webrtc_sender remove "$@" ;;
   recover)
     exec python3 -E -s -B -m scripts.install_webrtc_sender recover "$@" ;;
+  plan-parked-run)
+    exec python3 -E -s -B -m scripts.parked_sender_flow plan "$EXPECTED_BUNDLE_SHA" "$@" ;;
+  parked-run)
+    exec python3 -E -s -B -m scripts.parked_sender_flow run "$EXPECTED_BUNDLE_SHA" "$@" ;;
   *) usage ;;
 esac

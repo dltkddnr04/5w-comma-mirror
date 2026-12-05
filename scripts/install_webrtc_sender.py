@@ -13,6 +13,7 @@ from contextlib import contextmanager
 import fcntl
 import grp
 import hashlib
+import http.client
 import json
 import os
 import platform
@@ -22,6 +23,7 @@ import re
 import stat
 import subprocess
 import sys
+import time
 import uuid
 
 if __package__ in {None, ""}:
@@ -43,6 +45,9 @@ MAX_FILE_BYTES = max(stager.MAX_BINARY_BYTES, stager.MAX_ENCODER_BYTES)
 MAX_TOTAL_BYTES = 96 * 1024 * 1024
 MAX_SYSTEMCTL_BYTES = 64 * 1024 * 1024
 SYSTEMCTL_CANDIDATES = ("/usr/bin/systemctl", "/bin/systemctl")
+SYSTEMD_UNIT_DIRECTORY = "/run/systemd/system"
+SENDER_READY_TIMEOUT_SECONDS = 30.0
+SENDER_READY_POLL_SECONDS = 0.25
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 SAFE_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}\Z")
 ROOT_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
@@ -404,10 +409,19 @@ class FakeServiceBoundary:
             result = self.inspect(expected_unit)
             if not result["active"] or result["boot_enabled"]:
                 raise InstallError("sender service did not become active without boot enablement")
+            self.wait_ready(SENDER_READY_TIMEOUT_SECONDS)
             return result
         except Exception:
             self.recover(expected_unit)
             raise
+
+    def wait_ready(self, timeout: float) -> dict:
+        self.events.append("readiness")
+        if self.fail_at == "readiness":
+            raise InstallError("synthetic sender readiness timeout")
+        if timeout != SENDER_READY_TIMEOUT_SECONDS:
+            raise InstallError("sender readiness timeout differs from the bounded contract")
+        return {"ready": True, "publisher_connected": True}
 
     def deactivate(self, expected_unit: bytes) -> dict:
         return self.recover(expected_unit)
@@ -486,7 +500,7 @@ class SystemdProjectBoundary:
     """Bounded project-unit operations; never enables or edits other services."""
 
     def __init__(self, systemctl_path: str, systemctl_sha256: str,
-                 unit_directory: Path = Path("/etc/systemd/system"), *, path_verifier=None):
+                 unit_directory: Path = Path(SYSTEMD_UNIT_DIRECTORY), *, path_verifier=None):
         self.unit_directory = Path(unit_directory)
         verifier = path_verifier or _verified_systemctl_path
         self.systemctl = verifier(systemctl_path, systemctl_sha256)
@@ -515,9 +529,9 @@ class SystemdProjectBoundary:
             resolved = path.resolve(strict=True)
         except OSError as exc:
             raise InstallError("systemd unit directory is unavailable") from exc
-        if (path != Path("/etc/systemd/system") or resolved != path
+        if (path != Path(SYSTEMD_UNIT_DIRECTORY) or resolved != path
                 or path.is_symlink()):
-            raise InstallError("systemd unit directory differs from the fixed trusted target")
+            raise InstallError("systemd runtime unit directory differs from the fixed trusted target")
         return SafeRoot(path, expected_uid=0, expected_gid=0)
 
     def _call(self, *args):
@@ -576,6 +590,7 @@ class SystemdProjectBoundary:
             state = self.inspect(expected_unit)
             if not state["registered"] or not state["active"] or state["boot_enabled"]:
                 raise InstallError("sender did not start as a manual-only project service")
+            self.wait_ready(SENDER_READY_TIMEOUT_SECONDS)
             return state
         except Exception as exc:
             try:
@@ -583,6 +598,38 @@ class SystemdProjectBoundary:
             except Exception as recovery_error:
                 raise InstallError("sender activation failed; exact project unit remains for recover-service") from recovery_error
             raise InstallError("sender activation failed and the project unit was rolled back") from exc
+
+    def wait_ready(self, timeout: float) -> dict:
+        """Wait only on the fixed loopback readiness API and CMIP publisher link."""
+        if timeout != SENDER_READY_TIMEOUT_SECONDS:
+            raise InstallError("sender readiness timeout differs from the bounded contract")
+        deadline = time.monotonic() + timeout
+        last_failure = "loopback readiness endpoint unavailable"
+        while time.monotonic() < deadline:
+            connection = http.client.HTTPConnection("127.0.0.1", 8767, timeout=1.0)
+            try:
+                connection.request("GET", "/local/v1/readiness", headers={"Connection": "close"})
+                response = connection.getresponse()
+                if response.status != 200:
+                    response.read(1024)
+                    last_failure = "loopback readiness endpoint returned an unexpected status"
+                else:
+                    body = response.read(8193)
+                    if len(body) > 8192:
+                        raise InstallError("loopback readiness response exceeded its size bound")
+                    value = _strict_json(body, "loopback sender readiness")
+                    if (value.get("ready") is True and value.get("publisher_connected") is True
+                            and value.get("http_address") == "127.0.0.1:8767"
+                            and value.get("publisher_address") == "127.0.0.1:8768"):
+                        return {"ready": True, "publisher_connected": True,
+                                "scope": "loopback-process-and-CMIP-only"}
+                    last_failure = "dispatcher or loopback CMIP publisher is not ready"
+            except (OSError, http.client.HTTPException, InstallError):
+                last_failure = "loopback readiness endpoint did not return valid bounded status"
+            finally:
+                connection.close()
+            time.sleep(SENDER_READY_POLL_SECONDS)
+        raise InstallError(f"sender readiness timed out after {int(timeout)} seconds: {last_failure}")
 
     def deactivate(self, expected_unit: bytes) -> dict:
         return self.recover(expected_unit)
@@ -655,8 +702,8 @@ def validate_target_evidence(evidence: dict, *, allow_synthetic: bool = False) -
             or mount["path"] != "/data" or not isinstance(mount["filesystem"], str)
             or not mount["filesystem"] or mount["writable"] is not True or mount["atomic_rename"] is not True):
         raise InstallError("target /data mount has not passed write and same-filesystem rename checks")
-    if evidence["unit_directory"] != "/etc/systemd/system":
-        raise InstallError("target systemd unit path is not the reviewed path")
+    if evidence["unit_directory"] != SYSTEMD_UNIT_DIRECTORY:
+        raise InstallError("target systemd runtime unit path is not the reviewed path")
     if (evidence["systemctl_path"] not in SYSTEMCTL_CANDIDATES
             or not isinstance(evidence["systemctl_sha256"], str)
             or not DIGEST.fullmatch(evidence["systemctl_sha256"])):

@@ -67,7 +67,7 @@ def _evidence():
         "python_imports": ["openpilot.cereal.messaging", "openpilot.cereal.visionipc", "msgq.visionipc"],
         "data_mount": {"path": "/data", "filesystem": "synthetic-fs",
                        "writable": True, "atomic_rename": True},
-        "unit_directory": "/etc/systemd/system",
+        "unit_directory": "/run/systemd/system",
         "systemctl_path": "/usr/bin/systemctl", "systemctl_sha256": "0" * 64,
         "h264_encoder": {
             "name": "msm-v4l2-helper",
@@ -899,6 +899,71 @@ class WebRTCSenderInstallTest(unittest.TestCase):
             app.plan_install(self.stage, self.manifest_sha, self.evidence,
                              self.evidence_sha, 1)
         self.assertFalse((self.data / stager.NAME).exists())
+
+
+class SenderReadinessBoundaryTests(unittest.TestCase):
+    @staticmethod
+    def _response(*, ready=True, connected=True, address="127.0.0.1:8767",
+                  publisher="127.0.0.1:8768", body=None):
+        class Response:
+            status = 200
+
+            def read(self, limit=-1):
+                return body if body is not None else _canonical({
+                    "ready": ready, "publisher_connected": connected,
+                    "http_address": address, "publisher_address": publisher,
+                })
+        return Response()
+
+    def test_bounded_readiness_uses_only_fixed_loopback_and_connected_publisher(self):
+        connections = []
+
+        class Connection:
+            def __init__(self, host, port, timeout):
+                connections.append((host, port, timeout))
+            def request(self, method, path, headers):
+                self.requested = (method, path, headers)
+            def getresponse(self):
+                return SenderReadinessBoundaryTests._response()
+            def close(self):
+                pass
+
+        boundary = install.SystemdProjectBoundary("/usr/bin/systemctl", "0" * 64,
+                                                  path_verifier=lambda *_: Path("/usr/bin/systemctl"))
+        with patch.object(install.http.client, "HTTPConnection", Connection), \
+             patch.object(install.time, "monotonic", side_effect=[0.0, 0.0]):
+            result = boundary.wait_ready(install.SENDER_READY_TIMEOUT_SECONDS)
+        self.assertEqual(result["scope"], "loopback-process-and-CMIP-only")
+        self.assertEqual(connections, [("127.0.0.1", 8767, 1.0)])
+
+    def test_readiness_timeout_rejects_disconnected_or_non_loopback_server(self):
+        class Connection:
+            def __init__(self, *_args, **_kwargs):
+                pass
+            def request(self, *_args, **_kwargs):
+                pass
+            def getresponse(self):
+                return SenderReadinessBoundaryTests._response(
+                    connected=False, address="192.168.25.43:8767")
+            def close(self):
+                pass
+
+        boundary = install.SystemdProjectBoundary("/usr/bin/systemctl", "0" * 64,
+                                                  path_verifier=lambda *_: Path("/usr/bin/systemctl"))
+        with patch.object(install.http.client, "HTTPConnection", Connection), \
+             patch.object(install.time, "monotonic", side_effect=[0.0, 0.0, 31.0]), \
+             patch.object(install.time, "sleep") as sleep:
+            with self.assertRaisesRegex(install.InstallError, "timed out after 30 seconds"):
+                boundary.wait_ready(install.SENDER_READY_TIMEOUT_SECONDS)
+        sleep.assert_called_once_with(install.SENDER_READY_POLL_SECONDS)
+
+    def test_runtime_unit_path_is_volatile_and_does_not_target_etc(self):
+        self.assertEqual(install.SYSTEMD_UNIT_DIRECTORY, "/run/systemd/system")
+        evidence = _evidence()
+        self.assertEqual(evidence["unit_directory"], "/run/systemd/system")
+        evidence["unit_directory"] = "/etc/systemd/system"
+        with self.assertRaisesRegex(install.InstallError, "runtime unit path"):
+            install.validate_target_evidence(evidence, allow_synthetic=True)
 
 
 if __name__ == "__main__":

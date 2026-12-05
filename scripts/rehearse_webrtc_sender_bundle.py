@@ -34,7 +34,7 @@ def _synthetic_evidence(uid, gid):
         "python_imports": ["openpilot.cereal.messaging", "openpilot.cereal.visionipc", "msgq.visionipc"],
         "data_mount": {"path": "/data", "filesystem": "synthetic", "writable": True,
                        "atomic_rename": True},
-        "unit_directory": "/etc/systemd/system", "systemctl_path": "/usr/bin/systemctl",
+        "unit_directory": "/run/systemd/system", "systemctl_path": "/usr/bin/systemctl",
         "systemctl_sha256": "0" * 64,
         "h264_encoder": {
             "name": "msm-v4l2-helper",
@@ -53,6 +53,7 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
     # The extracted bundle has an exact manifest: importing must not add .pyc files.
     sys.dont_write_bytecode = True
     from scripts import install_webrtc_sender as installer
+    from scripts import parked_sender_flow as parked_flow
     from scripts import stage_webrtc_sender as stager
     from scripts import verify_webrtc_sender_bundle as verifier
     from scripts import capture_hook_transaction as hook_transaction
@@ -207,6 +208,119 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
             if hook_remove_result != "absent" or renderer.read_bytes() != pristine_renderer:
                 raise ValueError("pinned hook rollback did not restore the exact source fixture")
 
+        def fresh_renderer(root):
+            root.mkdir(parents=True, exist_ok=True)
+            path = root / install_capture.RENDERER_RELATIVE
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(pristine_renderer)
+            return path
+
+        def new_flow_app(root, boundary, hook_root):
+            fs = installer.SafeRoot(root)
+
+            def capture_check(_ignored_target_path):
+                with patch.object(install_capture, "UPSTREAM_BLOB", synthetic_renderer_sha):
+                    return installer._installed_capture_hook_matches(hook_root)
+
+            return fs, installer.SenderInstaller(
+                fs, boundary, allow_synthetic=True, capture_hook_check=capture_check)
+
+        def enrollment_fixture(root):
+            private_input = root / "private-enrollment"
+            private = private_input / "private"
+            private.mkdir(parents=True, mode=0o700)
+            private_input.chmod(0o700)
+            config = {
+                "bind": "192.168.25.43:8769", "scope": "192.168.25.0/24",
+                "interface": "wlan0", "certificate": "private/cert.pem",
+                "private_key": "private/key.pem", "token": "e" * 32,
+                "browser_viewer": False,
+            }
+            for name, data in (("lan.json", _canonical(config)),
+                               ("cert.pem", b"synthetic-only PEM bytes"),
+                               ("key.pem", b"synthetic-only private key bytes")):
+                target = private / name
+                target.write_bytes(data)
+                target.chmod(0o600)
+            private.chmod(0o700)
+            return private_input
+
+        parked_data = fake_root / "parked-data"
+        parked_data.mkdir(mode=0o700)
+        parked_renderer_root = parked_data / "openpilot"
+        parked_renderer = fresh_renderer(parked_renderer_root)
+        parked_enrollment = enrollment_fixture(fake_root)
+        parked_boundary = installer.FakeServiceBoundary()
+        parked_fs, parked_app = new_flow_app(parked_data, parked_boundary, parked_renderer_root)
+        try:
+            with patch.object(install_capture, "UPSTREAM_BLOB", synthetic_renderer_sha), \
+                    redirect_stdout(io.StringIO()):
+                parked_plan, parked_sha, _ = parked_flow.plan_deploy(
+                    parked_app, bundle_root, expected_bundle_sha256, evidence, evidence_sha,
+                    version_code, parked_enrollment)
+                if parked_plan["operation"] != "fresh-parked-install-start" or parked_plan["boot_enable"]:
+                    raise ValueError("combined parked flow did not produce a manual-only fresh install plan")
+                parked_result = parked_flow.run_deploy(
+                    parked_app, bundle_root, expected_bundle_sha256, evidence, evidence_sha,
+                    version_code, parked_enrollment, parked_sha)
+                repeated_plan, repeated_sha, _ = parked_flow.plan_deploy(
+                    parked_app, bundle_root, expected_bundle_sha256, evidence, evidence_sha,
+                    version_code, parked_enrollment)
+                repeated_result = parked_flow.run_deploy(
+                    parked_app, bundle_root, expected_bundle_sha256, evidence, evidence_sha,
+                    version_code, parked_enrollment, repeated_sha)
+            if (parked_result["result"] != "active-manual-only"
+                    or parked_result["readiness"] != "loopback-process-and-CMIP-only"
+                    or not parked_result["ui_process_restart_required"]
+                    or parked_result["media_frames_verified"]
+                    or repeated_plan["operation"] != "already-active-no-op"
+                    or repeated_result["result"] != "already-active-no-op"
+                    or parked_boundary.mutations != 1
+                    or "enable" in parked_boundary.events
+                    or parked_app.service_status(evidence, evidence_sha)["service"] != "active"):
+                raise ValueError("combined parked install/start or repeat behavior differed from the contract")
+            if not parked_renderer.read_bytes().count(install_capture.CALL.encode()):
+                raise ValueError("combined parked flow did not install its exact renderer hook")
+            if not (parked_data / stager.NAME / "private/lan.json").is_file():
+                raise ValueError("combined parked flow did not retain the private enrollment")
+        finally:
+            parked_fs.close()
+
+        failed_flow_data = fake_root / "failed-flow-data"
+        failed_flow_data.mkdir(mode=0o700)
+        failed_renderer_root = failed_flow_data / "openpilot"
+        failed_renderer = fresh_renderer(failed_renderer_root)
+        failed_enrollment = enrollment_fixture(fake_root / "failed-enrollment-root")
+        failed_flow_boundary = installer.FakeServiceBoundary(fail_at="readiness")
+        failed_flow_fs, failed_flow_app = new_flow_app(
+            failed_flow_data, failed_flow_boundary, failed_renderer_root)
+        try:
+            with patch.object(install_capture, "UPSTREAM_BLOB", synthetic_renderer_sha), \
+                    redirect_stdout(io.StringIO()):
+                _flow_plan, flow_approval, _ = parked_flow.plan_deploy(
+                    failed_flow_app, bundle_root, expected_bundle_sha256, evidence, evidence_sha,
+                    version_code + 1, failed_enrollment)
+                try:
+                    parked_flow.run_deploy(
+                        failed_flow_app, bundle_root, expected_bundle_sha256, evidence, evidence_sha,
+                        version_code + 1, failed_enrollment, flow_approval)
+                except installer.InstallError as exc:
+                    if "private enrollment is retained" not in str(exc):
+                        raise
+                else:
+                    raise ValueError("synthetic readiness failure unexpectedly passed")
+            failed_status = failed_flow_app.service_status(evidence, evidence_sha)
+            retained_private = failed_flow_data / stager.NAME / "private"
+            if (failed_flow_boundary.registered or failed_flow_boundary.active
+                    or failed_status["installed"] or failed_status["service"] != "absent"
+                    or not (retained_private / "lan.json").is_file()
+                    or any((retained_private / name).stat().st_mode & 0o077
+                           for name in ("lan.json", "cert.pem", "key.pem"))
+                    or failed_renderer.read_bytes() != pristine_renderer):
+                raise ValueError("combined parked readiness failure did not roll back service, hook, and payload")
+        finally:
+            failed_flow_fs.close()
+
     return {
         "mode": "offline-fake-root-only", "classification": "synthetic-never-release-evidence",
         "bundle_manifest_sha256": expected_bundle_sha256,
@@ -214,6 +328,8 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
         "inactive_install": "pass", "explicit_activation": "pass",
         "fixed_ui_socket": "pass", "start_failure_rollback": "pass",
         "pinned_hook_plan_install_idempotence_rollback": "pass",
+        "parked_install_run": "pass", "parked_repeat_noop": "pass",
+        "parked_start_failure_rollback": "pass",
         "legacy_jpeg_preserved": "pass", "system_manager_invocations": 0,
         "boot_enable": False, "hardware_acceptance": "not-run", "release_eligible": False,
     }

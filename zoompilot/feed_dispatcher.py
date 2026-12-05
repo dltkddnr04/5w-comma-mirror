@@ -1064,6 +1064,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--local-performance-dir", type=Path,
                         help="new private directory for bounded loopback RAW timing traces")
     args = parser.parse_args(argv)
+    if args.probe_encode:
+        parser.error("--probe-encode is not implemented; refusing to start the feed dispatcher")
     if args.encoder_backend is None:
         args.encoder_backend = "ffmpeg-synthetic" if args.synthetic and args.encoder == SYNTHETIC_ENCODER else "native-v4l2"
     if args.local_performance_dir is not None and (
