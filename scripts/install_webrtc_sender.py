@@ -900,13 +900,14 @@ def _target_owned_entries(bundle: dict, fs: SafeRoot) -> dict:
 
 
 def _installed_capture_hook_matches(openpilot_root: Path) -> bool:
-    """Require the exact pinned renderer patch and helper bytes before activation."""
+    """Require exact pinned renderer and Settings patches and helper bytes before activation."""
     try:
         from zoompilot import install_capture
         root = Path(openpilot_root)
         if root.is_symlink() or not root.is_dir():
             return False
-        for relative in (install_capture.RENDERER_RELATIVE, *(item[0] for item in install_capture.managed_helpers())):
+        for relative in (install_capture.RENDERER_RELATIVE, install_capture.SETTINGS_RELATIVE,
+                         *(item[0] for item in install_capture.managed_helpers())):
             current = root
             for component in relative.parts:
                 current = current / component

@@ -100,9 +100,10 @@ again only when the retained enrollment digest matches the prior transaction.
 Review a new plan and approve its new digest; do not reuse the old plan digest
 or copy credentials into the bundle. Any mismatch remains a hard refusal.
 
-For separately reviewed inactive placement or later updates, `plan-install`
-and `install` remain available. Their plan approval digest must match the
-exact plan output:
+This preview supports a clean install only. Do not apply it over an installed
+older sender or UI patch; cross-version migration is not supported. For
+separately reviewed inactive placement on a fresh target, `plan-install`
+and `install` require the exact plan approval digest:
 
 ```sh
 sudo ./install.sh plan-install '<bundle SHA-256>' \
@@ -118,8 +119,9 @@ sudo ./install.sh install '<bundle SHA-256>' \
 The capture hook has its own dry-run and approval digest. It changes only the
 exact pinned renderer and MICI Settings blobs and the matching owned helper
 paths. The Settings patch adds one native `Comma Mirror` tile and is skipped if
-its optional panel import fails; stock Settings remains available. Install,
-update, removal, and transaction rollback share the exact-hook transaction.
+its optional panel import or construction fails; stock Settings remains
+available. Clean installation, removal, and failure rollback use the same
+exact-hook transaction.
 The explicitly approved `parked-run` transaction applies the exact panel and
 capture patch as part of sender deployment and restores both on a failed
 deployment; the separate hook commands below are for standalone maintenance.
