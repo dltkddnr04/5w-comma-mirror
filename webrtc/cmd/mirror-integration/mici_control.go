@@ -301,9 +301,17 @@ func removeOwnedStaleSocket(path string) error {
 }
 
 func (s *miciControlServer) Serve(done <-chan struct{}) error {
+	stopped := make(chan struct{})
+	defer close(stopped)
+	// Accept can return as soon as Close stops the listener, before its
+	// socket unlink finishes. Join Close before reporting Serve has stopped.
+	defer s.Close()
 	go func() {
-		<-done
-		_ = s.Close()
+		select {
+		case <-done:
+			_ = s.Close()
+		case <-stopped:
+		}
 	}()
 	for {
 		conn, err := s.listener.AcceptUnix()
