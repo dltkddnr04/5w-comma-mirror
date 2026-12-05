@@ -13,7 +13,7 @@ from zoompilot.ffmpeg_backend import _annex_b_units
 def fixture(color):
     stream = subprocess.run([
         "ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color=c={color}:s=160x96:r=20",
-        "-frames:v", "1", "-c:v", "libx264", "-profile:v", "baseline", "-preset", "ultrafast",
+        "-frames:v", "1", "-c:v", "libx264", "-profile:v", "baseline", "-level:v", "3.1", "-preset", "ultrafast",
         "-tune", "zerolatency", "-f", "h264", "pipe:1",
     ], check=True, capture_output=True, timeout=8).stdout
     units = _annex_b_units(stream)

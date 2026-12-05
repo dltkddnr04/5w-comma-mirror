@@ -50,6 +50,8 @@ def _synthetic_evidence(uid, gid):
 def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) -> dict:
     bundle_root = Path(bundle_root).resolve(strict=True)
     sys.path.insert(0, str(bundle_root))
+    # The extracted bundle has an exact manifest: importing must not add .pyc files.
+    sys.dont_write_bytecode = True
     from scripts import install_webrtc_sender as installer
     from scripts import stage_webrtc_sender as stager
     from scripts import verify_webrtc_sender_bundle as verifier

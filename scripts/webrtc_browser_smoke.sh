@@ -22,7 +22,7 @@ done
 if [ "$ready" -ne 1 ]; then cat "$tmp/server.log" >&2; exit 1; fi
 
 ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=320x240:rate=1 -frames:v 1 \
-  -an -c:v libx264 -profile:v baseline -level 3.0 -pix_fmt yuv420p \
+  -an -c:v libx264 -profile:v baseline -level 3.1 -pix_fmt yuv420p \
   -x264-params keyint=1:scenecut=0 -f h264 "$tmp/frame.h264"
 
 (

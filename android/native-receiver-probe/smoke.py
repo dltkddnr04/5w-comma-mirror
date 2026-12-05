@@ -22,7 +22,7 @@ def read_offer(pipe):
 def smoke(sender_path, receiver_path):
     frame = subprocess.check_output([
         "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=red:size=64x48:rate=20",
-        "-frames:v", "1", "-c:v", "libx264", "-profile:v", "baseline", "-f", "h264", "-",
+        "-frames:v", "1", "-c:v", "libx264", "-profile:v", "baseline", "-level:v", "3.1", "-f", "h264", "-",
     ], timeout=10)
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0))
