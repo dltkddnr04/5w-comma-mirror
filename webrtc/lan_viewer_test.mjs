@@ -72,6 +72,7 @@ class Peer {
   }
 }
 
+let roadAllowed = true;
 const offers = [];
 const pairings = [];
 const timers = new Map();
@@ -113,6 +114,7 @@ const context = createContext({
       return {ok: false, status: 401};
     }
     const requestedFeed = body.feeds[0].id;
+    if (!roadAllowed && requestedFeed !== "ui") return {ok: false, status: 403};
     const answerFeed = answerFeedOverride || requestedFeed;
     const answerMID = answerMIDOverride || '0';
     const answerDirection = answerDirectionOverride || 'sendonly';
@@ -153,6 +155,24 @@ assert.equal(uiPeer.answer.type, 'answer');
 assert.notEqual(uiPeer.transceiver.receiver.track.id, 'ui');
 uiPeer.frame(video('ui'));
 assert(cell('ui').classList.contains('live'));
+const permittedUIMedia = video('ui').srcObject;
+roadAllowed = false;
+elements.previews.checked = true;
+elements.previews.listeners.change();
+await settle();
+for (const feed of ['wide', 'narrow']) {
+  assert.match(cell(feed).children[1].textContent, /Feed access denied/);
+  assert.equal(video(feed).srcObject, null);
+}
+assert.equal(video('ui').srcObject, permittedUIMedia);
+assert.notEqual(uiPeer.connectionState, 'closed');
+const deniedOfferCount = offers.length;
+tick(500);
+await settle();
+assert.equal(offers.length, deniedOfferCount);
+elements.previews.checked = false;
+elements.previews.listeners.change();
+roadAllowed = true;
 elements.previews.checked = true;
 elements.previews.listeners.change();
 await settle();

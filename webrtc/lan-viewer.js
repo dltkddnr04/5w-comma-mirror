@@ -265,8 +265,12 @@
           body: JSON.stringify({offer: peer.localDescription, feeds: [{id: slot.id, profile: slot.profile}]})
         });
         if (!active()) return;
-        if (response.status === 401 || response.status === 403) {
+        if (response.status === 401) {
           disconnect('Access rejected · enter the current sender code');
+          return;
+        }
+        if (response.status === 403) {
+          rejectFeedAttempt(slot, attempt, 'Feed access denied · check sender permissions');
           return;
         }
         if (!response.ok) throw new Error('Offer rejected');
