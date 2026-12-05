@@ -2,12 +2,16 @@ package com.nemesis.viewer.diagnostic;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
 import android.content.SharedPreferences;
+import android.provider.DocumentsContract;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.SurfaceTexture;
 import android.graphics.drawable.ColorDrawable;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -26,6 +30,8 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import com.nemesis.viewer.Discovery;
 import com.nemesis.viewer.ViewerSession;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 import java.io.IOException;
 import java.util.HashMap;
 import java.util.List;
@@ -46,8 +52,26 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
                 thread.setDaemon(true);
                 return thread;
             }, new ThreadPoolExecutor.AbortPolicy());
+    private final ExecutorService enrollmentImportWorker = new ThreadPoolExecutor(1, 1, 0L,
+            TimeUnit.MILLISECONDS, new ArrayBlockingQueue<Runnable>(1), runnable -> {
+                Thread thread = new Thread(runnable, "comma-enrollment-import");
+                thread.setDaemon(true);
+                return thread;
+            }, new ThreadPoolExecutor.AbortPolicy());
+    private static final int REQUEST_ENROLLMENT_FILE = 0x434d;
+    private static final String[] LOCAL_DOCUMENT_AUTHORITIES = {
+            "com.android.externalstorage.documents",
+            "com.android.providers.downloads.documents",
+            "com.android.providers.media.documents"
+    };
     private final DiscoveryLifecycle discoveryLifecycle = new DiscoveryLifecycle();
     private AlertDialog enrollmentDialog;
+    private EditText enrollmentHostField;
+    private EditText enrollmentPortField;
+    private EditText enrollmentBearerField;
+    private EditText enrollmentCertificateField;
+    private TextView enrollmentImportStatus;
+    private boolean awaitingEnrollmentFile;
     private AlertDialog discoveryRouteDialog;
     private final WeakHashMap<SurfaceTexture, Boolean> ownedTextures = new WeakHashMap<>();
     private final Map<String, TextView> tileStatus = new HashMap<>();
@@ -345,7 +369,9 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
 
     @Override protected void onPause() {
         resumed = false;
-        dismissEnrollment();
+        // ACTION_OPEN_DOCUMENT temporarily backgrounds this Activity; keep the
+        // explicit enrollment draft alive until the picker returns.
+        if (!awaitingEnrollmentFile) dismissEnrollment();
         detachVideo();
         super.onPause();
     }
@@ -363,6 +389,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         dismissEnrollment();
         discoveryLifecycle.close();
         discoveryWorker.shutdownNow();
+        enrollmentImportWorker.shutdownNow();
         super.onDestroy();
     }
 
@@ -690,6 +717,16 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         EditText certificate = field(fields, "Sender certificate (PEM)",
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        enrollmentHostField = host;
+        enrollmentPortField = port;
+        enrollmentBearerField = bearer;
+        enrollmentCertificateField = certificate;
+        Button importEnrollment = new Button(this);
+        importEnrollment.setText("Import enrollment file");
+        fields.addView(importEnrollment, new LinearLayout.LayoutParams(-1, -2));
+        enrollmentImportStatus = new TextView(this);
+        enrollmentImportStatus.setTextColor(Color.rgb(163, 175, 190));
+        fields.addView(enrollmentImportStatus, new LinearLayout.LayoutParams(-1, -2));
         TextView discoveryStatus = new TextView(this);
         discoveryStatus.setText("Discovery only suggests a private address; it does not enroll or authenticate.");
         fields.addView(discoveryStatus, new LinearLayout.LayoutParams(-1, -2));
@@ -708,6 +745,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
             if (enrollmentDialog == dialog) dismissEnrollment();
         });
         dialog.show();
+        importEnrollment.setOnClickListener(view -> openEnrollmentFilePicker());
         discover.setOnClickListener(view -> {
             useSuggestion.setVisibility(View.GONE);
             runDiscovery(dialog, discover, discoveryStatus, "Listing eligible local IPv4 routes…",
@@ -763,6 +801,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
     }
 
     private void dismissEnrollment() {
+        awaitingEnrollmentFile = false;
         discoveryLifecycle.cancelActive();
         AlertDialog picker = discoveryRouteDialog;
         discoveryRouteDialog = null;
@@ -770,6 +809,104 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         AlertDialog enrollment = enrollmentDialog;
         enrollmentDialog = null;
         if (enrollment != null) enrollment.dismiss();
+        enrollmentHostField = null;
+        enrollmentPortField = null;
+        enrollmentBearerField = null;
+        enrollmentCertificateField = null;
+        enrollmentImportStatus = null;
+    }
+
+    private void openEnrollmentFilePicker() {
+        Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        picker.addCategory(Intent.CATEGORY_OPENABLE);
+        picker.setType("*/*");
+        picker.putExtra(Intent.EXTRA_LOCAL_ONLY, true);
+        if (picker.resolveActivity(getPackageManager()) == null) {
+            if (enrollmentImportStatus != null) {
+                enrollmentImportStatus.setText("File picker unavailable. You can enter the sender details manually.");
+            }
+            return;
+        }
+        try {
+            awaitingEnrollmentFile = true;
+            startActivityForResult(picker, REQUEST_ENROLLMENT_FILE);
+        } catch (ActivityNotFoundException unavailable) {
+            awaitingEnrollmentFile = false;
+            if (enrollmentImportStatus != null) {
+                enrollmentImportStatus.setText("File picker unavailable. You can enter the sender details manually.");
+            }
+        }
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQUEST_ENROLLMENT_FILE) return;
+        awaitingEnrollmentFile = false;
+        if (resultCode != RESULT_OK || data == null) return;
+        Uri uri = data.getData();
+        if (uri == null || enrollmentDialog == null) return;
+        if (!isLocalDocument(uri)) {
+            if (enrollmentImportStatus != null) {
+                enrollmentImportStatus.setText("Choose a file stored on this device. Manual entry is also available.");
+            }
+            return;
+        }
+        final AlertDialog owner = enrollmentDialog;
+        try {
+            enrollmentImportWorker.execute(() -> {
+                ViewerEnrollmentFile.Imported imported = null;
+                String error = null;
+                byte[] contents = null;
+                try (InputStream input = getContentResolver().openInputStream(uri)) {
+                    if (input == null) throw new IOException("empty document");
+                    contents = readEnrollmentBytes(input);
+                    imported = ViewerEnrollmentFile.parse(contents);
+                } catch (Exception rejected) {
+                    // Do not include provider exceptions, file content, or credentials in UI/log output.
+                    error = "Enrollment file is invalid or could not be read.";
+                } finally {
+                    if (contents != null) java.util.Arrays.fill(contents, (byte) 0);
+                }
+                final ViewerEnrollmentFile.Imported result = imported;
+                final String failure = error;
+                runOnUiThread(() -> {
+                    if (destroyed || enrollmentDialog != owner || !owner.isShowing()) return;
+                    if (failure != null || result == null) {
+                        if (enrollmentImportStatus != null) enrollmentImportStatus.setText(failure);
+                        return;
+                    }
+                    enrollmentHostField.setText(result.host);
+                    enrollmentPortField.setText(Integer.toString(result.port));
+                    enrollmentBearerField.setText(result.credential);
+                    enrollmentCertificateField.setText(result.certificatePem.trim());
+                    enrollmentImportStatus.setText("Loaded for review. Tap Connect to verify and use this sender.");
+                });
+            });
+        } catch (RejectedExecutionException busy) {
+            if (enrollmentImportStatus != null) {
+                enrollmentImportStatus.setText("An enrollment file is already being checked. Try again shortly.");
+            }
+        }
+    }
+
+    private static byte[] readEnrollmentBytes(InputStream input) throws IOException {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        byte[] buffer = new byte[4096];
+        int total = 0;
+        int count;
+        while ((count = input.read(buffer)) != -1) {
+            total += count;
+            if (total > ViewerEnrollmentFile.MAX_BYTES) throw new IOException("document too large");
+            output.write(buffer, 0, count);
+        }
+        return output.toByteArray();
+    }
+
+    private boolean isLocalDocument(Uri uri) {
+        if (!"content".equals(uri.getScheme()) || !DocumentsContract.isDocumentUri(this, uri)) return false;
+        String authority = uri.getAuthority();
+        for (String local : LOCAL_DOCUMENT_AUTHORITIES) if (local.equals(authority)) return true;
+        return false;
     }
 
     private void chooseDiscoveryRoute(List<Discovery.NetworkRoute> routes, TextView status,

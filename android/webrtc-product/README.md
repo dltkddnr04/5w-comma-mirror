@@ -25,8 +25,18 @@ cover their own Surface.
 
 The Connect dialog preloads existing IP and port fields from `viewer_settings`.
 It requires an explicit private IPv4 address, the sender's HTTPS port,
-enrolled PEM certificate, and LAN sender credential. It retains credentials in
-memory only. **Discover on local network** probes the sole eligible private
+enrolled PEM certificate, and LAN sender credential. On Android 4.4/API 19 or
+newer, **Import enrollment file** opens the system document picker for a file
+stored on the device. It accepts only the installer's bounded
+`viewer-enrollment.json` schema, exact HTTPS offer endpoint, canonical
+credential and currently valid certificate with an IP SAN matching that
+endpoint. Import only fills the form; the user must still review and tap
+Connect. Selecting a file does not change the active connection or trust.
+The picker requests local-only documents and cloud-backed providers are
+rejected. If no compatible document picker is installed, manual entry remains
+available. The app reads the selected URI once and does not retain its URI or
+store imported credentials in plaintext; credentials remain in memory only.
+**Discover on local network** probes the sole eligible private
 IPv4 broadcast route, or asks the user to select one if several distinct
 routes exist. It sends at most three v2 directed queries with fresh nonces,
 800 ms per reply window, and a short retry pause after a temporary socket
