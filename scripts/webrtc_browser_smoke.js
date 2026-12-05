@@ -242,10 +242,11 @@ async function testLANViewer() {
     console.log(`LAN_BROWSER_DIAGNOSTIC ui_playback ${JSON.stringify(snapshot)}`);
     throw error;
   }
+  await evaluate("window.__scopeTestUITrack = document.querySelector('[data-feed=ui]').srcObject.getVideoTracks()[0]");
   console.log('LAN_BROWSER_PHASE deny road thumbnails for the default UI-only device');
   await evaluate("document.querySelector('#previews').click()");
   await until(`window.__lanOffers.filter(item =>
-      (item.feed === 'wide' || item.feed === 'narrow') && item.status === 403).length === 2
+      (item.feeds?.[0]?.id === 'wide' || item.feeds?.[0]?.id === 'narrow') && item.status === 403).length === 2
       && window.__lanColor('ui',0)
       && document.querySelector('[data-feed=ui]').srcObject?.getVideoTracks()[0]?.readyState === 'live'`,
     'UI-only permission did not deny both road feeds while preserving UI playback');
@@ -275,11 +276,12 @@ async function testLANViewer() {
   await until("window.__lanColor('ui',0) && window.__lanColor('wide',1) && window.__lanColor('narrow',2)",
     'explicitly authorized road secondary feeds did not decode');
   if (!await evaluate(`window.__lanColor('ui',0)
-      && document.querySelector('[data-feed=ui]').srcObject.getVideoTracks()[0]?.readyState === 'live'
-      && window.__lanOffers.filter(item => item.feed === 'wide' && item.status === 403).length === 1
-      && window.__lanOffers.filter(item => item.feed === 'narrow' && item.status === 403).length === 1
-      && window.__lanOffers.some(item => item.feed === 'wide' && item.status === 200)
-      && window.__lanOffers.some(item => item.feed === 'narrow' && item.status === 200)`)) {
+      && document.querySelector('[data-feed=ui]').srcObject.getVideoTracks()[0] === window.__scopeTestUITrack
+      && window.__scopeTestUITrack.readyState === 'live'
+      && window.__lanOffers.filter(item => item.feeds?.[0]?.id === 'wide' && item.status === 403).length === 1
+      && window.__lanOffers.filter(item => item.feeds?.[0]?.id === 'narrow' && item.status === 403).length === 1
+      && window.__lanOffers.some(item => item.feeds?.[0]?.id === 'wide' && item.status === 200)
+      && window.__lanOffers.some(item => item.feeds?.[0]?.id === 'narrow' && item.status === 200)`)) {
     throw new Error('road grant did not preserve the original UI session and retry only denied feeds');
   }
   lanPhase('keep UI primary when previews are clicked');
