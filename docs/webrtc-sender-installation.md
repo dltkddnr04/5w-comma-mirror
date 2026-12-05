@@ -193,44 +193,14 @@ is a substitute for review or a protected release signature.
 
 ## Required target evidence
 
-### Read-only collection report
+### Evidence requirements
 
-The bundled `scripts/collect_webrtc_target_evidence.py` prints a diagnostic
-JSON report to stdout; it does not create an installer evidence file. Run it
-on the intended target from the reviewed bundle when convenient:
-
-```sh
-python3 scripts/collect_webrtc_target_evidence.py
-```
-
-The report identifies every field in the installer's strict target-evidence
-schema and labels it `measured`, `unknown`, or `missing`, with a short reason.
-Its outer schema is deliberately different from the installer's schema and
-always states `installer_evidence_eligible: false`; passing the report to the
-installer must fail. It does not invoke subprocesses or access the network,
-open a V4L device, import or run ZoomPilot modules, query/change systemd, probe
-writability, or write a file. It does not print local network addresses,
-private configuration, keys, frames, or logs.
-
-Read-only facts such as OS distribution release/architecture, local account
-records, executable metadata/digest, and filesystem type may be measured. An
-Ubuntu `VERSION_ID` is not treated as the AGNOS release, and local group-file
-memberships are not treated as proof of the running service's effective
-supplementary groups. The collector does not execute the service Python or
-import ZoomPilot modules; interpreter version and runtime importability remain
-unknown. `/data` writability and same-filesystem rename behavior require writes,
-so they stay `unknown`. MSM VIDC availability, `QUERYCAP`, negotiated NV12/H.264 formats, constrained
-baseline/CAVLC output, service-account access and session capacity require a
-separately approved parked device check; they also stay `unknown`. The
-collector does not turn expected values or path existence into observed
-hardware evidence.
-
-Use this report to identify what remains to be collected, not as the file
-passed to `--target-evidence`. A real evidence file must be assembled from
-independently reviewed observations using the exact schema below, with no
-unknown fields. The target-evidence SHA-256 and each approval plan digest must
-then be reviewed separately. Do not fill unknowns with the owner-reported
-values or the synthetic CI fixture.
+The installer bundle contains no test or diagnostic utility. The repository's
+optional `scripts/collect_webrtc_target_evidence.py` is not part of the runtime
+package and never emits install authorization. Do not treat a read-only report,
+path presence, or synthetic CI fixture as target evidence. The install flow
+requires an independently reviewed evidence object with no unknown fields;
+this remains a separate parked acceptance gate.
 
 The JSON evidence input has a strict schema. It must be created from read-only
 inspection of the intended, parked comma four and include the exact AGNOS
