@@ -25,6 +25,7 @@ from scripts import check_webrtc_release_evidence as release_evidence
 from scripts import preflight_webrtc_manager_package as package_preflight
 from scripts import stage_webrtc_sender as sender_stager
 from scripts import webrtc_signed_ci as signed_ci
+from scripts import verify_webrtc_sender_bundle as sender_bundle
 from scripts.verify_webrtc_release_apk import PACKAGE, release_version
 
 
@@ -35,9 +36,13 @@ SENDER_ASSETS = (
     "STAGE-MANIFEST-SHA256", "ENCODER-BUILD-INFO.txt", "ENCODER-ELF-HEADER.txt",
     "ENCODER-ELF-NEEDED.txt", "comma-mirror-webrtc-sender-unsigned.tar.gz",
     "comma-mirror-webrtc-installer-sources.tar.gz",
+    "comma-mirror-webrtc-sender-installer-unsigned.tar.gz", "SENDER-BUNDLE-MANIFEST-SHA256",
 )
 SENDER_ARCHIVE = "comma-mirror-webrtc-sender-unsigned.tar.gz"
 INSTALLER_ARCHIVE = "comma-mirror-webrtc-installer-sources.tar.gz"
+BUNDLE_ARCHIVE = "comma-mirror-webrtc-sender-installer-unsigned.tar.gz"
+BUNDLE_DIGEST = "SENDER-BUNDLE-MANIFEST-SHA256"
+BUNDLE_ROOT = "comma-mirror-webrtc-sender"
 INSTALLER_SOURCES = {
     "scripts/install_webrtc_sender.py",
     "scripts/stage_webrtc_sender.py",
@@ -352,6 +357,19 @@ def validate_native_encoder(stage: Path, data: dict[str, bytes], source_sha: str
             "needed_libraries": parsed_dependencies}
 
 
+def _validate_combined_installer(data: dict[str, bytes], root: Path,
+                                 source_sha: str, stage_manifest_sha: str) -> str:
+    digest_bytes = data[BUNDLE_DIGEST]
+    if not re.fullmatch(rb"[0-9a-f]{64}\n", digest_bytes):
+        raise ValueError("Invalid combined installer manifest digest sidecar")
+    digest = digest_bytes[:-1].decode("ascii")
+    _safe_extract_tar(data[BUNDLE_ARCHIVE], root, expected_root=BUNDLE_ROOT)
+    facts = sender_bundle.verify(root / BUNDLE_ROOT, digest)
+    if facts["source_sha"] != source_sha or facts["stage_manifest_sha256"] != stage_manifest_sha:
+        raise ValueError("Combined installer differs from the exact source and staged payload")
+    return digest
+
+
 def validate_sender_artifact(artifact: Path, expected_digest: str, run_id: str, source_sha: str) -> dict:
     if not SOURCE_SHA.fullmatch(source_sha):
         raise ValueError("Expected an externally supplied exact source SHA")
@@ -419,6 +437,8 @@ def validate_sender_artifact(artifact: Path, expected_digest: str, run_id: str, 
         if manifest_line != [f"{stage_manifest_sha}  manifest.json"]:
             raise ValueError("Sender stage manifest digest differs from its archive sidecar")
         _validate_installer_sources(data[INSTALLER_ARCHIVE])
+        bundle_manifest_sha = _validate_combined_installer(
+            data, root / "installer-extract", source_sha, stage_manifest_sha)
 
         return {
             "run_id": run_id,
@@ -426,14 +446,15 @@ def validate_sender_artifact(artifact: Path, expected_digest: str, run_id: str, 
             "source_sha": source_sha,
             "binary_sha256": observed_stage["binary_sha256"],
             "stage_manifest_sha256": stage_manifest_sha,
+            "bundle_manifest_sha256": bundle_manifest_sha,
             "executable": executable_facts,
             "native_encoder": encoder_facts,
             "classification": "unsigned-stage-untrusted",
             "activation_default": False,
             "hardware_acceptance": "separately-bound-by-release-evidence",
             "asset_data": {
-                "comma-mirror-webrtc-sender-unsigned.tar.gz": data[SENDER_ARCHIVE],
-                "comma-mirror-webrtc-installer-sources.tar.gz": data[INSTALLER_ARCHIVE],
+                BUNDLE_ARCHIVE: data[BUNDLE_ARCHIVE],
+                BUNDLE_DIGEST: data[BUNDLE_DIGEST],
             },
         }
 
@@ -636,7 +657,7 @@ def propose(args) -> dict:
             "sha256": hashlib.sha256(checksum_bytes).hexdigest(),
         },
         "notice": (
-            "This is a local proposal only. The sender asset is an unsigned, inactive stage. "
+            "This is a local proposal only. The sender installer contains an unsigned, inactive payload. "
             "A human must review evidence authenticity and approve the exact assets before any release."
         ),
     }

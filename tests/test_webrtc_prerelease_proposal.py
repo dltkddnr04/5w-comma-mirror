@@ -190,6 +190,27 @@ class PreviewProposalTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not match"):
             proposal._validate_installer_sources(bundle(altered=True))
 
+    def test_combined_installer_requires_exact_source_and_stage_manifest(self):
+        data = {proposal.BUNDLE_ARCHIVE: b"test-only archive",
+                proposal.BUNDLE_DIGEST: b"a" * 64 + b"\n"}
+        root = Path("/not-extracted-in-this-binding-test")
+        stage_sha = "b" * 64
+        verified = {"source_sha": SOURCE_SHA, "stage_manifest_sha256": stage_sha}
+        with patch.object(proposal, "_safe_extract_tar") as extract, \
+                patch.object(proposal.sender_bundle, "verify", return_value=verified) as verify:
+            self.assertEqual(proposal._validate_combined_installer(
+                data, root, SOURCE_SHA, stage_sha), "a" * 64)
+            extract.assert_called_once_with(data[proposal.BUNDLE_ARCHIVE], root,
+                                            expected_root=proposal.BUNDLE_ROOT)
+            verify.assert_called_once_with(root / proposal.BUNDLE_ROOT, "a" * 64)
+            with self.assertRaisesRegex(ValueError, "exact source and staged payload"):
+                proposal._validate_combined_installer(data, root, "c" * 40, stage_sha)
+            with self.assertRaisesRegex(ValueError, "exact source and staged payload"):
+                proposal._validate_combined_installer(data, root, SOURCE_SHA, "d" * 64)
+            bad = {**data, proposal.BUNDLE_DIGEST: b"invalid\n"}
+            with self.assertRaisesRegex(ValueError, "manifest digest sidecar"):
+                proposal._validate_combined_installer(bad, root, SOURCE_SHA, stage_sha)
+
     def test_sender_architecture_is_read_from_executable_bytes(self):
         with tempfile.TemporaryDirectory(prefix="comma-preview-elf-") as temp:
             binary = Path(temp) / "sender"

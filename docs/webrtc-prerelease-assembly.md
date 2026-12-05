@@ -6,8 +6,10 @@ GitHub release, install software, or activate the sender. Its output always
 sets `release_eligible` and `publication_authorized` to `false`.
 
 The sender artifact currently produced by `Maintained WebRTC JNI validation`
-is an **unsigned, inactive staging tree** plus installer source. It is not a
-ready-to-install or enabled comma four service. The preflight records that
+includes a combined installer bundle whose ARM64 payload is **unsigned and
+inactive**. The release should carry that combined bundle, not the standalone
+staging tree and source fragments. No service is registered or enabled by
+extracting the archive. The preflight records that
 classification and must not be used to describe the full product as installable.
 Target service, account, encoder, readiness, update and rollback acceptance
 still need to be established on supported hardware before a normal product
@@ -68,11 +70,12 @@ python3 -m scripts.propose_webrtc_prerelease \
 
 The command reuses the strict APK/Manager/USB signer and package validator,
 checks the exact-source successful `main` push run and artifact digest, inspects
-the staged ARM64 executable and Go build metadata, checks the exact sender and
-installer-source inventories, and runs the existing release-evidence gate. It
+the staged ARM64 executable and Go build metadata, checks the exact sender and installer-source inventories, verifies the combined
+installer using its bundled manifest digest and the same staged payload, and
+runs the existing release-evidence gate. It
 rejects explicit synthetic hardware evidence. The resulting JSON records the
-five payload assets (APK, Manager ZIP, USB ZIP, sender stage ZIP, and installer
-source ZIP), their hashes, the proposed unified `SHA256SUMS`, run provenance,
+five payload assets (APK, Manager ZIP, USB ZIP, combined sender installer
+archive, and installer bundle manifest digest), their hashes, the proposed unified `SHA256SUMS`, run provenance,
 and evidence receipt hashes. The HMG-API launcher metadata is validated and
 bound by the existing evidence contract; it is not packaged as an extra module
 by this command.
