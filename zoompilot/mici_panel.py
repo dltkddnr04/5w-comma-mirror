@@ -101,18 +101,25 @@ class CommaMirrorLayout(NavScroller):
     return next((device for device in state.get("devices", [])
                  if device.get("id") == self._selected_device), None)
 
-  def _save_policy(self, label, scope):
-    device = self._selected_record()
+  def _save_label(self, device_id, label):
     state = self._client.state if self._client is not None else None
-    if (device is not None and state is not None and not self._client.busy
+    if (device_id is not None and state is not None and not self._client.busy
         and state.get("ok") is True):
       # Displayed values update only after the Sender acknowledges the mutation.
-      self._client.set_device_policy(device["id"], label, scope)
+      self._client.set_device_label(device_id, label)
+
+  def _save_scope(self, device_id, expected_scope, expected_revision, new_scope):
+    state = self._client.state if self._client is not None else None
+    if (device_id is not None and state is not None and not self._client.busy
+        and state.get("ok") is True):
+      # Compare-and-set prevents a delayed confirmation from restoring stale permissions.
+      self._client.set_device_scope(device_id, expected_scope, expected_revision, new_scope)
 
   def _rename_selected(self):
     device = self._selected_record()
     if device is None or self._client is None or self._client.busy:
       return
+    device_id = device["id"]
     try:
       from openpilot.selfdrive.ui.mici.widgets.dialog import BigInputDialog
       dialog = BigInputDialog(
@@ -121,7 +128,7 @@ class CommaMirrorLayout(NavScroller):
         text_validator=lambda value: (1 <= len(value) <= 24 and value.isascii()
                                       and value.strip() == value
                                       and all(char.isalnum() or char in " ._-" for char in value)),
-        confirm_callback=lambda value: self._save_policy(value, device["scope"]),
+        confirm_callback=lambda value: self._save_label(device_id, value),
       )
       gui_app.push_widget(dialog)
     except Exception:
@@ -134,15 +141,18 @@ class CommaMirrorLayout(NavScroller):
       return
     scope = "road" if device["scope"] == "ui" else "ui"
     if scope == "ui":
-      self._save_policy(device["label"], scope)
+      self._save_scope(device["id"], device["scope"], device["policy_revision"], scope)
       return
+    device_id = device["id"]
+    expected_scope = device["scope"]
+    expected_revision = device["policy_revision"]
     try:
       from openpilot.selfdrive.ui.mici.widgets.dialog import BigConfirmationDialog
       icon = gui_app.texture("icons_mici/setup/green_info.png", 64, 64)
       gui_app.push_widget(BigConfirmationDialog(
         "Allow UI, Wide and Narrow read-only viewing",
         icon,
-        confirm_callback=lambda: self._save_policy(device["label"], scope),
+        confirm_callback=lambda: self._save_scope(device_id, expected_scope, expected_revision, scope),
       ))
     except Exception:
       # Increasing a device's scope requires the native confirmation control.

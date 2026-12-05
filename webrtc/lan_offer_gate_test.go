@@ -178,7 +178,9 @@ func TestLANPairingThenPerDeviceOfferAndRevocation(t *testing.T) {
 	}
 	bind := netip.MustParseAddrPort("192.168.200.3:8769")
 	scope := netip.MustParsePrefix("192.168.200.0/24")
+	offerHits := 0
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		offerHits++
 		if r.Header.Get("Authorization") != "" {
 			t.Fatal("credential leaked to peer handler")
 		}
@@ -237,7 +239,22 @@ func TestLANPairingThenPerDeviceOfferAndRevocation(t *testing.T) {
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("default UI-only device got road access: %d", w.Code)
 	}
-	if _, err := registry.SetPolicy(result.DeviceID, "Road viewer", "road"); err != nil {
+	if offerHits != 1 {
+		t.Fatalf("forbidden road offer reached handler; hits=%d", offerHits)
+	}
+	// A denied thumbnail offer must not affect the existing UI offer path.
+	r = httptest.NewRequest(http.MethodPost, "https://"+bind.String()+"/v1/offer", strings.NewReader(offer))
+	r.RemoteAddr = "192.168.200.5:43000"
+	r.Header.Set("Origin", "https://"+bind.String())
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Authorization", "Bearer "+result.Credential)
+	r.TLS = &tls.ConnectionState{Version: tls.VersionTLS12, HandshakeComplete: true}
+	w = httptest.NewRecorder()
+	gate.ServeHTTP(w, r)
+	if w.Code != http.StatusNoContent || offerHits != 2 {
+		t.Fatalf("UI offer was not preserved after road denial: status=%d hits=%d", w.Code, offerHits)
+	}
+	if err := registry.CompareAndSetScope(result.DeviceID, "ui", 0, "road"); err != nil {
 		t.Fatal(err)
 	}
 	r = httptest.NewRequest(http.MethodPost, "https://"+bind.String()+"/v1/offer", strings.NewReader(wideOffer))

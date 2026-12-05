@@ -118,21 +118,27 @@ public final class ViewerSession {
 
     private synchronized void failed(long attempt, Throwable error) {
         if (epoch != attempt) return;
-        if (isAuthorizationFailure(error) || error instanceof SSLHandshakeException ||
+        if (isPermissionFailure(error) || isAuthenticationFailure(error) || error instanceof SSLHandshakeException ||
                 error instanceof SSLPeerUnverifiedException) {
             detach();
             clear();
-            changeState(isAuthorizationFailure(error) ? "authentication_failed" : "trust_failed");
+            changeState(isPermissionFailure(error) ? "permission_denied" :
+                    isAuthenticationFailure(error) ? "authentication_failed" : "trust_failed");
         } else {
             reconnect("reconnecting");
         }
     }
 
-    private static boolean isAuthorizationFailure(Throwable error) {
+    private static boolean isAuthenticationFailure(Throwable error) {
         if (error instanceof UnauthorizedException) return true;
         if (!(error instanceof LanOfferClient.OfferRejectedException)) return false;
         int status = ((LanOfferClient.OfferRejectedException) error).status;
-        return status == 401 || status == 403;
+        return status == 401;
+    }
+
+    private static boolean isPermissionFailure(Throwable error) {
+        return error instanceof LanOfferClient.OfferRejectedException &&
+                ((LanOfferClient.OfferRejectedException) error).status == 403;
     }
 
     private void reconnect(String reason) {

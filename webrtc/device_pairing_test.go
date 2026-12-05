@@ -230,7 +230,7 @@ func TestDevicePolicyDefaultsPairsToUIAndOwnerCanTightenWithoutAffectingOtherVie
 	if !registry.AllowsFeeds(first.ID, []string{"ui"}) {
 		t.Fatal("UI scope denied the UI feed")
 	}
-	if _, err := registry.SetPolicy(first.ID, "Head Unit", "road"); err != nil {
+	if err := registry.CompareAndSetScope(first.ID, "ui", 0, "road"); err != nil {
 		t.Fatal(err)
 	}
 	if !registry.AllowsFeeds(first.ID, []string{"ui", "wide", "narrow"}) {
@@ -239,8 +239,17 @@ func TestDevicePolicyDefaultsPairsToUIAndOwnerCanTightenWithoutAffectingOtherVie
 	if registry.AllowsFeeds(first.ID, []string{"ui", "driver"}) {
 		t.Fatal("Driver feed must never be grantable")
 	}
-	if _, err := registry.SetPolicy(first.ID, "Head Unit", "ui"); err != nil {
+	if err := registry.SetLabel(first.ID, "Head Unit"); err != nil {
 		t.Fatal(err)
+	}
+	if err := registry.CompareAndSetScope(first.ID, "road", 2, "ui"); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.CompareAndSetScope(first.ID, "road", 2, "road"); err == nil {
+		t.Fatal("stale scope update unexpectedly succeeded after the scope changed")
+	}
+	if err := registry.CompareAndSetScope(first.ID, "ui", 0, "road"); err == nil {
+		t.Fatal("ABA stale grant confirmation unexpectedly succeeded")
 	}
 	if registry.AllowsFeeds(first.ID, []string{"ui", "wide"}) {
 		t.Fatal("tightened viewer scope still allows road feed")
@@ -251,17 +260,17 @@ func TestDevicePolicyDefaultsPairsToUIAndOwnerCanTightenWithoutAffectingOtherVie
 	if !registry.AllowsFeeds(second.ID, []string{"ui"}) {
 		t.Fatal("policy change affected unrelated viewer")
 	}
-	if _, err := registry.SetPolicy(first.ID, "bad\nlabel", "ui"); err == nil {
+	if err := registry.SetLabel(first.ID, "bad\nlabel"); err == nil {
 		t.Fatal("control character label accepted")
 	}
-	if _, err := registry.SetPolicy(first.ID, "Head Unit", "driver"); err == nil {
+	if err := registry.CompareAndSetScope(first.ID, "ui", 3, "driver"); err == nil {
 		t.Fatal("unsupported scope accepted")
 	}
 	listed := registry.List()
 	found := false
 	for _, item := range listed {
 		if item.ID == first.ID {
-			found = item.Label == "Head Unit" && item.Scope == "ui"
+			found = item.Label == "Head Unit" && item.Scope == "ui" && item.PolicyRevision == 3
 		}
 	}
 	if !found {

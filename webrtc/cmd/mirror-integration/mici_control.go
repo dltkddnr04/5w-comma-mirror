@@ -43,12 +43,14 @@ type miciStatus struct {
 }
 
 type miciRequest struct {
-	Schema   int    `json:"schema"`
-	Action   string `json:"action"`
-	Enabled  *bool  `json:"enabled,omitempty"`
-	DeviceID string `json:"device_id,omitempty"`
-	Label    string `json:"label,omitempty"`
-	Scope    string `json:"scope,omitempty"`
+	Schema           int     `json:"schema"`
+	Action           string  `json:"action"`
+	Enabled          *bool   `json:"enabled,omitempty"`
+	DeviceID         string  `json:"device_id,omitempty"`
+	Label            string  `json:"label,omitempty"`
+	ExpectedScope    string  `json:"expected_scope,omitempty"`
+	ExpectedRevision *uint64 `json:"expected_revision,omitempty"`
+	Scope            string  `json:"scope,omitempty"`
 }
 
 type miciEnabledFile struct {
@@ -153,7 +155,8 @@ type miciController interface {
 	IssuePairing() (string, int, error)
 	RevokePairing()
 	RevokeDevice(string) error
-	SetDevicePolicy(string, string, string) error
+	SetDeviceLabel(string, string) error
+	SetDeviceScope(string, string, uint64, string) error
 }
 
 // mediaAdmission is deliberately separate from service lifecycle and hardware
@@ -256,15 +259,21 @@ func (m *mediaAdmission) RevokeDevice(id string) error {
 	return nil
 }
 
-func (m *mediaAdmission) SetDevicePolicy(id, label, scope string) error {
+func (m *mediaAdmission) SetDeviceLabel(id, label string) error {
 	if m.devices == nil {
 		return errors.New("device registry is unavailable")
 	}
-	previous, err := m.devices.SetPolicy(id, label, scope)
-	if err != nil {
+	return m.devices.SetLabel(id, label)
+}
+
+func (m *mediaAdmission) SetDeviceScope(id, expectedScope string, expectedRevision uint64, scope string) error {
+	if m.devices == nil {
+		return errors.New("device registry is unavailable")
+	}
+	if err := m.devices.CompareAndSetScope(id, expectedScope, expectedRevision, scope); err != nil {
 		return err
 	}
-	if previous == "road" && scope == "ui" && m.server != nil {
+	if expectedScope == "road" && scope == "ui" && m.server != nil {
 		m.server.CloseDeviceFeeds(id, []string{"wide", "narrow"})
 	}
 	return nil
@@ -465,15 +474,28 @@ func (s *miciControlServer) handle(conn *net.UnixConn) {
 			return
 		}
 		s.writeResponse(conn, s.controller.Status())
-	case "set_device_policy":
-		if request.Enabled != nil || request.DeviceID == "" || request.Label == "" || request.Scope == "" {
+	case "set_device_label":
+		if request.Enabled != nil || request.DeviceID == "" || request.Label == "" {
 			s.writeResponse(conn, miciStatus{Schema: miciSchema, OK: false, LastError: "request_rejected"})
 			return
 		}
-		if err := s.controller.SetDevicePolicy(request.DeviceID, request.Label, request.Scope); err != nil {
+		if err := s.controller.SetDeviceLabel(request.DeviceID, request.Label); err != nil {
 			status := s.controller.Status()
 			status.OK = false
-			status.LastError = "device_policy_failed"
+			status.LastError = "device_label_failed"
+			s.writeResponse(conn, status)
+			return
+		}
+		s.writeResponse(conn, s.controller.Status())
+	case "set_device_scope":
+		if request.Enabled != nil || request.DeviceID == "" || request.ExpectedScope == "" || request.ExpectedRevision == nil || request.Scope == "" {
+			s.writeResponse(conn, miciStatus{Schema: miciSchema, OK: false, LastError: "request_rejected"})
+			return
+		}
+		if err := s.controller.SetDeviceScope(request.DeviceID, request.ExpectedScope, *request.ExpectedRevision, request.Scope); err != nil {
+			status := s.controller.Status()
+			status.OK = false
+			status.LastError = "device_scope_changed_or_failed"
 			s.writeResponse(conn, status)
 			return
 		}
@@ -493,15 +515,16 @@ func readMICIRequest(conn io.Reader) (miciRequest, error) {
 	decoder := json.NewDecoder(strings.NewReader(string(line[:len(line)-1])))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&request); err != nil || request.Schema != miciSchema ||
-		(request.Action != "status" && request.Action != "set_enabled" && request.Action != "issue_pairing" && request.Action != "revoke_pairing" && request.Action != "revoke_device" && request.Action != "set_device_policy") {
+		(request.Action != "status" && request.Action != "set_enabled" && request.Action != "issue_pairing" && request.Action != "revoke_pairing" && request.Action != "revoke_device" && request.Action != "set_device_label" && request.Action != "set_device_scope") {
 		return miciRequest{}, errors.New("invalid Mici request")
 	}
 	if (request.Action == "status" && (request.Enabled != nil || request.DeviceID != "")) ||
 		(request.Action == "set_enabled" && (request.Enabled == nil || request.DeviceID != "")) ||
 		(request.Action == "revoke_device" && request.DeviceID == "") ||
-		(request.Action != "revoke_device" && request.Action != "set_device_policy" && request.DeviceID != "") ||
-		(request.Action == "set_device_policy" && (len(request.Label) > 24 || (request.Scope != "ui" && request.Scope != "road"))) ||
-		(request.Action != "set_device_policy" && (request.Label != "" || request.Scope != "")) ||
+		(request.Action != "revoke_device" && request.Action != "set_device_label" && request.Action != "set_device_scope" && request.DeviceID != "") ||
+		(request.Action == "set_device_label" && (len(request.Label) > 24 || request.Scope != "" || request.ExpectedScope != "" || request.ExpectedRevision != nil)) ||
+		(request.Action == "set_device_scope" && (request.Label != "" || (request.Scope != "ui" && request.Scope != "road") || (request.ExpectedScope != "ui" && request.ExpectedScope != "road") || request.ExpectedRevision == nil)) ||
+		(request.Action != "set_device_label" && request.Action != "set_device_scope" && (request.Label != "" || request.Scope != "" || request.ExpectedScope != "" || request.ExpectedRevision != nil)) ||
 		((request.Action == "issue_pairing" || request.Action == "revoke_pairing") && request.Enabled != nil) {
 		return miciRequest{}, errors.New("invalid Mici request fields")
 	}

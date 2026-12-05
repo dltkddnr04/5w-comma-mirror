@@ -68,10 +68,16 @@ func (c *testMICICtl) RevokeDevice(id string) error {
 	c.mu.Unlock()
 	return nil
 }
-func (c *testMICICtl) SetDevicePolicy(id, label, scope string) error {
+func (c *testMICICtl) SetDeviceLabel(id, label string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.status.LastError = "policy:" + id + ":" + label + ":" + scope
+	c.status.LastError = "label:" + id + ":" + label
+	return nil
+}
+func (c *testMICICtl) SetDeviceScope(id, expectedScope string, expectedRevision uint64, scope string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.status.LastError = fmt.Sprintf("scope:%s:%s:%d:%s", id, expectedScope, expectedRevision, scope)
 	return nil
 }
 
@@ -412,7 +418,7 @@ func TestMediaAdmissionPersistenceFailureDoesNotEnable(t *testing.T) {
 	}
 }
 
-func TestMICISetDevicePolicyProtocolAndTighteningTargetsOnlyRoadSessions(t *testing.T) {
+func TestMICIDeviceLabelCAScopeProtocolAndTighteningTargetsOnlyRoadSessions(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -425,23 +431,58 @@ func TestMICISetDevicePolicyProtocolAndTighteningTargetsOnlyRoadSessions(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := registry.SetPolicy(device.ID, "Road tablet", "road"); err != nil {
+	if err := registry.CompareAndSetScope(device.ID, "ui", 0, "road"); err != nil {
 		t.Fatal(err)
 	}
 	gate := &testMediaGate{}
 	admission := &mediaAdmission{devices: registry, server: gate}
-	if err := admission.SetDevicePolicy(device.ID, "Road tablet", "ui"); err != nil {
+	if err := admission.SetDeviceScope(device.ID, "road", 1, "ui"); err != nil {
 		t.Fatal(err)
 	}
 	if gate.closedDevice != device.ID || strings.Join(gate.closedFeeds, ",") != "wide,narrow" {
 		t.Fatalf("scope tightening did not target road-only sessions: %+v", gate)
 	}
-	request, err := readMICIRequest(strings.NewReader(`{"schema":1,"action":"set_device_policy","device_id":"` + device.ID + `","label":"Road tablet","scope":"road"}` + "\n"))
-	if err != nil || request.DeviceID != device.ID || request.Label != "Road tablet" || request.Scope != "road" {
-		t.Fatalf("valid MICI policy request rejected: %+v %v", request, err)
+	labelRequest, err := readMICIRequest(strings.NewReader(`{"schema":1,"action":"set_device_label","device_id":"` + device.ID + `","label":"Road tablet"}` + "\n"))
+	if err != nil || labelRequest.DeviceID != device.ID || labelRequest.Label != "Road tablet" || labelRequest.Scope != "" {
+		t.Fatalf("valid MICI label request rejected: %+v %v", labelRequest, err)
 	}
-	if _, err := readMICIRequest(strings.NewReader(`{"schema":1,"action":"set_device_policy","device_id":"` + device.ID + `","label":"x","scope":"driver"}` + "\n")); err == nil {
+	scopeRequest, err := readMICIRequest(strings.NewReader(`{"schema":1,"action":"set_device_scope","device_id":"` + device.ID + `","expected_scope":"road","expected_revision":1,"scope":"ui"}` + "\n"))
+	if err != nil || scopeRequest.ExpectedScope != "road" || scopeRequest.Scope != "ui" || scopeRequest.Label != "" || scopeRequest.ExpectedRevision == nil || *scopeRequest.ExpectedRevision != 1 {
+		t.Fatalf("valid MICI CAS scope request rejected: %+v %v", scopeRequest, err)
+	}
+	if _, err := readMICIRequest(strings.NewReader(`{"schema":1,"action":"set_device_scope","device_id":"` + device.ID + `","expected_scope":"road","expected_revision":1,"scope":"driver"}` + "\n")); err == nil {
 		t.Fatal("unsupported scope accepted by MICI parser")
+	}
+	if _, err := readMICIRequest(strings.NewReader(`{"schema":1,"action":"set_device_scope","device_id":"` + device.ID + `","expected_scope":"ui","scope":"road"}` + "\n")); err == nil {
+		t.Fatal("scope compare-and-set accepted missing revision")
+	}
+}
+
+func TestMICIIndependentDeviceLabelAndRevisionedScopeActions(t *testing.T) {
+	server, control := startMICITestServer(t)
+	done := make(chan struct{})
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- server.Serve(done) }()
+	t.Cleanup(func() {
+		close(done)
+		_ = server.Close()
+		<-serveDone
+	})
+	id := "AAAAAAAAAAAAAAAAAAAAAA"
+	label := miciExchange(t, server.path,
+		`{"schema":1,"action":"set_device_label","device_id":"`+id+`","label":"Console"}`)
+	if !label.OK || control.status.LastError != "label:"+id+":Console" {
+		t.Fatalf("label action did not route independently: %+v %q", label, control.status.LastError)
+	}
+	scope := miciExchange(t, server.path,
+		`{"schema":1,"action":"set_device_scope","device_id":"`+id+`","expected_scope":"ui","expected_revision":7,"scope":"road"}`)
+	if !scope.OK || control.status.LastError != fmt.Sprintf("scope:%s:ui:7:road", id) {
+		t.Fatalf("revisioned scope action did not route: %+v %q", scope, control.status.LastError)
+	}
+	legacy := miciExchange(t, server.path,
+		`{"schema":1,"action":"set_device_policy","device_id":"`+id+`","label":"Console","scope":"road"}`)
+	if legacy.OK {
+		t.Fatal("combined stale-prone policy action remains accepted")
 	}
 }
 

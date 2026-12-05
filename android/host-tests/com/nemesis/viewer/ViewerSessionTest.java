@@ -85,6 +85,14 @@ public final class ViewerSessionTest {
         FakePeer current = fixture.peer();
         current.frame();
         int scheduled = fixture.tasks.size();
+        current.callback.onClosed(new LanOfferClient.OfferRejectedException(403));
+        current.frame();
+        fixture.state("permission_denied", false);
+        check(fixture.tasks.size() == scheduled, "permission denial must be terminal and must not retry");
+        fixture.session.switchFeed("ui");
+        current = fixture.peer();
+        current.frame();
+        scheduled = fixture.tasks.size();
         current.callback.onClosed(new LanOfferClient.OfferRejectedException(401));
         current.frame();
         current.lose();

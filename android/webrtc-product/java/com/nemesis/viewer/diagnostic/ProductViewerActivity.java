@@ -419,8 +419,8 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         } else if (target != null) {
             thumbnailStartup.primaryStarted(SystemClock.uptimeMillis());
             if ("receiving".equals(primaryState)) thumbnailStartup.primaryReady();
-            else if ("trust_failed".equals(primaryState) ||
-                    "authentication_failed".equals(primaryState)) thumbnailStartup.primaryRejected();
+            else if ("trust_failed".equals(primaryState) || "authentication_failed".equals(primaryState) ||
+                    "permission_denied".equals(primaryState)) thumbnailStartup.primaryRejected();
         }
         // The primary video and its authenticated transport do not change when
         // the user toggles preview panes.
@@ -572,7 +572,10 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
                             break;
                         case "trust_failed":
                         case "authentication_failed":
-                            status.setText("trust_failed".equals(state) ? "Certificate rejected" : "Credential rejected");
+                        case "permission_denied":
+                            status.setText("trust_failed".equals(state) ? "Certificate rejected" :
+                                    "permission_denied".equals(state) ? "Feed access denied; choose an allowed feed" :
+                                            "Credential rejected");
                             if (liveThumbnails) {
                                 thumbnailStartup.primaryRejected();
                                 reconcile();
@@ -654,7 +657,9 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
                         if (retired || output != current) return;
                         boolean live = "receiving".equals(state);
                         shade.setVisibility(live ? View.INVISIBLE : View.VISIBLE);
-                        shade.setText("connecting".equals(state) ? "Connecting" : "Preview unavailable");
+                        shade.setText("connecting".equals(state) ? "Connecting" :
+                                "permission_denied".equals(state) ? "Access denied; change MICI permission" :
+                                        "Preview unavailable");
                     });
                 }
             });

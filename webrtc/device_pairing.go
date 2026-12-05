@@ -36,6 +36,7 @@ type pairedDevice struct {
 	CreatedAt int64  `json:"created_at"`
 	Label     string `json:"label,omitempty"`
 	Scope     string `json:"scope,omitempty"`
+	Revision  uint64 `json:"policy_revision,omitempty"`
 }
 
 type deviceRegistryDocument struct {
@@ -44,10 +45,11 @@ type deviceRegistryDocument struct {
 }
 
 type DeviceInfo struct {
-	ID        string `json:"id"`
-	CreatedAt int64  `json:"created_at"`
-	Label     string `json:"label"`
-	Scope     string `json:"scope"`
+	ID             string `json:"id"`
+	CreatedAt      int64  `json:"created_at"`
+	Label          string `json:"label"`
+	Scope          string `json:"scope"`
+	PolicyRevision uint64 `json:"policy_revision"`
 }
 
 // DeviceRegistry stores only SHA-256 hashes of random 256-bit bearer secrets.
@@ -183,7 +185,8 @@ func deviceInfo(device pairedDevice) DeviceInfo {
 	if label == "" {
 		label = defaultDeviceLabel(device.ID)
 	}
-	return DeviceInfo{ID: device.ID, CreatedAt: device.CreatedAt, Label: label, Scope: effectiveDeviceScope(device.Scope)}
+	return DeviceInfo{ID: device.ID, CreatedAt: device.CreatedAt, Label: label,
+		Scope: effectiveDeviceScope(device.Scope), PolicyRevision: device.Revision}
 }
 
 func (r *DeviceRegistry) persistLocked(next map[string]pairedDevice) error {
@@ -344,40 +347,67 @@ func (r *DeviceRegistry) AllowsFeeds(id string, feeds []string) bool {
 	return true
 }
 
-// SetPolicy updates owner-managed presentation and feed access atomically with
-// active sends. It does not accept scope data from remote signaling clients.
-func (r *DeviceRegistry) SetPolicy(id, label, scope string) (previousScope string, err error) {
-	if !validDeviceID(id) || !validDeviceLabel(label) || !validDeviceScope(scope) {
-		return "", errors.New("invalid device policy")
+func (r *DeviceRegistry) updateOwnerField(id string, update func(*pairedDevice) error) error {
+	if !validDeviceID(id) {
+		return errors.New("invalid device id")
 	}
 	r.mu.Lock()
 	authorization := r.auth[id]
 	device, exists := r.devices[id]
 	r.mu.Unlock()
 	if !exists || authorization == nil {
-		return "", errors.New("device is not registered")
+		return errors.New("device is not registered")
 	}
 	authorization.mu.Lock()
 	defer authorization.mu.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.auth[id] != authorization || !authorization.active {
-		return "", errors.New("device is not registered")
+		return errors.New("device is not registered")
 	}
 	device = r.devices[id]
-	previousScope = effectiveDeviceScope(device.Scope)
-	device.Label = label
-	device.Scope = scope
+	if err := update(&device); err != nil {
+		return err
+	}
+	if device.Revision == ^uint64(0) {
+		return errors.New("device policy revision exhausted")
+	}
+	device.Revision++
 	next := make(map[string]pairedDevice, len(r.devices))
 	for key, value := range r.devices {
 		next[key] = value
 	}
 	next[id] = device
 	if err := r.persistLocked(next); err != nil {
-		return "", err
+		return err
 	}
-	authorization.scope = scope
-	return previousScope, nil
+	authorization.scope = effectiveDeviceScope(device.Scope)
+	return nil
+}
+
+// SetLabel changes only the display label, so delayed label dialogs cannot
+// restore an old access scope.
+func (r *DeviceRegistry) SetLabel(id, label string) error {
+	if !validDeviceLabel(label) {
+		return errors.New("invalid device label")
+	}
+	return r.updateOwnerField(id, func(device *pairedDevice) error { device.Label = label; return nil })
+}
+
+// CompareAndSetScope applies an owner-selected permission transition only if
+// the current effective scope still matches the dialog's observed value.
+func (r *DeviceRegistry) CompareAndSetScope(id, expectedScope string, expectedRevision uint64, newScope string) error {
+	if !validDeviceScope(expectedScope) || !validDeviceScope(newScope) {
+		return errors.New("invalid device scope")
+	}
+	return r.updateOwnerField(id, func(device *pairedDevice) error {
+		current := effectiveDeviceScope(device.Scope)
+		if current != expectedScope || device.Revision != expectedRevision {
+			return errors.New("device scope changed; refresh MICI state")
+		}
+		device.Scope = newScope
+		return nil
+	})
 }
 
 func (r *DeviceRegistry) List() []DeviceInfo {

@@ -150,11 +150,12 @@ class MiciControlTests(unittest.TestCase):
         finally:
             client.close()
 
-    def test_device_policy_request_is_bounded_and_owner_scoped(self):
+    def test_device_field_updates_are_bounded_and_scope_uses_compare_and_set(self):
         captured = []
 
-        def exchange(action, enabled=None, device_id=None, label=None, scope=None, *, path):
-            captured.append((action, device_id, label, scope))
+        def exchange(action, enabled=None, device_id=None, label=None, scope=None, expected_scope=None,
+                     expected_revision=None, *, path):
+            captured.append((action, device_id, label, scope, expected_scope, expected_revision))
             return response()
 
         client = mici_control.MiciControlClient(path="unused", clock=lambda: 0.0)
@@ -165,13 +166,19 @@ class MiciControlTests(unittest.TestCase):
                 while time.monotonic() < deadline and client.state is None:
                     client.poll()
                     time.sleep(0.005)
-                self.assertFalse(client.set_device_policy("A" * 22, "bad\nlabel", "ui"))
-                self.assertTrue(client.set_device_policy("A" * 22, "Front tablet", "road"))
+                self.assertFalse(client.set_device_label("A" * 22, "bad\nlabel"))
+                self.assertTrue(client.set_device_label("A" * 22, "Front tablet"))
                 deadline = time.monotonic() + 1
                 while time.monotonic() < deadline and client.busy:
                     client.poll()
                     time.sleep(0.005)
-                self.assertIn(("set_device_policy", "A" * 22, "Front tablet", "road"), captured)
+                self.assertIn(("set_device_label", "A" * 22, "Front tablet", None, None, None), captured)
+                self.assertTrue(client.set_device_scope("A" * 22, "ui", 7, "road"))
+                deadline = time.monotonic() + 1
+                while time.monotonic() < deadline and client.busy:
+                    client.poll()
+                    time.sleep(0.005)
+                self.assertIn(("set_device_scope", "A" * 22, None, "road", "ui", 7), captured)
         finally:
             client.close()
 
@@ -278,13 +285,23 @@ class MiciControlTests(unittest.TestCase):
                 self.devices = [item for item in self.devices if item["id"] != device_id]
                 self.applied["devices"] = self.devices
                 return True
-            def set_device_policy(self, device_id, label, scope):
-                self.policies.append((device_id, label, scope))
+            def set_device_label(self, device_id, label):
+                self.policies.append(("label", device_id, label))
                 for item in self.devices:
                     if item["id"] == device_id:
-                        item["label"], item["scope"] = label, scope
+                        item["label"] = label
+                        item["policy_revision"] += 1
                 self.applied["devices"] = self.devices
                 return True
+            def set_device_scope(self, device_id, expected_scope, expected_revision, scope):
+                self.policies.append(("scope", device_id, expected_scope, expected_revision, scope))
+                for item in self.devices:
+                    if (item["id"] == device_id and item["scope"] == expected_scope
+                            and item["policy_revision"] == expected_revision):
+                        item["scope"] = scope
+                        item["policy_revision"] += 1
+                        return True
+                return False
             @property
             def pair_code(self): return self.pair_code_value
             @property
@@ -349,8 +366,8 @@ class MiciControlTests(unittest.TestCase):
             panel._update_state()
             self.assertEqual(panel._pairing.value, "48279163   120s")
             first, second = "A" * 22, "B" * 22
-            panel._client.devices = [{"id": first, "created_at": 1, "label": "Front tablet", "scope": "ui"},
-                                     {"id": second, "created_at": 2, "label": "Phone", "scope": "road"}]
+            panel._client.devices = [{"id": first, "created_at": 1, "label": "Front tablet", "scope": "ui", "policy_revision": 0},
+                                     {"id": second, "created_at": 2, "label": "Phone", "scope": "road", "policy_revision": 0}]
             panel._client.applied["devices"] = panel._client.devices
             panel._update_state()
             self.assertEqual(panel._devices.value, "2 registered; tap to select")
@@ -361,20 +378,38 @@ class MiciControlTests(unittest.TestCase):
             panel._rename_selected()
             self.assertEqual(len(dialogs), 1)
             self.assertEqual(dialogs[0].default_text, "Front tablet")
+            panel._select_device()
             dialogs[0].kwargs["confirm_callback"]("Dash tablet")
-            self.assertEqual(panel._client.policies[-1], (first, "Dash tablet", "ui"))
+            self.assertEqual(panel._client.policies[-1], ("label", first, "Dash tablet"))
+            panel._update_state()
+            self.assertEqual(panel._device_label.value, "Phone")
+            panel._select_device()
             panel._update_state()
             self.assertEqual(panel._device_label.value, "Dash tablet")
             panel._toggle_scope()
             self.assertEqual(len(dialogs), 2)
             self.assertIn("read-only", dialogs[1].title)
             self.assertEqual(len(panel._client.policies), 1)
-            dialogs[1].kwargs["confirm_callback"]()
-            self.assertEqual(panel._client.policies[-1], (first, "Dash tablet", "road"))
             panel._select_device()
-            self.assertEqual(panel._selected_device, second)
+            dialogs[1].kwargs["confirm_callback"]()
+            self.assertEqual(panel._client.policies[-1], ("scope", first, "ui", 1, "road"))
+            panel._select_device()
+            self.assertEqual(panel._selected_device, first)
             panel._update_state()
             self.assertEqual(panel._permission.value, "UI + Wide/Narrow; read-only")
+            # A stale grant confirmation cannot survive a scope change away and back (ABA).
+            panel._client.set_device_scope(first, "road", 2, "ui")
+            panel._update_state()
+            panel._toggle_scope()
+            stale_confirmation = dialogs[2]
+            panel._client.set_device_scope(first, "ui", 3, "road")
+            panel._client.set_device_scope(first, "road", 4, "ui")
+            actions_before_stale = len(panel._client.policies)
+            stale_confirmation.kwargs["confirm_callback"]()
+            self.assertEqual(len(panel._client.policies), actions_before_stale + 1)
+            self.assertEqual(panel._client.policies[-1], ("scope", first, "ui", 3, "road"))
+            self.assertEqual(panel._client.devices[0]["scope"], "ui")
+            panel._select_device()
             panel._revoke_selected()
             self.assertEqual(panel._client.revoked, [second])
             panel.hide_event()
