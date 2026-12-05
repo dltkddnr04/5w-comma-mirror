@@ -240,12 +240,22 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
         parked_data.mkdir(mode=0o700)
         parked_renderer_root = parked_data / "openpilot"
         parked_renderer = fresh_renderer(parked_renderer_root)
-        parked_enrollment = enrollment_fixture(fake_root)
+        parked_enrollment = fake_root / "private-enrollment"
         parked_boundary = installer.FakeServiceBoundary()
         parked_fs, parked_app = new_flow_app(parked_data, parked_boundary, parked_renderer_root)
         try:
             with patch.object(install_capture, "UPSTREAM_BLOB", synthetic_renderer_sha), \
                     redirect_stdout(io.StringIO()):
+                try:
+                    parked_flow.run_deploy(
+                        parked_app, bundle_root, expected_bundle_sha256, evidence, evidence_sha,
+                        version_code, parked_enrollment, "0" * 64, **lan_options)
+                except installer.InstallError:
+                    pass
+                else:
+                    raise ValueError("run accepted a missing enrollment and unapproved plan")
+                if parked_enrollment.exists():
+                    raise ValueError("run created enrollment before plan approval")
                 parked_plan, parked_sha, _ = parked_flow.plan_deploy(
                     parked_app, bundle_root, expected_bundle_sha256, evidence, evidence_sha,
                     version_code, parked_enrollment, **lan_options)

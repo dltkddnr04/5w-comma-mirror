@@ -406,7 +406,8 @@ def _candidate_state_sha(installer, bundle, evidence, evidence_sha, install_plan
 def plan_deploy(installer: sender.SenderInstaller, bundle_root: Path, bundle_sha: str,
                 evidence: dict, evidence_sha: str, version_code: int,
                 enrollment_dir: Path, *, interface: str | None = None,
-                bind: str | None = None, scope: str | None = None) -> tuple[dict, str, dict]:
+                bind: str | None = None, scope: str | None = None,
+                allow_initial_enrollment: bool = True) -> tuple[dict, str, dict]:
     verified = bundle_verifier.verify(bundle_root, bundle_sha)
     stage = Path(bundle_root) / "payload" / sender.PRODUCT
     stage_manifest_sha = _sha((stage / stager.MANIFEST).read_bytes())
@@ -418,7 +419,8 @@ def plan_deploy(installer: sender.SenderInstaller, bundle_root: Path, bundle_sha
             raise sender.InstallError("sender service already exists; refusing initial enrollment or deployment")
     supplied, enrollment_sha = _load_or_create_enrollment(
         enrollment_dir, expected_uid=evidence["service_uid"], expected_gid=evidence["service_gid"],
-        interface=interface, bind=bind, scope=scope, allow_create=current is None)
+        interface=interface, bind=bind, scope=scope,
+        allow_create=allow_initial_enrollment and current is None)
     lan_config = sender._strict_json(supplied["private/lan.json"], "private LAN enrollment")
     lan_selection = {"interface": lan_config["interface"],
                      "bind": lan_config["bind"], "scope": lan_config["scope"]}
@@ -562,7 +564,8 @@ def run_deploy(installer: sender.SenderInstaller, bundle_root: Path, bundle_sha:
                bind: str | None = None, scope: str | None = None) -> dict:
     plan, plan_sha, context = plan_deploy(installer, bundle_root, bundle_sha, evidence,
                                           evidence_sha, version_code, enrollment_dir,
-                                          interface=interface, bind=bind, scope=scope)
+                                          interface=interface, bind=bind, scope=scope,
+                                          allow_initial_enrollment=False)
     if approved_plan_sha != plan_sha:
         raise sender.InstallError("approval digest does not match the complete install-hook-start plan")
     if context.get("no_op"):
