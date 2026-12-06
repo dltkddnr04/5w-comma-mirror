@@ -81,14 +81,14 @@ public final class LanOfferClientTest {
             pairHits.incrementAndGet();
             try {
                 String body = new String(exchange.getRequestBody().readAllBytes(), "UTF-8");
-                byte[] answer = "{\"schema\":1,\"device_id\":\"AAAAAAAAAAAAAAAAAAAAAA\",\"credential\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}"
+                byte[] answer = "{\"schema\":1,\"device_id\":\"AAAAAAAAAAAAAAAAAAAAAA\",\"credential\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"client_type\":\"gen5w\"}"
                         .getBytes("UTF-8");
                 int status = 200;
                 if (!origin.equals(exchange.getRequestHeaders().getFirst("Origin")) ||
                         exchange.getRequestHeaders().getFirst("Authorization") != null ||
                         !"application/json".equals(exchange.getRequestHeaders().getFirst("Content-Type")) ||
                         !"no-store".equals(exchange.getRequestHeaders().getFirst("Cache-Control")) ||
-                        !"{\"schema\":1,\"pin\":\"48279163\"}".equals(body)) status = 401;
+                        !"{\"schema\":1,\"pin\":\"48279163\",\"client_type\":\"gen5w\"}".equals(body)) status = 401;
                 exchange.getResponseHeaders().set("Content-Type", "application/json");
                 exchange.getResponseHeaders().set("Cache-Control", "no-store");
                 exchange.sendResponseHeaders(status, answer.length);
@@ -132,7 +132,7 @@ public final class LanOfferClientTest {
                     !"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".equals(paired.credential) || pairHits.get() != 1) {
                 throw new AssertionError("PIN pairing response did not pass canonical validation");
             }
-            rejects(IllegalArgumentException.class, () -> pairing.pair("1234-56x8"));
+            rejects(java.io.IOException.class, () -> pairing.pair("1234-56x8"));
             rejects(IllegalArgumentException.class, () -> new LanPairingClient(origin + "/v1/offer", trust));
             rejects(IllegalArgumentException.class, () -> new LanPairingClient(origin + "/v1/pair", null));
             rejects(SSLHandshakeException.class, () -> new LanPairingClient(origin + "/v1/pair", otherTrust)
