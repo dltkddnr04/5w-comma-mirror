@@ -12,6 +12,7 @@ unsigned int poll_calls=0, capture_eagain=0;
 uint32_t fake_rate_num=2, fake_rate_den=40;
 uint32_t fake_buffer_count=3;
 bool clamp_bitrate_control=false;
+uint32_t reject_bitrate_value=0, clamp_runtime_bitrate_value=0, fail_bitrate_value=0;
 unsigned int iframe_control_writes=0, bitrate_control_writes=0;
 std::array<unsigned long,kBuffers> capture_userptrs{};
 std::vector<uint8_t> recovery_config, recovery_idr;
@@ -47,7 +48,11 @@ int fake_ioctl(int, unsigned long req, void *arg) {
     auto *c = static_cast<v4l2_control *>(arg);
     if (c->id == V4L2_CID_MPEG_VIDEO_BITRATE) {
       ++bitrate_control_writes;
+      if (uint32_t(c->value)==reject_bitrate_value || uint32_t(c->value)==fail_bitrate_value) {
+        errno=ERANGE; return -1;
+      }
       controls[c->id] = clamp_bitrate_control ? c->value - 1 : c->value;
+      if (uint32_t(c->value)==clamp_runtime_bitrate_value) controls[c->id]=c->value-1;
     } else {
       if (c->id == V4L2_CID_MPEG_VIDC_VIDEO_REQUEST_IFRAME) ++iframe_control_writes;
       controls[c->id] = c->value;
@@ -126,6 +131,19 @@ int main() {
   assert(controls[V4L2_CID_MPEG_VIDC_VIDEO_NUM_B_FRAMES] == 0);
   assert(controls[V4L2_CID_MPEG_VIDEO_BITRATE] == 1000000);
   assert(bitrate_control_writes == 1); // one explicit requested rate, then G_CTRL readback
+  uint32_t observed_rate=0;
+  assert(d.set_bitrate(2000000,observed_rate) && observed_rate==2000000);
+  assert(d.bitrate==2000000 && controls[V4L2_CID_MPEG_VIDEO_BITRATE]==2000000);
+  reject_bitrate_value=3000000;
+  assert(!d.set_bitrate(3000000,observed_rate) && observed_rate==2000000);
+  assert(d.bitrate==2000000 && controls[V4L2_CID_MPEG_VIDEO_BITRATE]==2000000);
+  reject_bitrate_value=0;
+  // A successful S_CTRL with a clamped G_CTRL is also rejected, but the
+  // previous exact-readback value remains active when restoration succeeds.
+  clamp_runtime_bitrate_value=2500000;
+  assert(!d.set_bitrate(2500000,observed_rate) && observed_rate==2000000);
+  assert(d.bitrate==2000000 && controls[V4L2_CID_MPEG_VIDEO_BITRATE]==2000000);
+  clamp_runtime_bitrate_value=0;
   d.request_keyframe();
   assert(controls[V4L2_CID_MPEG_VIDC_VIDEO_REQUEST_IFRAME] == 1);
   const std::vector<uint8_t> sps_pps={0,0,1,0x67,0x42,0xc0,0x1f,0xdc,0x0a,0x02,0xff,0x97,
@@ -141,6 +159,13 @@ int main() {
   auto rate=std::find(seen.begin(),seen.end(),VIDIOC_S_PARM);
   assert(rate!=seen.end() && std::distance(rate,std::find(rate,seen.end(),VIDIOC_S_FMT))==1);
   d.stop(); d.fd=-1;
+  // A silent hardware clamp followed by a failed restore is not acknowledged:
+  // the caller observes helper termination and retires only this encoder.
+  Device unrestoreable; unrestoreable.fd=15; unrestoreable.check_driver(); unrestoreable.configure(a);
+  clamp_runtime_bitrate_value=2500000; fail_bitrate_value=a.bitrate; rejected=false;
+  try { unrestoreable.set_bitrate(2500000,observed_rate); } catch (const std::runtime_error &) { rejected=true; }
+  assert(rejected && unrestoreable.bitrate==a.bitrate);
+  clamp_runtime_bitrate_value=0; fail_bitrate_value=0; unrestoreable.fd=-1;
   InputFrame black; black.pixels.assign(16, 0);
   uint8_t yuv[6]{}; rgba_to_nv12(black,2,2,2,4,8,yuv);
   assert(yuv[0]==16 && yuv[1]==16 && yuv[2]==16 && yuv[3]==16 && yuv[4]==128 && yuv[5]==128);
@@ -268,10 +293,22 @@ int main() {
   std::vector<uint8_t> input={'C','M','R','I',1,2,0,0};
   put32(input,2); put32(input,2); put32(input,2); put32(input,4); put64(input,7); put64(input,9000000001ULL); put16(input,3); put32(input,6);
   input.insert(input.end(),{'e','p','1'}); input.insert(input.end(),{16,16,16,16,128,128});
-  int fds[2]; assert(pipe(fds)==0); int saved_stdin=dup(STDIN_FILENO); assert(saved_stdin>=0);
-  write_all(fds[1],input.data(),input.size()); close(fds[1]); assert(dup2(fds[0],STDIN_FILENO)>=0); close(fds[0]);
-  bool eof=false; InputFrame parsed=read_frame(input_args,eof);
-  assert(!eof && parsed.sequence==7 && parsed.captured_ns==9000000001ULL && parsed.epoch=="ep1" && parsed.pixels.size()==6);
+  int fds[2]; int saved_stdin=dup(STDIN_FILENO); assert(saved_stdin>=0);
+  // Interleave CMRI, CMRC and CMRI in one pipe: each whole record retains its
+  // exact frame/control boundary and order.
+  std::vector<uint8_t> control={'C','M','R','C',1,1,0,0};
+  put64(control,44); put32(control,1750000);
+  std::vector<uint8_t> input2=input; input2[31]=8; // second frame sequence 8
+  std::vector<uint8_t> combined=input; combined.insert(combined.end(),control.begin(),control.end());
+  combined.insert(combined.end(),input2.begin(),input2.end());
+  assert(pipe(fds)==0); write_all(fds[1],combined.data(),combined.size()); close(fds[1]);
+  assert(dup2(fds[0],STDIN_FILENO)>=0); close(fds[0]);
+  bool eof=false; InputCommand first=read_command(input_args,eof);
+  assert(!eof && first.kind==InputCommand::Kind::kFrame && first.frame.sequence==7);
+  InputCommand middle=read_command(input_args,eof);
+  assert(!eof && middle.kind==InputCommand::Kind::kSetBitrate && middle.control.request_id==44 && middle.control.bitrate==1750000);
+  InputCommand last=read_command(input_args,eof);
+  assert(!eof && last.kind==InputCommand::Kind::kFrame && last.frame.sequence==8);
   assert(dup2(saved_stdin,STDIN_FILENO)>=0); close(saved_stdin);
 
   // Verify the byte-for-byte CMRO event contract with a config record followed
@@ -292,5 +329,13 @@ int main() {
   assert(memcmp(body+42,"epoch",5)==0 && memcmp(body+47,sps_pps.data(),sps_pps.size())==0);
   uint32_t second_len=be32(records+4+body_len); const uint8_t *second=records+8+body_len;
   assert(second_len==42+5+sizeof(idr_bytes) && second[5]==1 && be32(second+34)==0 && be32(second+38)==sizeof(idr_bytes));
+  old_stdout=dup(STDOUT_FILENO); assert(old_stdout>=0); assert(pipe(fds)==0);
+  assert(dup2(fds[1],STDOUT_FILENO)>=0); close(fds[1]);
+  BitrateControl ack_request{44,1750000}; emit_bitrate_ack(ack_request,false,2000000);
+  assert(dup2(old_stdout,STDOUT_FILENO)>=0); close(old_stdout);
+  uint8_t ack_bytes[64]{}; n=read(fds[0],ack_bytes,sizeof(ack_bytes)); close(fds[0]);
+  assert(n==28 && be32(ack_bytes)==24 && memcmp(ack_bytes+4,"CMRA",4)==0);
+  assert(ack_bytes[8]==1 && ack_bytes[9]==0 && be64(ack_bytes+12)==44);
+  assert(be32(ack_bytes+20)==1750000 && be32(ack_bytes+24)==2000000);
   std::puts("FAKE_V4L2_USERPTR_RESERVED_FD_SEQUENCE_PASS");
 }

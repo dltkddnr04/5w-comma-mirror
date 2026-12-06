@@ -100,6 +100,13 @@ struct InputFrame {
   std::vector<uint8_t> pixels;
 };
 
+struct BitrateControl { uint64_t request_id = 0; uint32_t bitrate = 0; };
+struct InputCommand {
+  enum class Kind { kFrame, kSetBitrate } kind = Kind::kFrame;
+  InputFrame frame;
+  BitrateControl control;
+};
+
 struct Buffer {
   int fd = -1;
   uint8_t *map = nullptr;
@@ -213,10 +220,7 @@ Args parse_args(int argc, char **argv) {
   return a;
 }
 
-InputFrame read_frame(const Args &a, bool &eof) {
-  std::array<uint8_t, 46> h{};
-  if (!read_exact(h.data(), h.size(), true)) { eof = true; return {}; }
-  eof = false;
+InputFrame parse_frame_header(const Args &a, std::array<uint8_t,46> &h) {
   if (memcmp(h.data(), "CMRI", 4) || h[4] != 1 || h[5] != uint8_t(a.format) || h[6] != uint8_t(a.profile) || h[7] != 0) fail("invalid CMRI header");
   uint32_t width = be32(&h[8]), height = be32(&h[12]), stride = be32(&h[16]), uv = be32(&h[20]);
   uint64_t seq = be64(&h[24]), capture = be64(&h[32]);
@@ -231,6 +235,37 @@ InputFrame read_frame(const Args &a, bool &eof) {
   f.pixels.resize(payload_len); read_exact(f.pixels.data(), payload_len);
   if (f.epoch.find('\0') != std::string::npos || !std::all_of(f.epoch.begin(),f.epoch.end(),[](unsigned char c){return c>=0x21&&c<=0x7e;})) fail("invalid epoch");
   return f;
+}
+
+InputFrame read_frame(const Args &a, bool &eof) {
+  std::array<uint8_t,46> h{};
+  if (!read_exact(h.data(),h.size(),true)) { eof=true; return {}; }
+  eof=false;
+  return parse_frame_header(a,h);
+}
+
+InputCommand read_command(const Args &a, bool &eof) {
+  uint8_t magic[4]{};
+  if (!read_exact(magic,sizeof(magic),true)) { eof=true; return {}; }
+  eof=false;
+  if (memcmp(magic,"CMRI",4)==0) {
+    std::array<uint8_t,46> header{}; memcpy(header.data(),magic,4);
+    read_exact(header.data()+4,header.size()-4);
+    InputCommand command; command.kind=InputCommand::Kind::kFrame;
+    command.frame=parse_frame_header(a,header); return command;
+  }
+  if (memcmp(magic,"CMRC",4)==0) {
+    std::array<uint8_t,20> record{}; memcpy(record.data(),magic,4);
+    read_exact(record.data()+4,record.size()-4);
+    if(record[4]!=1 || record[5]!=1 || record[6]!=0 || record[7]!=0)
+      fail("invalid native control record");
+    BitrateControl control{be64(&record[8]),be32(&record[16])};
+    if(!control.request_id || control.bitrate<96000 || control.bitrate>20000000)
+      fail("native bitrate control is outside its bound");
+    InputCommand command; command.kind=InputCommand::Kind::kSetBitrate;
+    command.control=control; return command;
+  }
+  fail("unknown native input record magic");
 }
 
 Buffer make_buffer(size_t size) {
@@ -251,6 +286,7 @@ struct Device {
   size_t in_bytes = 0, out_bytes = 0, cap_bytes = 0;
   std::vector<Buffer> inputs, outputs;
   bool streaming = false;
+  uint32_t bitrate = 0;
   std::chrono::milliseconds capture_timeout{3000};
   ~Device() { if (streaming) stop(); if (fd >= 0) close(fd); }
   void check_driver() {
@@ -315,6 +351,7 @@ struct Device {
       v4l2_control actual{}; actual.id = expected.id;
       if (!ioctl_retry(fd, VIDIOC_G_CTRL, &actual) || actual.value != expected.value) fail("driver did not retain baseline/CAVLC controls");
     }
+    bitrate=a.bitrate;
     v4l2_control actual_header{}; actual_header.id=header.id;
     if (!ioctl_retry(fd,VIDIOC_G_CTRL,&actual_header) || actual_header.value!=header.value) fail("driver did not retain separate codec configuration mode");
     allocate(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, in_bytes, inputs, 1);
@@ -360,6 +397,26 @@ struct Device {
   void request_keyframe() {
     v4l2_control key{}; key.id=V4L2_CID_MPEG_VIDC_VIDEO_REQUEST_IFRAME; key.value=1;
     if (!ioctl_retry(fd,VIDIOC_S_CTRL,&key)) fail("hardware I-frame request control unsupported");
+  }
+  bool set_bitrate(uint32_t requested, uint32_t &actual) {
+    if(requested<96000 || requested>20000000 || !bitrate) fail("native bitrate control is outside its bound");
+    v4l2_control target{}; target.id=V4L2_CID_MPEG_VIDEO_BITRATE; target.value=int32_t(requested);
+    const bool set_ok=ioctl_retry(fd,VIDIOC_S_CTRL,&target);
+    v4l2_control readback{}; readback.id=V4L2_CID_MPEG_VIDEO_BITRATE;
+    const bool read_ok=ioctl_retry(fd,VIDIOC_G_CTRL,&readback);
+    if(set_ok && read_ok && readback.value==int32_t(requested)) {
+      bitrate=requested; actual=requested; return true;
+    }
+    // Even a failed S_CTRL may have partially changed hardware. Restore the
+    // last exact-readback rate and prove it before acknowledging rejection.
+    v4l2_control restore{}; restore.id=V4L2_CID_MPEG_VIDEO_BITRATE;
+    restore.value=int32_t(bitrate);
+    const bool restored=ioctl_retry(fd,VIDIOC_S_CTRL,&restore);
+    v4l2_control verify{}; verify.id=V4L2_CID_MPEG_VIDEO_BITRATE;
+    if(!restored || !ioctl_retry(fd,VIDIOC_G_CTRL,&verify) || verify.value!=int32_t(bitrate))
+      fail("bitrate update failed and prior rate restoration could not be verified");
+    actual=bitrate;
+    return false;
   }
 };
 
@@ -585,6 +642,17 @@ void emit(OutKind kind, const InputFrame &f, uint32_t width, uint32_t height,
   write_all(STDOUT_FILENO,length.data(),length.size()); write_all(STDOUT_FILENO,out.data(),out.size());
 }
 
+void emit_bitrate_ack(const BitrateControl &request, bool accepted, uint32_t actual) {
+  std::vector<uint8_t> out; out.reserve(24);
+  out.insert(out.end(),{'C','M','R','A'}); out.push_back(1); out.push_back(accepted?1:0);
+  out.push_back(0); out.push_back(0); put64(out,request.request_id);
+  put32(out,request.bitrate); put32(out,actual);
+  std::array<uint8_t,4> length{}; uint32_t n=uint32_t(out.size());
+  length[0]=n>>24; length[1]=n>>16; length[2]=n>>8; length[3]=n;
+  write_all(STDOUT_FILENO,length.data(),length.size());
+  write_all(STDOUT_FILENO,out.data(),out.size());
+}
+
 bool capture_one(Device &d, const Args &a, Buffer &in, uint32_t in_index,
                  const InputFrame &f, OutputValidator &validator) {
   if (force_idr) {
@@ -673,7 +741,14 @@ bool capture_one(Device &d, const Args &a, Buffer &in, uint32_t in_index,
   uint64_t last_sequence=0,last_capture=0;
   while(true) {
     if (stop_requested) break;
-    InputFrame f=read_frame(a,eof); if(eof) break;
+    InputCommand command=read_command(a,eof); if(eof) break;
+    if(command.kind==InputCommand::Kind::kSetBitrate) {
+      uint32_t actual=0;
+      bool accepted=d.set_bitrate(command.control.bitrate,actual);
+      emit_bitrate_ack(command.control,accepted,actual);
+      continue;
+    }
+    InputFrame f=std::move(command.frame);
     if (source_epoch.empty()) source_epoch=f.epoch;
     if (f.epoch!=source_epoch || (last_sequence && f.sequence<=last_sequence) ||
         (last_capture && f.captured_ns<=last_capture)) fail("source epoch/sequence/timestamp discontinuity requires encoder restart");

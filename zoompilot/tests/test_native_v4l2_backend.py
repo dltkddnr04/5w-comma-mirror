@@ -13,7 +13,8 @@ from zoompilot.feed_dispatcher import FeedDispatcher, _parse_args, secondary_siz
 from zoompilot.h264_profile import matches_negotiated_profile
 from zoompilot.native_v4l2_backend import (
     NativeEncodedOutput, NativeV4L2Error, NativeV4L2Session, PRODUCT_DEVICE, _INPUT_HEADER, _OUTPUT_HEADER,
-    _InputFrame, _decode_output, _encode_input, target_bitrate_bps,
+    _CONTROL_ACK, _CONTROL_REQUEST, _BitrateAck, _InputFrame, _decode_output,
+    _encode_bitrate_request, _encode_input, _sps_profile_level, target_bitrate_bps,
     validate_helper_runtime, MIN_BITRATE_BPS, MAX_BITRATE_BPS,
 )
 
@@ -122,6 +123,130 @@ class NativeProtocolTests(TestCase):
                          ("idr", 7, 1234567000, "fixture-epoch"))
         p = _decode_output(io.BytesIO(cmro(2, payload=PFRAME)), (320, 240))
         self.assertEqual(p.kind, "p")
+        self.assertEqual(_sps_profile_level(config.config), (0x42, 0xE0, 0x1F))
+
+    def test_cmra_ack_is_bounded_and_request_framing_is_fixed(self):
+        request = _encode_bitrate_request(9, 450_000)
+        self.assertEqual(len(request), _CONTROL_REQUEST.size)
+        self.assertEqual(_CONTROL_REQUEST.unpack(request), (b"CMRC", 1, 1, 0, 9, 450_000))
+        body = _CONTROL_ACK.pack(b"CMRA", 1, 1, 0, 9, 450_000, 450_000)
+        ack = _decode_output(io.BytesIO(len(body).to_bytes(4, "big") + body), (320, 240))
+        self.assertEqual(ack, _BitrateAck(9, True, 450_000, 450_000))
+        malformed = _CONTROL_ACK.pack(b"CMRA", 1, 1, 0, 9, 450_000, MAX_BITRATE_BPS + 1)
+        with self.assertRaisesRegex(NativeV4L2Error, "malformed"):
+            _decode_output(io.BytesIO(len(malformed).to_bytes(4, "big") + malformed), (320, 240))
+        for value in (95_999, 20_000_001):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                _encode_bitrate_request(1, value)
+
+    def test_active_bitrate_update_round_trip_and_rejection_preserve_previous_rate(self):
+        class PipeReader:
+            def __init__(self):
+                self.condition = threading.Condition()
+                self.data = bytearray()
+                self.closed = False
+
+            def feed(self, data):
+                with self.condition:
+                    self.data.extend(data)
+                    self.condition.notify_all()
+
+            def read(self, size):
+                with self.condition:
+                    self.condition.wait_for(lambda: self.data or self.closed, timeout=1.0)
+                    if not self.data:
+                        return b""
+                    result = bytes(self.data[:size])
+                    del self.data[:size]
+                    return result
+
+            def close(self):
+                with self.condition:
+                    self.closed = True
+                    self.condition.notify_all()
+
+        class FakeProcess:
+            pid = 77
+
+            def __init__(self, mode="normal"):
+                self.returncode = None
+                self.stdout = PipeReader()
+                self.stdin = self
+                self.request_ids = []
+                self.mode = mode
+
+            def poll(self):
+                return self.returncode
+
+            def write(self, data):
+                raw = bytes(data)
+                magic = raw[:4]
+                if magic == b"CMRC":
+                    fields = _CONTROL_REQUEST.unpack(raw)
+                    _, version, op, reserved, request_id, requested = fields
+                    self.request_ids.append(request_id)
+                    if self.mode == "timeout":
+                        return len(raw)
+                    accepted = requested != 600_000
+                    actual = requested if accepted else session.bitrate_bps
+                    if self.mode == "wrong-id":
+                        request_id += 1
+                    body = _CONTROL_ACK.pack(b"CMRA", version, int(accepted), reserved,
+                                             request_id, requested, actual)
+                    self.stdout.feed(len(body).to_bytes(4, "big") + body)
+                return len(raw)
+
+            def terminate(self):
+                self.returncode = 0
+                self.stdout.close()
+
+            def close(self):
+                self.terminate()
+
+            def kill(self):
+                self.terminate()
+
+            def wait(self, timeout=None):
+                return self.returncode or 0
+
+        process = FakeProcess()
+        session = self._session(process)
+        process.stdout.feed(cmro(0, config=CONFIG))
+        session._expected[7] = (1234567000, "fixture-epoch")
+        session._threads = [threading.Thread(target=session._write_loop, daemon=True),
+                            threading.Thread(target=session._read_loop, daemon=True)]
+        for worker in session._threads:
+            worker.start()
+        self.assertEqual(session.set_bitrate(500_000), 500_000)
+        self.assertEqual(session.bitrate_bps, 500_000)
+        self.assertEqual(session.output_profile_level, (0x42, 0xE0, 0x1F))
+        with self.assertRaisesRegex(NativeV4L2Error, "prior rate restored"):
+            session.set_bitrate(600_000)
+        self.assertEqual(session.bitrate_bps, 500_000)
+        self.assertEqual(process.request_ids, [1, 2])
+        session.close()
+        self.assertTrue(session._reaped.wait(1.5))
+
+        for mode in ("wrong-id", "timeout"):
+            with self.subTest(mode=mode):
+                process = FakeProcess(mode)
+                failed = self._session(process)
+                failed._threads = [threading.Thread(target=failed._write_loop, daemon=True),
+                                   threading.Thread(target=failed._read_loop, daemon=True)]
+                for worker in failed._threads:
+                    worker.start()
+                with self.assertRaisesRegex(NativeV4L2Error, "mismatch|unsolicited|timed out"):
+                    failed.set_bitrate(500_000, timeout=0.1)
+                self.assertIsNotNone(failed._failure)
+                self.assertIsNone(failed._pending_bitrate)
+                self.assertEqual(failed.bitrate_bps, target_bitrate_bps(320, 240, PRIMARY.fps))
+                failed.close()
+                self.assertTrue(failed._reaped.wait(1.5))
+
+    def test_sps_profile_level_is_taken_from_annex_b_and_rejects_missing_sps(self):
+        self.assertEqual(_sps_profile_level(CONFIG), (0x42, 0xE0, 0x1F))
+        with self.assertRaisesRegex(NativeV4L2Error, "unavailable"):
+            _sps_profile_level(PPS)
 
     def test_cmro_rejects_wrong_profile_dimensions_and_framing(self):
         high = b"\x00\x00\x00\x01\x67\x64\x00\x1f\x01" + PPS

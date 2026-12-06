@@ -45,11 +45,44 @@ _INPUT_HEADER = struct.Struct("!4sBBBBIIIIQQHI")
 # CMRO v1 output record: 32-bit big-endian record length followed by magic,
 # version, kind, two reserved bytes, dimensions, source sequence/PTS and sizes.
 _OUTPUT_HEADER = struct.Struct("!4sBBBBIIQQHII")
+# CMRC v1 is a fixed-size runtime SET_BITRATE command written on the same
+# stdin stream as CMRI. The single writer thread serializes complete records.
+_CONTROL_REQUEST = struct.Struct("!4sBBHQI")
+# CMRA v1 is length-prefixed like CMRO: status, request id, requested rate,
+# and exact driver readback. A rejected update reports the verified old rate.
+_CONTROL_ACK = struct.Struct("!4sBBHQII")
 _FORMAT = {"rgba": 1, "nv12": 2}
 # The CMRI v1 wire assigns primary=0 and secondary=1; this is independent of
 # the 1-based feed format tag (RGBA=1 / NV12=2).
 _PROFILE = {PRIMARY: 0, SECONDARY: 1}
 _KIND = {0: "config", 1: "idr", 2: "p"}
+_CONTROL_TIMEOUT_SECONDS = 3.75
+
+
+@dataclass(frozen=True)
+class _BitrateAck:
+    request_id: int
+    accepted: bool
+    requested_bps: int
+    actual_bps: int
+
+
+def _encode_bitrate_request(request_id: int, bitrate_bps: int) -> bytes:
+    if not 1 <= request_id <= 0xFFFFFFFFFFFFFFFF:
+        raise ValueError("native bitrate request id is invalid")
+    if not isinstance(bitrate_bps, int) or not MIN_BITRATE_BPS <= bitrate_bps <= MAX_BITRATE_BPS:
+        raise ValueError("native bitrate is outside 96 kbps..20 Mbps")
+    return _CONTROL_REQUEST.pack(b"CMRC", 1, 1, 0, request_id, bitrate_bps)
+
+
+def _sps_profile_level(config: bytes) -> tuple[int, int, int]:
+    sps = next((nal for kind, nal in _annex_b_units(config) if kind == 7), None)
+    if sps is None:
+        raise NativeV4L2Error("native SPS profile/level is unavailable")
+    prefix = 4 if sps.startswith(b"\x00\x00\x00\x01") else 3
+    if len(sps) < prefix + 4:
+        raise NativeV4L2Error("native SPS profile/level is unavailable")
+    return sps[prefix + 1], sps[prefix + 2], sps[prefix + 3]
 
 
 def target_bitrate_bps(width: int, height: int, fps: int) -> int:
@@ -148,6 +181,14 @@ def _encode_input(frame: _InputFrame, profile) -> bytes:
 
 def _decode_output(stream, expected_size: tuple[int, int], completion_clock=None):
     record_size = int.from_bytes(_read_exact(stream, 4), "big")
+    if record_size == _CONTROL_ACK.size:
+        record = _CONTROL_ACK.unpack(_read_exact(stream, record_size))
+        magic, version, status, reserved, request_id, requested, actual = record
+        if (magic != b"CMRA" or version != 1 or status not in (0, 1) or reserved
+                or not request_id or not MIN_BITRATE_BPS <= requested <= MAX_BITRATE_BPS
+                or not MIN_BITRATE_BPS <= actual <= MAX_BITRATE_BPS):
+            raise NativeV4L2Error("native bitrate acknowledgement is malformed")
+        return _BitrateAck(request_id, status == 1, requested, actual)
     if not _OUTPUT_HEADER.size <= record_size <= MAX_RECORD_BYTES:
         raise NativeV4L2Error("native helper output record size is invalid")
     record = _read_exact(stream, record_size)
@@ -262,6 +303,11 @@ class NativeV4L2Session:
         self._process = None
         self._input: queue.Queue[_InputFrame] = queue.Queue(maxsize=1)
         self._input_lock = threading.Lock()
+        self._control: queue.Queue[bytes] = queue.Queue(maxsize=1)
+        self._control_lock = threading.Lock()
+        self._pending_bitrate: tuple[int, int, queue.Queue[_BitrateAck]] | None = None
+        self._next_control_id = 1
+        self.output_profile_level: tuple[int, int, int] | None = None
         self._output: queue.Queue[NativeEncodedOutput] = queue.Queue(maxsize=1)
         self._output_lock = threading.Lock()
         self._expected: dict[int, tuple[int, str]] = {}
@@ -409,6 +455,72 @@ class NativeV4L2Session:
             self._fail("native encoder keyframe request failed")
             raise NativeV4L2Error("native encoder keyframe request failed") from exc
 
+    def set_bitrate(self, bitrate_bps: int, *, timeout: float = _CONTROL_TIMEOUT_SECONDS) -> int:
+        """Change only this helper's hardware rate, requiring exact readback.
+
+        Exactly one bounded control may be pending. It shares the existing
+        writer with CMRI, so no control bytes can splice into a frame record.
+        A timeout or malformed/mismatched acknowledgement retires this feed.
+        """
+        if (not isinstance(bitrate_bps, int)
+                or not MIN_BITRATE_BPS <= bitrate_bps <= MAX_BITRATE_BPS):
+            raise ValueError("native bitrate is outside 96 kbps..20 Mbps")
+        if not isinstance(timeout, (int, float)) or not 0.05 <= timeout <= 5.0:
+            raise ValueError("native bitrate control timeout is outside its bound")
+        process = self._process
+        if (not self._started or self._closed or self._failure or process is None
+                or process.poll() is not None):
+            raise NativeV4L2Error("native encoder is not active for bitrate control")
+        with self._control_lock:
+            if self._pending_bitrate is not None:
+                raise NativeV4L2Error("a native bitrate control is already pending")
+            request_id = self._next_control_id
+            self._next_control_id += 1
+            response: queue.Queue[_BitrateAck] = queue.Queue(maxsize=1)
+            request = _encode_bitrate_request(request_id, bitrate_bps)
+            self._pending_bitrate = (request_id, bitrate_bps, response)
+            try:
+                self._control.put_nowait(request)
+            except queue.Full:
+                self._pending_bitrate = None
+                raise NativeV4L2Error("native bitrate control queue is full")
+        deadline = time.monotonic() + float(timeout)
+        while True:
+            try:
+                ack = response.get(timeout=min(0.05, max(0.0, deadline - time.monotonic())))
+                break
+            except queue.Empty as exc:
+                if self._failure:
+                    raise NativeV4L2Error(self._failure) from exc
+                if time.monotonic() >= deadline:
+                    with self._control_lock:
+                        if self._pending_bitrate is not None and self._pending_bitrate[0] == request_id:
+                            self._pending_bitrate = None
+                    self._fail("native bitrate acknowledgement timed out")
+                    raise NativeV4L2Error("native bitrate acknowledgement timed out") from exc
+        with self._control_lock:
+            pending = self._pending_bitrate
+            pending_mismatch = pending is None or pending[0] != request_id
+            if not pending_mismatch:
+                self._pending_bitrate = None
+        if pending_mismatch:
+            self._fail("native bitrate acknowledgement did not match request")
+            raise NativeV4L2Error("native bitrate acknowledgement did not match request")
+        old_rate = self.bitrate_bps
+        if ack.request_id != request_id or ack.requested_bps != bitrate_bps:
+            self._fail("native bitrate acknowledgement did not match request")
+            raise NativeV4L2Error("native bitrate acknowledgement did not match request")
+        if ack.accepted:
+            if ack.actual_bps != bitrate_bps:
+                self._fail("native bitrate readback differs from requested rate")
+                raise NativeV4L2Error("native bitrate readback differs from requested rate")
+            self.bitrate_bps = bitrate_bps
+            return self.bitrate_bps
+        if ack.actual_bps != old_rate:
+            self._fail("native bitrate rejection did not restore prior rate")
+            raise NativeV4L2Error("native bitrate rejection did not restore prior rate")
+        raise NativeV4L2Error("native bitrate update rejected; prior rate restored")
+
     def _queue_video_event(self, event: NativeEncodedOutput) -> bool:
         """Queue one AU under the same recovery gate used by downstream PLI."""
         with self._output_lock:
@@ -429,12 +541,22 @@ class NativeV4L2Session:
         try:
             while not self._stop.is_set():
                 event = _decode_output(process.stdout, self.output_size, self._completion_clock)
+                if isinstance(event, _BitrateAck):
+                    with self._control_lock:
+                        pending = self._pending_bitrate
+                        if (pending is None or pending[0] != event.request_id
+                                or pending[1] != event.requested_bps):
+                            raise NativeV4L2Error("unsolicited native bitrate acknowledgement")
+                        pending[2].put_nowait(event)
+                    continue
                 if event.kind == "config":
+                    profile_level = _sps_profile_level(event.config)
                     with self._expected_lock:
                         expected = self._expected.get(event.sequence)
                         if expected != (event.captured_at_ns, event.epoch):
                             raise NativeV4L2Error("native codec config did not match a submitted frame")
                         self._config = event.config
+                        self.output_profile_level = profile_level
                     with self._output_lock:
                         while True:
                             try:
@@ -453,7 +575,7 @@ class NativeV4L2Session:
                     # A P frame after a lost decoder chain is never delivered.
                     continue
                 self._last_output_at = time.monotonic()
-        except (EOFError, OSError, NativeV4L2Error, ValueError) as exc:
+        except (EOFError, OSError, FFmpegBackendError, ValueError) as exc:
             if not self._stop.is_set():
                 self._fail(str(exc)[:120] or "native encoder output failed")
 
@@ -462,12 +584,19 @@ class NativeV4L2Session:
         try:
             while not self._stop.is_set():
                 try:
-                    with self._input_lock:
-                        frame = self._input.get_nowait()
+                    control = self._control.get_nowait()
                 except queue.Empty:
-                    self._stop.wait(0.05)
-                    continue
-                record = _encode_input(frame, self.profile)
+                    control = None
+                if control is not None:
+                    record = control
+                else:
+                    try:
+                        with self._input_lock:
+                            frame = self._input.get_nowait()
+                    except queue.Empty:
+                        self._stop.wait(0.02)
+                        continue
+                    record = _encode_input(frame, self.profile)
                 if len(record) > MAX_RECORD_BYTES:
                     raise NativeV4L2Error("native helper input record exceeds bound")
                 view = memoryview(record)
@@ -492,6 +621,8 @@ class NativeV4L2Session:
             if self._failure is not None or self._closed:
                 return
             self._failure = message[:160]
+        with self._control_lock:
+            self._pending_bitrate = None
         with self._output_lock:
             self._decoder_ready = False
             while True:
@@ -512,6 +643,10 @@ class NativeV4L2Session:
             if self._closed:
                 return
             self._closed = True
+            with self._control_lock:
+                if self._pending_bitrate is not None:
+                    self._pending_bitrate = None
+                    self._failure = self._failure or "native encoder closed during bitrate update"
         self._stop.set()
         with self._input_lock:
             while True:

@@ -184,6 +184,60 @@ func TestBrokerRejectsEncoderProfileThatWasNotNegotiated(t *testing.T) {
 	}
 }
 
+func TestH264ConfigMustMatchNegotiatedAnswerProfileLevel(t *testing.T) {
+	answer := "v=0\r\n" +
+		"o=- 1 1 IN IP4 127.0.0.1\r\n" +
+		"s=-\r\n" +
+		"t=0 0\r\n" +
+		"m=video 9 UDP/TLS/RTP/SAVPF 102\r\n" +
+		"c=IN IP4 0.0.0.0\r\n" +
+		"a=mid:0\r\n" +
+		"a=sendonly\r\n" +
+		"a=rtpmap:102 H264/90000\r\n" +
+		"a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n"
+	config := testIDR().Config
+	if err := validateH264ConfigForAnswer(config, answer); err != nil {
+		t.Fatalf("matching constrained-baseline level-3.1 config rejected: %v", err)
+	}
+	secondVideo := "m=video 9 UDP/TLS/RTP/SAVPF 103\r\n" +
+		"c=IN IP4 0.0.0.0\r\n" +
+		"a=mid:1\r\n" +
+		"a=sendonly\r\n" +
+		"a=rtpmap:103 H264/90000\r\n" +
+		"a=fmtp:103 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n"
+	if err := validateH264ConfigForAnswer(config, answer+secondVideo); err != nil {
+		t.Fatalf("matching config rejected for a second video m-line: %v", err)
+	}
+	if err := validateNegotiatedH264SDP(answer + strings.Replace(secondVideo, "42e01f", "42e029", 1)); err == nil {
+		t.Fatal("one incompatible video m-line was accepted")
+	}
+
+	for name, changed := range map[string]string{
+		"profile":        strings.Replace(answer, "profile-level-id=42e01f", "profile-level-id=64001f", 1),
+		"level":          strings.Replace(answer, "profile-level-id=42e01f", "profile-level-id=42e029", 1),
+		"packetization":  strings.Replace(answer, "packetization-mode=1", "packetization-mode=0", 1),
+		"rejected mline": strings.Replace(answer, "m=video 9", "m=video 0", 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := validateNegotiatedH264SDP(changed); err == nil {
+				t.Fatal("incompatible negotiated H.264 SDP accepted")
+			}
+		})
+	}
+
+	for name, badConfig := range map[string][]byte{
+		"High profile":              annexB([]byte{0x67, 0x64, 0x00, 0x1f}, []byte{0x68, 0xce}),
+		"wrong level":               annexB([]byte{0x67, 0x42, 0xe0, 0x29}, []byte{0x68, 0xce}),
+		"wrong profile constraints": annexB([]byte{0x67, 0x42, 0xa0, 0x1f}, []byte{0x68, 0xce}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := validateH264ConfigForAnswer(badConfig, answer); err == nil {
+				t.Fatal("SPS not matching the negotiated profile-level-id accepted")
+			}
+		})
+	}
+}
+
 func TestKeyframeRequestsAreCoalescedBoundedAndPublicOnly(t *testing.T) {
 	server := NewServer(NewBroker())
 	server.requestKeyframe("wide", Primary)
@@ -458,6 +512,9 @@ func TestOfferAnswerFourCanonicalTracksAndDriverRevocation(t *testing.T) {
 	var answer answerResponse
 	if err = json.NewDecoder(resp.Body).Decode(&answer); err != nil {
 		t.Fatal(err)
+	}
+	if err = validateH264ConfigForAnswer(testIDR().Config, answer.Answer.SDP); err != nil {
+		t.Fatalf("actual Pion answer does not match emitted constrained-baseline SPS/PPS: %v", err)
 	}
 	sections := videoAnswerSectionsByMID(answer.Answer.SDP)
 	transceivers := client.GetTransceivers()

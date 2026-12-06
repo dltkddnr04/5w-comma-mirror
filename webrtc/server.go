@@ -804,7 +804,7 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "source unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		track, e := newVideoRTPTrack(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: videoRTPClock, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"}, f.ID)
+		track, e := newVideoRTPTrack(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: videoRTPClock, SDPFmtpLine: negotiatedH264SDPFmtpLine()}, f.ID)
 		if e != nil {
 			sub.Close()
 			cleanupPrepared()
@@ -866,6 +866,11 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "non-host ICE candidate rejected", http.StatusInternalServerError)
 		return
 	}
+	if err = validateNegotiatedH264SDP(local.SDP); err != nil {
+		session.Close()
+		http.Error(w, "negotiated H.264 format is incompatible with the sender", http.StatusInternalServerError)
+		return
+	}
 	register := func() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -921,7 +926,7 @@ func (s *Server) newPeerConnectionFor(peer netip.Addr) (*webrtc.PeerConnection, 
 		RTPCodecCapability: webrtc.RTPCodecCapability{
 			MimeType:     webrtc.MimeTypeH264,
 			ClockRate:    90000,
-			SDPFmtpLine:  "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+			SDPFmtpLine:  negotiatedH264SDPFmtpLine(),
 			RTCPFeedback: []webrtc.RTCPFeedback{{Type: "nack"}, {Type: "nack", Parameter: "pli"}},
 		},
 		PayloadType: 102,
