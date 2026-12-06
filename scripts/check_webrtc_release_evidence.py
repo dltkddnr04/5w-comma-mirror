@@ -10,6 +10,7 @@ import zipfile
 from scripts.android_native import MACHINES, native_api, unique_read
 from scripts.stage_webrtc_jni_evidence import GATE_FILES, capture, sha256
 from scripts.verify_webrtc_release_apk import ACTIVITY, PACKAGE, assert_badging, assert_signer, release_version
+from launcher.package import validate_mod_manifest
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,10 +26,19 @@ CASES = {
 }
 
 
-def read_json(path):
-    if path.is_symlink() or not path.is_file() or path.stat().st_size > 1024 * 1024:
+def read_evidence_bytes(path):
+    limit = 1024 * 1024
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > limit:
         raise ValueError(f"Missing or oversized evidence file: {path.name}")
-    value = json.loads(path.read_text(encoding="utf-8"))
+    with path.open("rb") as source:
+        data = source.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"Missing or oversized evidence file: {path.name}")
+    return data
+
+
+def read_json(path):
+    value = json.loads(read_evidence_bytes(path))
     if not isinstance(value, dict):
         raise ValueError(f"Evidence file must be an object: {path.name}")
     return value
@@ -88,7 +98,7 @@ def check(args):
         if native_api(unique_read(archive, entry, 64 * 1024 * 1024), args.abi) != 19:
             raise ValueError("Product native library must declare API 19")
         unique_read(archive, "classes.dex", 32 * 1024 * 1024)
-    launcher = read_json(args.launcher)
+    launcher = validate_mod_manifest(read_evidence_bytes(args.launcher))
     provides = launcher.get("provides")
     tiles = provides.get("launcher") if isinstance(provides, dict) else None
     if (launcher.get("id") != "comma-mirror" or not isinstance(tiles, list) or len(tiles) != 1

@@ -15,10 +15,14 @@ class LauncherModTest(unittest.TestCase):
 
     def test_manifest_is_a_launcher_only_mod_with_strict_schema(self):
         self.assertEqual(self.mod["id"], "comma-mirror")
-        self.assertEqual(self.mod["version"], "0.1.1")
+        self.assertEqual(self.mod["version"], "0.1.2")
         self.assertEqual(self.mod["hmgapi"], ">=1.1.0")
+        self.assertEqual(self.mod["system"], {
+            "product": ["NEEV.KOR."],
+            "firmware": ["260902"],
+        })
         self.assertEqual(set(self.mod), {
-            "id", "name", "version", "hmgapi", "description", "provides",
+            "id", "name", "version", "hmgapi", "description", "system", "provides",
         })
         self.assertEqual(set(self.mod["provides"]), {"launcher"})
         self.assertEqual(self.mod["provides"]["launcher"], [{

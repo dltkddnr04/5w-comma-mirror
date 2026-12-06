@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 import unittest
 
@@ -48,6 +49,21 @@ class NemesisPackagingWorkflowTests(unittest.TestCase):
         self.assertNotIn("build_preview_apk.sh", candidate)
         signed = (ROOT / ".github/workflows/webrtc-signed-candidate.yml").read_text(encoding="utf-8")
         self.assertIn("scripts/sign_webrtc_release.sh", signed)
+
+    def test_protected_candidate_artifact_does_not_claim_an_hmg_launcher_module(self):
+        signed = (ROOT / ".github/workflows/webrtc-signed-candidate.yml").read_text(encoding="utf-8")
+        marker = "name: webrtc-signed-parked-test-api19-${{ inputs.abi }}"
+        self.assertEqual(signed.count(marker), 1)
+        upload = signed[signed.index(marker):]
+        uploaded_paths = re.findall(
+            r"comma-signed-parked-test/([A-Za-z0-9._-]+)", upload
+        )
+        self.assertEqual(set(uploaded_paths), {
+            "CommaMirror.apk", "comma.mirror.zip", "comma.mirror-usb.zip", "SHA256SUMS",
+        })
+        self.assertNotIn("hmgapi-", upload)
+        assembly = (ROOT / "docs/webrtc-prerelease-assembly.md").read_text(encoding="utf-8")
+        self.assertIn("hmgapi_launcher.status=not-included", assembly)
 
 
 if __name__ == "__main__":

@@ -20,6 +20,11 @@ The checked Android component remains
 - The [HMG-API 1.1.0 Korean Ioniq 5 map](https://github.com/Open-HMG/HMG-API/blob/03e6f251f9abb61b140ee46b4a29876ebd1de541/maps/hyundai/neev/kor/260902/car.json)
   explicitly maps `NEEV.KOR.` firmware `260902` and the launcher, but says
   `mapped`, not vehicle-verified. Other firmware is not implied supported.
+  The mod's `system` filter uses the pinned [HMG-API product-prefix and
+  firmware matching rules](https://github.com/Open-HMG/HMG-API/blob/03e6f251f9abb61b140ee46b4a29876ebd1de541/core/runtime/java/hmgapi/engine/SystemCheck.java)
+  and is limited to that exact product prefix and firmware, so HMG-API does not
+  offer this tile on other systems. The map entry does not prove that this
+  exact module has been applied on a head unit.
   These findings explain why APK-only installation cannot add the tile, and
   why the 1.0.2 baseline is insufficient; they do not prove what is installed on
   a particular vehicle. Do not bypass car checks or recommend an HMG-API or
@@ -58,7 +63,8 @@ OUT="$PWD/out/hmgapi-launcher-work" \
 # Use the UUID from the established author identity (not a new key).
 python3 launcher/package.py \
   --sdk-archive "$HMGAPI_SDK_ZIP" \
-  --signed-mod out/hmgapi-launcher-work/packages/comma-mirror-0.1.1.zip \
+  --signed-mod out/hmgapi-launcher-work/packages/comma-mirror-0.1.2.zip \
+  --signed-mod-sha256 "$HMGAPI_SIGNED_MOD_SHA256" \
   --author-uuid "$HMGAPI_AUTHOR_UUID" \
   --out out/hmgapi-launcher-release
 ```
@@ -74,14 +80,20 @@ A separate signed launcher artifact has not yet been produced or tested on a
 head unit by this change.
 
 The APK release packager can include these three verified HMG-API ZIPs in the
-same output directory when given the already signed mod, the pinned SDK ZIP,
-and the existing author's public UUID. This never signs the mod. The same
+same output directory when given the already signed mod, its externally
+approved SHA-256, the pinned SDK ZIP, and the existing author's public UUID.
+This never signs the mod. The same
 options can be passed to `scripts/sign_webrtc_release.sh` through its child
 packager using `COMMA_MIRROR_SIGNED_HMGAPI_MOD`,
-`COMMA_MIRROR_HMGAPI_SDK_ARCHIVE`, and `COMMA_MIRROR_HMGAPI_AUTHOR_UUID`.
-All three must be present; otherwise packaging fails before creating its
-output directory when launcher packaging is requested. If all three are
-omitted, the APK/NEMESIS output remains APK-only and does not provide an
-HMG-API launcher tile. A tile still requires a
+`COMMA_MIRROR_HMGAPI_SDK_ARCHIVE`, `COMMA_MIRROR_HMGAPI_AUTHOR_UUID`, and
+`COMMA_MIRROR_SIGNED_HMGAPI_MOD_SHA256`. The source module digest is external
+to the module and is required whenever the module path is supplied.
+The current protected GitHub parked-test workflow does not provide those HMG
+inputs and uploads only the APK, Manager, USB and checksum files. It therefore
+does not distribute the OEM launcher module. The offline prerelease proposal
+records `hmgapi_launcher.status=not-included`; it does not claim that the
+viewer packages add a tile. All four inputs must be present for the local
+packager to add the HMG archives; partial input fails. With all four omitted,
+output remains the viewer APK/Manager/USB set without HMG attachments. A tile still requires a
 head unit with the supported HMG-API hook/map, and the `NEEV.KOR.260902` map
 has not been vehicle-verified by this project.

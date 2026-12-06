@@ -1,9 +1,13 @@
 {
   "id": "comma-mirror",
   "name": "Comma Mirror",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "hmgapi": ">=1.1.0",
   "description": "Adds the installed 5W Comma Mirror viewer to the app launcher.",
+  "system": {
+    "product": ["NEEV.KOR."],
+    "firmware": ["260902"]
+  },
   "provides": {
     "launcher": [
       {

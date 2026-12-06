@@ -1,5 +1,6 @@
 import io
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -115,6 +116,24 @@ class ProductPackagePreflightTests(unittest.TestCase):
             root = Path(directory)
             values = self._fixture(root)
             self._run(root, self._args(values))
+
+    def test_launcher_preflight_rejects_unscoped_or_other_firmware_targets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            launcher = root / "mod.json"
+            original = (ROOT / "launcher/comma-mirror/mod.json").read_bytes()
+            launcher.write_bytes(original)
+            for icon in ("icon.png", "icon_night.png"):
+                shutil.copyfile(ROOT / "launcher/comma-mirror" / icon, root / icon)
+            preflight.check_launcher(launcher)
+            launcher.write_bytes(original.replace(b'"NEEV.KOR."', b'"NEEV."'))
+            with self.assertRaisesRegex(ValueError, "target must be exactly"):
+                preflight.check_launcher(launcher)
+            launcher.write_bytes(original.replace(b'"260902"', b'">=260902"'))
+            with self.assertRaisesRegex(ValueError, "target must be exactly"):
+                preflight.check_launcher(launcher)
+            launcher.write_bytes(original)
+            preflight.check_launcher(launcher)
 
     def test_rejects_diagnostic_unsigned_wrong_signer_and_non_upgrade(self):
         with tempfile.TemporaryDirectory() as directory:

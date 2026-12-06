@@ -33,7 +33,8 @@ PACKAGE_FILES = {"NEMESIS.data", "mod/id", "mod/package.zip", "bin/open.sh",
                  "scripts/preinstall.sh", "scripts/postinstall.sh", "scripts/preuninstall.sh"}
 VIEWER_PACKAGE = "io.github.dltkddnr04.commamirror"
 VIEWER_ACTIVITY = "com.nemesis.viewer.MainActivity"
-MOD_KEYS = {"id", "name", "version", "hmgapi", "description", "provides"}
+TARGET_SYSTEM = {"product": ["NEEV.KOR."], "firmware": ["260902"]}
+MOD_KEYS = {"id", "name", "version", "hmgapi", "description", "system", "provides"}
 
 
 def validate_mod_manifest(blob):
@@ -48,6 +49,8 @@ def validate_mod_manifest(blob):
             or not isinstance(mod.get("version"), str)
             or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", mod["version"])):
         raise ValueError("Unsupported HMG-API compatibility or mod version")
+    if mod.get("system") != TARGET_SYSTEM:
+        raise ValueError("HMG-API launcher target must be exactly NEEV.KOR. firmware 260902")
     provides = mod.get("provides")
     tiles = provides.get("launcher") if isinstance(provides, dict) else None
     if (not isinstance(provides, dict) or set(provides) != {"launcher"}
@@ -126,12 +129,16 @@ def extract_sdk(archive, sdk):
                 destination.chmod(0o700)
 
 
-def package(sdk_archive, source, out, author_uuid):
+def package(sdk_archive, source, out, author_uuid, expected_sha256):
     if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", author_uuid):
         raise ValueError("Use the pinned HMG-API author UUID, not the Android certificate")
-    if source.stat().st_size > MAX_ZIP:
-        raise ValueError("Signed launcher archive exceeds the size limit")
+    if not isinstance(expected_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+        raise ValueError("An externally supplied signed-module SHA-256 is required")
+    if source.is_symlink() or not source.is_file() or not 0 < source.stat().st_size <= MAX_ZIP:
+        raise ValueError("Signed launcher archive is missing, symlinked or oversized")
     payload = source.read_bytes()
+    if hashlib.sha256(payload).hexdigest() != expected_sha256:
+        raise ValueError("Signed launcher archive SHA-256 differs from the approved input")
     entries = signed_entries(payload)
     mod = json.loads(entries["mod.json"])
     name = f"{MOD_ID}-{mod['version']}"
@@ -181,11 +188,14 @@ def main():
     parser.add_argument("--sdk-archive", type=Path, required=True,
                         help=f"Exact official HMG-API {SDK_VERSION} SDK ZIP")
     parser.add_argument("--signed-mod", type=Path, required=True)
+    parser.add_argument("--signed-mod-sha256", required=True,
+                        help="Externally supplied lowercase SHA-256 of the immutable signed mod")
     parser.add_argument("--author-uuid", required=True)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     try:
-        package(args.sdk_archive.resolve(), args.signed_mod.resolve(), args.out.absolute(), args.author_uuid)
+        package(args.sdk_archive.resolve(), args.signed_mod.absolute(), args.out.absolute(),
+                args.author_uuid, args.signed_mod_sha256)
     except (OSError, ValueError, KeyError, configparser.Error, zipfile.BadZipFile, subprocess.SubprocessError) as exc:
         parser.exit(2, f"Launcher package rejected: {exc}\n")
 

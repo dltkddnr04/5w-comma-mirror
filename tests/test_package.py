@@ -1,3 +1,4 @@
+import hashlib
 import unittest
 from pathlib import Path
 import tempfile
@@ -44,19 +45,23 @@ class PackageTest(unittest.TestCase):
         usb = build_zip({"NEMESIS.data": b"[nemesis]\ntype=install\npath=packages/hmgapi.comma-mirror.zip\n",
                          "README.txt": b"fixture", "packages/hmgapi.comma-mirror.zip": manager})
 
-        def fake_builder(sdk_archive, signed_mod, out, author_uuid):
+        def fake_builder(sdk_archive, signed_mod, out, author_uuid, signed_mod_sha256):
+            self.assertEqual(signed_mod_sha256, hashlib.sha256(signed).hexdigest())
             out.mkdir()
-            (out / "comma-mirror-0.1.1.zip").write_bytes(signed)
-            (out / "comma-mirror-0.1.1-nemesis-package.zip").write_bytes(manager)
-            (out / "comma-mirror-0.1.1-nemesis.zip").write_bytes(usb)
+            (out / "comma-mirror-0.1.2.zip").write_bytes(signed)
+            (out / "comma-mirror-0.1.2-nemesis-package.zip").write_bytes(manager)
+            (out / "comma-mirror-0.1.2-nemesis.zip").write_bytes(usb)
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             apk = root / "candidate.apk"
             apk.write_bytes(self.apk)
+            signed_mod = root / "signed.zip"
+            signed_mod.write_bytes(signed)
             out = root / "out"
             arguments = ["scripts/package.py", str(apk), "--out", str(out),
-                         "--signed-launcher-mod", "signed.zip",
+                         "--signed-launcher-mod", str(signed_mod),
+                         "--signed-launcher-mod-sha256", hashlib.sha256(signed).hexdigest(),
                          "--hmgapi-sdk-archive", "hmgapi-sdk.zip",
                          "--hmgapi-author-uuid", "11111111-1111-8111-8111-111111111111"]
             with patch("scripts.package.build_launcher_package", side_effect=fake_builder), \
@@ -66,9 +71,9 @@ class PackageTest(unittest.TestCase):
             files = {path.name: path.read_bytes() for path in out.iterdir() if path.is_file()}
         self.assertEqual(set(files), {
             "CommaMirror.apk", "comma.mirror.zip", "comma.mirror-usb.zip", "SHA256SUMS",
-            "hmgapi-comma-mirror-0.1.1.zip",
-            "hmgapi-comma-mirror-0.1.1-nemesis-package.zip",
-            "hmgapi-comma-mirror-0.1.1-nemesis.zip",
+            "hmgapi-comma-mirror-0.1.2.zip",
+            "hmgapi-comma-mirror-0.1.2-nemesis-package.zip",
+            "hmgapi-comma-mirror-0.1.2-nemesis.zip",
         })
         verify_wrappers(signed, manager, usb)
         sums = files["SHA256SUMS"].decode("ascii").splitlines()
@@ -79,9 +84,13 @@ class PackageTest(unittest.TestCase):
             root = Path(temporary)
             apk = root / "candidate.apk"
             apk.write_bytes(self.apk)
+            signed_mod = root / "signed.zip"
+            signed_mod.write_bytes(build_zip({**{name: (MOD_DIR / name).read_bytes() for name in MOD_FILES},
+                                              **{name: b"fixture" for name in SIGNATURE_FILES}}))
             out = root / "out"
             arguments = ["scripts/package.py", str(apk), "--out", str(out),
-                         "--signed-launcher-mod", "signed.zip",
+                         "--signed-launcher-mod", str(signed_mod),
+                         "--signed-launcher-mod-sha256", hashlib.sha256(signed_mod.read_bytes()).hexdigest(),
                          "--hmgapi-sdk-archive", "hmgapi-sdk.zip",
                          "--hmgapi-author-uuid", "11111111-1111-8111-8111-111111111111"]
             from subprocess import CalledProcessError
@@ -90,5 +99,25 @@ class PackageTest(unittest.TestCase):
                     patch.object(sys, "argv", arguments):
                 from scripts.package import main
                 with self.assertRaises(CalledProcessError):
+                    main()
+            self.assertFalse(out.exists())
+
+    def test_hmg_attachment_cannot_be_requested_without_external_digest(self):
+        signed = build_zip({**{name: (MOD_DIR / name).read_bytes() for name in MOD_FILES},
+                            **{name: b"synthetic signature fixture" for name in SIGNATURE_FILES}})
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            apk = root / "candidate.apk"
+            apk.write_bytes(self.apk)
+            module = root / "signed.zip"
+            module.write_bytes(signed)
+            out = root / "out"
+            arguments = ["scripts/package.py", str(apk), "--out", str(out),
+                         "--signed-launcher-mod", str(module),
+                         "--hmgapi-sdk-archive", "hmgapi-sdk.zip",
+                         "--hmgapi-author-uuid", "11111111-1111-8111-8111-111111111111"]
+            with patch.object(sys, "argv", arguments):
+                from scripts.package import main
+                with self.assertRaisesRegex(ValueError, "external SHA-256"):
                     main()
             self.assertFalse(out.exists())

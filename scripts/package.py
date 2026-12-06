@@ -58,29 +58,47 @@ def verify(apk, package, usb):
         require(archive.read(PACKAGE_PATH) == package, "USB package differs")
 
 
-def launcher_artifacts(signed_mod, sdk_archive, author_uuid):
+def launcher_artifacts(signed_mod, sdk_archive, author_uuid, signed_mod_sha256):
     """Build separate HMG-API/NEMESIS tile downloads only from a signed mod."""
-    provided = (signed_mod, sdk_archive, author_uuid)
+    provided = (signed_mod, sdk_archive, author_uuid, signed_mod_sha256)
     if not any(value is not None for value in provided):
         return {}
     if any(value is None for value in provided):
-        raise ValueError("HMG-API packaging requires signed mod, pinned SDK archive and author UUID")
+        raise ValueError(
+            "HMG-API packaging requires signed mod, external SHA-256, pinned SDK archive and author UUID"
+        )
+    if signed_mod.is_symlink() or not signed_mod.is_file() or not 0 < signed_mod.stat().st_size <= 4 * 1024 * 1024:
+        raise ValueError("HMG-API signed module is missing, symlinked or oversized")
+    if not re.fullmatch(r"[0-9a-f]{64}", signed_mod_sha256):
+        raise ValueError("HMG-API module SHA-256 must be 64 lowercase hexadecimal characters")
+    digest = hashlib.sha256()
+    with signed_mod.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != signed_mod_sha256:
+        raise ValueError("HMG-API signed module SHA-256 differs from the approved input")
     with tempfile.TemporaryDirectory(prefix="comma-launcher-attachments-") as temporary:
         output = Path(temporary) / "launcher"
-        build_launcher_package(sdk_archive, signed_mod, output, author_uuid)
+        build_launcher_package(sdk_archive, signed_mod, output, author_uuid, signed_mod_sha256)
         # Recheck source identity and wrapper contents before admitting the
         # separately signed HMG-API assets into the product download set.
         from launcher.package import signed_entries, verify_wrappers
         mod = json.loads((MOD_DIR / "mod.json").read_text(encoding="utf-8"))
         version = mod["version"]
-        signed = (output / f"comma-mirror-{version}.zip").read_bytes()
+        signed_name = f"comma-mirror-{version}.zip"
+        signed = (output / signed_name).read_bytes()
+        if hashlib.sha256(signed).hexdigest() != signed_mod_sha256:
+            raise ValueError("HMG-API packaged module differs from the approved input")
         signed_entries(signed)
         manager_name = f"comma-mirror-{version}-nemesis-package.zip"
         usb_name = f"comma-mirror-{version}-nemesis.zip"
         manager, usb = (output / manager_name).read_bytes(), (output / usb_name).read_bytes()
         verify_wrappers(signed, manager, usb)
-        return {f"hmgapi-{name}": (output / name).read_bytes()
-                for name in (f"comma-mirror-{version}.zip", manager_name, usb_name)}
+        return {
+            f"hmgapi-{signed_name}": signed,
+            f"hmgapi-{manager_name}": manager,
+            f"hmgapi-{usb_name}": usb,
+        }
 
 
 def build_zip(files):
@@ -110,6 +128,9 @@ def main():
     parser.add_argument("--signed-launcher-mod", type=Path,
                         default=os.environ.get("COMMA_MIRROR_SIGNED_HMGAPI_MOD"),
                         help="Pre-signed HMG-API mod; requires the pinned SDK and public author UUID")
+    parser.add_argument("--signed-launcher-mod-sha256",
+                        default=os.environ.get("COMMA_MIRROR_SIGNED_HMGAPI_MOD_SHA256"),
+                        help="Externally supplied SHA-256 of the exact immutable signed HMG-API mod")
     parser.add_argument("--hmgapi-sdk-archive", type=Path,
                         default=os.environ.get("COMMA_MIRROR_HMGAPI_SDK_ARCHIVE"),
                         help="Official HMG-API 1.1.0 SDK ZIP (SHA-256 pinned)")
@@ -124,7 +145,7 @@ def main():
                      PACKAGE_PATH: package})
     verify(apk, package, usb)
     additional_files = launcher_artifacts(args.signed_launcher_mod, args.hmgapi_sdk_archive,
-                                          args.hmgapi_author_uuid)
+                                          args.hmgapi_author_uuid, args.signed_launcher_mod_sha256)
     args.out.mkdir(parents=True, exist_ok=True)
     files = {"CommaMirror.apk": apk, "comma.mirror.zip": package, "comma.mirror-usb.zip": usb}
     files.update(additional_files)

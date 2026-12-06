@@ -26,7 +26,9 @@ from scripts import preflight_webrtc_manager_package as package_preflight
 from scripts import stage_webrtc_sender as sender_stager
 from scripts import webrtc_signed_ci as signed_ci
 from scripts import verify_webrtc_sender_bundle as sender_bundle
+from scripts.package import launcher_artifacts
 from scripts.verify_webrtc_release_apk import PACKAGE, release_version
+from launcher.package import SDK_SHA256, SDK_VERSION, TARGET_SYSTEM, signed_entries
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -59,6 +61,70 @@ SHA_LINE = re.compile(r"([0-9a-f]{64})  ([A-Za-z0-9._/-]+)\Z")
 SOURCE_SHA = re.compile(r"[0-9a-f]{40}\Z")
 RUN_ID = re.compile(r"[1-9][0-9]{0,18}\Z")
 TEST_FIXTURE_SENTINEL = b"COMMA_TEST_FIXTURE"
+
+
+def hmgapi_launcher_disposition(*, included: bool = False, source_sha256: str | None = None,
+                                asset_names: list[str] | None = None,
+                                signature_evidence: dict | None = None) -> dict:
+    """Describe whether the separately signed launcher was verified and assembled."""
+    return {
+        "status": "included-and-verified" if included else "not-included",
+        "target": {
+            "product": list(TARGET_SYSTEM["product"]),
+            "firmware": list(TARGET_SYSTEM["firmware"]),
+        },
+        "vehicle_map_status": "mapped_not_vehicle_verified",
+        "signed_module_sha256": source_sha256,
+        "assets": sorted(asset_names or []),
+        "signature_evidence": signature_evidence,
+        "reason": (
+            "The protected candidate workflow does not supply a pre-signed HMG-API module; "
+            "this proposal is incomplete without the separately authorized launcher artifacts."
+            if not included else
+            "The supplied module digest, exact target manifest, author signature and pinned SDK were verified. "
+            "Vehicle application remains unverified."
+        ),
+    }
+
+
+def hmgapi_signature_evidence(args, included: bool) -> dict | None:
+    if not included:
+        return None
+    source = args.hmgapi_signed_mod
+    payload = _read_limited(source, 4 * 1024 * 1024, "signed HMG-API module")
+    actual_digest = hashlib.sha256(payload).hexdigest()
+    if actual_digest != args.hmgapi_signed_mod_sha256:
+        raise ValueError("HMG-API module changed after its SDK signature verification")
+    entries = signed_entries(payload)
+    return {
+        "author_uuid": args.hmgapi_author_uuid,
+        "sdk_version": SDK_VERSION,
+        "sdk_sha256": SDK_SHA256,
+        "mod_json_sha256": hashlib.sha256(entries["mod.json"]).hexdigest(),
+        "signature_manifest_sha256": hashlib.sha256(entries["META-HMGAPI/manifest.json"]).hexdigest(),
+        "signature_sha256": hashlib.sha256(entries["META-HMGAPI/signature"]).hexdigest(),
+    }
+
+
+def assemble_hmgapi_launcher(args) -> dict[str, bytes]:
+    """Build HMG attachments only after an explicit request and complete pinned inputs."""
+    requested = bool(getattr(args, "include_hmgapi_launcher", False))
+    names = (
+        "hmgapi_signed_mod", "hmgapi_signed_mod_sha256",
+        "hmgapi_sdk_archive", "hmgapi_author_uuid",
+    )
+    values = tuple(getattr(args, name, None) for name in names)
+    if not requested:
+        if any(value is not None for value in values):
+            raise ValueError("HMG-API inputs require --include-hmgapi-launcher")
+        return {}
+    if any(value is None for value in values):
+        raise ValueError(
+            "HMG-API launcher inclusion requires signed module, external SHA-256, pinned SDK and author UUID"
+        )
+    return launcher_artifacts(
+        values[0], values[2], values[3], values[1],
+    )
 
 
 def _regular_file(path: Path, limit: int, label: str) -> Path:
@@ -591,11 +657,19 @@ def propose(args) -> dict:
     if not re.fullmatch(r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){3}",
                         args.previous_manager_version):
         raise ValueError("Previous NEMESIS version must have four numeric components")
+    hmgapi_input_paths = tuple(
+        path for path in (
+            getattr(args, "hmgapi_signed_mod", None),
+            getattr(args, "hmgapi_sdk_archive", None),
+        ) if path is not None
+    )
     validate_output_location(args.output, (
         args.package_dir, args.previous_apk, args.launcher, args.tools,
         args.apkanalyzer, args.evidence, args.sender_artifact,
-        args.sender_run, args.sender_artifacts,
+        args.sender_run, args.sender_artifacts, *hmgapi_input_paths,
     ))
+    hmgapi_files = assemble_hmgapi_launcher(args)
+    hmgapi_signature = hmgapi_signature_evidence(args, bool(hmgapi_files))
     repo = _repo_state(args.source_sha)
     sender_provenance = validate_sender_run_provenance(
         args.sender_run, args.sender_artifacts, run_id=args.sender_run_id,
@@ -614,6 +688,8 @@ def propose(args) -> dict:
         for name, path in viewer_assets.items()
     }
     for name, data in sender["asset_data"].items():
+        payload_assets[name] = (None, len(data), hashlib.sha256(data).hexdigest())
+    for name, data in hmgapi_files.items():
         payload_assets[name] = (None, len(data), hashlib.sha256(data).hexdigest())
     checksums_text = "".join(
         f"{digest}  {name}\n" for name, (_, _, digest) in sorted(payload_assets.items())
@@ -638,6 +714,16 @@ def propose(args) -> dict:
             "launcher_mod_sha256": sha256_file(launcher_mod),
             "previous_manager_version": args.previous_manager_version,
         },
+        "product_completeness": (
+            "hmgapi_launcher_attached" if hmgapi_files
+            else "incomplete_hmgapi_launcher_omitted"
+        ),
+        "hmgapi_launcher": hmgapi_launcher_disposition(
+            included=bool(hmgapi_files),
+            source_sha256=getattr(args, "hmgapi_signed_mod_sha256", None) if hmgapi_files else None,
+            asset_names=list(hmgapi_files),
+            signature_evidence=hmgapi_signature,
+        ),
         "sender": {key: value for key, value in sender.items() if key != "asset_data"},
         "sender_provenance": sender_provenance,
         "release_evidence": {
@@ -658,7 +744,10 @@ def propose(args) -> dict:
         },
         "notice": (
             "This is a local proposal only. The sender installer contains an unsigned, inactive payload. "
-            "A human must review evidence authenticity and approve the exact assets before any release."
+            + ("The separate HMG-API launcher module is included as separately verified NEMESIS assets. "
+               if hmgapi_files else
+               "The separate HMG-API launcher module is omitted; this is not a complete product preview. ")
+            + "A human must review evidence authenticity and approve the exact assets before any release."
         ),
     }
     return manifest
@@ -703,6 +792,16 @@ def main() -> int:
     parser.add_argument("--version-code", required=True, type=int)
     parser.add_argument("--abi", required=True, choices=("armeabi-v7a", "x86"))
     parser.add_argument("--previous-manager-version", required=True)
+    parser.add_argument("--include-hmgapi-launcher", action="store_true",
+                        help="Require and assemble all inputs for the separate signed HMG-API tile")
+    parser.add_argument("--hmgapi-signed-mod", type=Path,
+                        help="Immutable pre-signed HMG-API module archive")
+    parser.add_argument("--hmgapi-signed-mod-sha256",
+                        help="Externally supplied exact SHA-256 of the signed module")
+    parser.add_argument("--hmgapi-sdk-archive", type=Path,
+                        help="Official pinned HMG-API 1.1.0 SDK archive")
+    parser.add_argument("--hmgapi-author-uuid",
+                        help="Existing public HMG-API author UUID used to verify the module")
     args = parser.parse_args()
     try:
         manifest = propose(args)

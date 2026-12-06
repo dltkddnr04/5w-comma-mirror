@@ -46,6 +46,128 @@ def build_sender_fixture(root, *, marker=False):
 
 
 class PreviewProposalTests(unittest.TestCase):
+    def test_launcher_release_disposition_is_explicit_and_target_scoped(self):
+        declaration = proposal.hmgapi_launcher_disposition()
+        self.assertEqual(declaration["status"], "not-included")
+        self.assertEqual(declaration["target"], {
+            "product": ["NEEV.KOR."], "firmware": ["260902"],
+        })
+        self.assertEqual(declaration["vehicle_map_status"], "mapped_not_vehicle_verified")
+
+    def test_hmg_preview_request_requires_every_explicit_input(self):
+        args = SimpleNamespace(include_hmgapi_launcher=False)
+        self.assertEqual(proposal.assemble_hmgapi_launcher(args), {})
+        args = SimpleNamespace(include_hmgapi_launcher=True)
+        with self.assertRaisesRegex(ValueError, "requires signed module, external SHA-256"):
+            proposal.assemble_hmgapi_launcher(args)
+        args = SimpleNamespace(include_hmgapi_launcher=False, hmgapi_signed_mod=Path("signed.zip"))
+        with self.assertRaisesRegex(ValueError, "require --include-hmgapi-launcher"):
+            proposal.assemble_hmgapi_launcher(args)
+
+    def test_explicit_hmg_preview_uses_existing_verified_package_path(self):
+        args = SimpleNamespace(
+            include_hmgapi_launcher=True,
+            hmgapi_signed_mod=Path("immutable-signed-mod.zip"),
+            hmgapi_signed_mod_sha256="a" * 64,
+            hmgapi_sdk_archive=Path("hmgapi-sdk-1.1.0.zip"),
+            hmgapi_author_uuid="11111111-1111-8111-8111-111111111111",
+        )
+        expected = {"hmgapi-comma-mirror-0.1.2.zip": b"synthetic test archive"}
+        with patch.object(proposal, "launcher_artifacts", return_value=expected) as builder:
+            result = proposal.assemble_hmgapi_launcher(args)
+        self.assertEqual(result, expected)
+        builder.assert_called_once_with(
+            args.hmgapi_signed_mod, args.hmgapi_sdk_archive,
+            args.hmgapi_author_uuid, args.hmgapi_signed_mod_sha256,
+        )
+        disposition = proposal.hmgapi_launcher_disposition(
+            included=True, source_sha256=args.hmgapi_signed_mod_sha256,
+            asset_names=list(expected),
+        )
+        self.assertEqual(disposition["status"], "included-and-verified")
+        self.assertEqual(disposition["assets"], list(expected))
+
+    def test_proposal_inventory_includes_hmg_module_and_wrappers_only_when_verified(self):
+        with tempfile.TemporaryDirectory(prefix="comma-preview-hmg-assets-") as temporary:
+            root = Path(temporary)
+            package_dir = root / "viewer"
+            package_dir.mkdir()
+            viewer = {}
+            for name in proposal.VIEWER_ASSETS:
+                path = package_dir / name
+                path.write_bytes(("test-only " + name).encode("ascii"))
+                viewer[name] = path
+            previous_apk = root / "previous.apk"
+            previous_apk.write_bytes(b"test-only previous APK")
+            launcher = root / "mod.json"
+            launcher.write_bytes(b"test-only launcher metadata")
+            evidence = root / "evidence"
+            evidence.mkdir()
+            sender_artifact = root / "sender.zip"
+            sender_run = root / "run.json"
+            sender_artifacts = root / "artifacts.json"
+            for path in (sender_artifact, sender_run, sender_artifacts):
+                path.write_bytes(b"test-only input")
+            hmg = {
+                "hmgapi-comma-mirror-0.1.2.zip": b"test-only signed module fixture",
+                "hmgapi-comma-mirror-0.1.2-nemesis-package.zip": b"test-only Manager wrapper",
+                "hmgapi-comma-mirror-0.1.2-nemesis.zip": b"test-only USB wrapper",
+            }
+            args = SimpleNamespace(
+                version="0.2.0-preview.1", tag="v0.2.0-preview.1", source_sha=SOURCE_SHA,
+                sender_run_id="47200000000", previous_manager_version="0.2.0.0",
+                output=root / "proposal.json", package_dir=package_dir,
+                previous_apk=previous_apk, launcher=launcher, tools=root / "tools",
+                apkanalyzer=root / "apkanalyzer", evidence=evidence, abi="x86",
+                version_code=6, sender_artifact=sender_artifact,
+                sender_artifact_digest="sha256:" + "1" * 64,
+                sender_run=sender_run, sender_artifacts=sender_artifacts,
+                include_hmgapi_launcher=True,
+                hmgapi_signed_mod=root / "signed-mod.zip",
+                hmgapi_signed_mod_sha256="2" * 64,
+                hmgapi_sdk_archive=root / "hmgapi-sdk.zip",
+                hmgapi_author_uuid="11111111-1111-8111-8111-111111111111",
+            )
+            sender = {"asset_data": {"sender-installer.tar.gz": b"test-only sender"},
+                      "status": "synthetic-test-only"}
+            with patch.object(proposal, "_repo_state", return_value={"source_sha": SOURCE_SHA}), \
+                    patch.object(proposal, "validate_output_location"), \
+                    patch.object(proposal, "validate_sender_run_provenance", return_value={"synthetic": True}), \
+                    patch.object(proposal, "validate_viewer_asset_directory", return_value=viewer), \
+                    patch.object(proposal, "validate_sender_artifact", return_value=sender), \
+                    patch.object(proposal, "_run_existing_gates", return_value={"synthetic": "test-only"}), \
+                    patch.object(proposal, "_receipt_inventory", return_value={"synthetic": "test-only"}), \
+                    patch.object(proposal, "assemble_hmgapi_launcher", return_value=hmg), \
+                    patch.object(proposal, "hmgapi_signature_evidence", return_value={"synthetic": True}):
+                manifest = proposal.propose(args)
+            names = {asset["name"] for asset in manifest["assets"]}
+            self.assertTrue(set(hmg) <= names)
+            by_name = {asset["name"]: asset for asset in manifest["assets"]}
+            for name, data in hmg.items():
+                self.assertEqual(by_name[name]["sha256"], sha(data))
+            self.assertTrue(all(name in manifest["proposed_sha256sums"]["content"] for name in hmg))
+            self.assertEqual(manifest["product_completeness"], "hmgapi_launcher_attached")
+            self.assertEqual(manifest["hmgapi_launcher"]["status"], "included-and-verified")
+            self.assertFalse(manifest["release_eligible"])
+
+            args.include_hmgapi_launcher = False
+            args.hmgapi_signed_mod = None
+            args.hmgapi_signed_mod_sha256 = None
+            args.hmgapi_sdk_archive = None
+            args.hmgapi_author_uuid = None
+            with patch.object(proposal, "_repo_state", return_value={"source_sha": SOURCE_SHA}), \
+                    patch.object(proposal, "validate_output_location"), \
+                    patch.object(proposal, "validate_sender_run_provenance", return_value={"synthetic": True}), \
+                    patch.object(proposal, "validate_viewer_asset_directory", return_value=viewer), \
+                    patch.object(proposal, "validate_sender_artifact", return_value=sender), \
+                    patch.object(proposal, "_run_existing_gates", return_value={"synthetic": "test-only"}), \
+                    patch.object(proposal, "_receipt_inventory", return_value={"synthetic": "test-only"}), \
+                    patch.object(proposal, "assemble_hmgapi_launcher", return_value={}), \
+                    patch.object(proposal, "hmgapi_signature_evidence", return_value=None):
+                incomplete = proposal.propose(args)
+            self.assertEqual(incomplete["product_completeness"], "incomplete_hmgapi_launcher_omitted")
+            self.assertEqual(incomplete["hmgapi_launcher"]["status"], "not-included")
+
     def test_viewer_checksums_require_exact_inventory_and_match_bytes(self):
         with tempfile.TemporaryDirectory(prefix="comma-preview-viewer-") as temp:
             root = Path(temp)

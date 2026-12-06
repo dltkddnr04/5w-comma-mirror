@@ -48,6 +48,15 @@ class LauncherPackageTest(unittest.TestCase):
         changed = dict(base, firmware="NEEV.KOR.260902")
         invalid.append(changed)
         changed = json.loads(json.dumps(base))
+        changed.pop("system")
+        invalid.append(changed)
+        changed = json.loads(json.dumps(base))
+        changed["system"]["product"] = ["NEEV."]
+        invalid.append(changed)
+        changed = json.loads(json.dumps(base))
+        changed["system"]["firmware"] = [">=260902"]
+        invalid.append(changed)
+        changed = json.loads(json.dumps(base))
         changed["provides"]["launcher"][0]["class"] = "com.example.OtherActivity"
         invalid.append(changed)
         changed = json.loads(json.dumps(base))
@@ -58,10 +67,11 @@ class LauncherPackageTest(unittest.TestCase):
                 validate_mod_manifest(json.dumps(mod).encode())
 
     def test_product_package_launcher_attachment_inputs_are_all_or_none(self):
-        self.assertEqual(launcher_artifacts(None, None, None), {})
-        for args in ((Path("signed.zip"), None, None),
-                     (None, Path("sdk.zip"), None),
-                     (None, None, "11111111-1111-8111-8111-111111111111")):
+        self.assertEqual(launcher_artifacts(None, None, None, None), {})
+        for args in ((Path("signed.zip"), None, None, None),
+                     (Path("signed.zip"), "a" * 64, None, None),
+                     (None, None, Path("sdk.zip"), None),
+                     (None, None, None, "11111111-1111-8111-8111-111111111111")):
             with self.subTest(args=args), self.assertRaisesRegex(ValueError, "requires signed mod"):
                 launcher_artifacts(*args)
 
@@ -72,12 +82,14 @@ class LauncherPackageTest(unittest.TestCase):
             signed_path.write_bytes(synthetic_signed())
             sdk_path.write_bytes(b"fixture-only-sdk-argument")
             expected_signed = signed_path.read_bytes()
+            expected_digest = hashlib.sha256(expected_signed).hexdigest()
             expected_manager, expected_usb = wrappers(expected_signed)
 
-            def build_fixture(sdk, source, out, author_uuid):
+            def build_fixture(sdk, source, out, author_uuid, signed_mod_sha256):
                 self.assertEqual(sdk, sdk_path)
                 self.assertEqual(source, signed_path)
                 self.assertEqual(author_uuid, "11111111-1111-8111-8111-111111111111")
+                self.assertEqual(signed_mod_sha256, expected_digest)
                 out.mkdir()
                 version = json.loads((MOD_DIR / "mod.json").read_text())["version"]
                 (out / f"comma-mirror-{version}.zip").write_bytes(expected_signed)
@@ -86,14 +98,39 @@ class LauncherPackageTest(unittest.TestCase):
 
             with patch("scripts.package.build_launcher_package", side_effect=build_fixture):
                 result = launcher_artifacts(signed_path, sdk_path,
-                                            "11111111-1111-8111-8111-111111111111")
+                                            "11111111-1111-8111-8111-111111111111",
+                                            expected_digest)
             self.assertEqual(set(result), {
-                "hmgapi-comma-mirror-0.1.1.zip",
-                "hmgapi-comma-mirror-0.1.1-nemesis-package.zip",
-                "hmgapi-comma-mirror-0.1.1-nemesis.zip",
+                "hmgapi-comma-mirror-0.1.2.zip",
+                "hmgapi-comma-mirror-0.1.2-nemesis-package.zip",
+                "hmgapi-comma-mirror-0.1.2-nemesis.zip",
             })
-            self.assertEqual(result["hmgapi-comma-mirror-0.1.1-nemesis-package.zip"], expected_manager)
-            self.assertEqual(result["hmgapi-comma-mirror-0.1.1-nemesis.zip"], expected_usb)
+            self.assertEqual(result["hmgapi-comma-mirror-0.1.2-nemesis-package.zip"], expected_manager)
+            self.assertEqual(result["hmgapi-comma-mirror-0.1.2-nemesis.zip"], expected_usb)
+
+    def test_hmg_attachments_require_explicit_pre_signed_authorized_inputs(self):
+        # No synthetic signature is promoted into a real output here. The
+        # packager's only supported inclusion path requires all three explicit
+        # inputs; the protected candidate workflow currently supplies none.
+        self.assertEqual(launcher_artifacts(None, None, None, None), {})
+        with self.assertRaisesRegex(ValueError, "requires signed mod"):
+            launcher_artifacts(Path("signed-mod.zip"), None, None, None)
+
+    def test_hmg_module_digest_is_checked_before_running_the_sdk(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            signed_path = root / "signed.zip"
+            signed_path.write_bytes(synthetic_signed())
+            digest = hashlib.sha256(signed_path.read_bytes()).hexdigest()
+            with patch("launcher.package.subprocess.run") as run:
+                with self.assertRaisesRegex(ValueError, "SHA-256 differs"):
+                    package(root, signed_path, root / "out",
+                            "11111111-1111-8111-8111-111111111111", "0" * 64)
+                run.assert_not_called()
+                self.assertFalse((root / "out").exists())
+            with self.assertRaisesRegex(ValueError, "lowercase hexadecimal"):
+                launcher_artifacts(signed_path, root / "sdk.zip",
+                                   "11111111-1111-8111-8111-111111111111", digest.upper())
 
     def test_source_comparison_and_no_apk_or_policy_files(self):
         self.assertEqual(set(signed_entries(synthetic_signed())), MOD_FILES | SIGNATURE_FILES)
@@ -121,7 +158,8 @@ class LauncherPackageTest(unittest.TestCase):
                   patch("launcher.package.subprocess.run",
                         side_effect=CalledProcessError(1, "verify")) as run):
                 with self.assertRaises(CalledProcessError):
-                    package(path, source, path / "out", "11111111-1111-8111-8111-111111111111")
+                    package(path, source, path / "out", "11111111-1111-8111-8111-111111111111",
+                            hashlib.sha256(source.read_bytes()).hexdigest())
                 self.assertEqual(run.call_count, 1)
                 self.assertIn("verify", run.call_args.args[0])
                 self.assertFalse((path / "out").exists())
@@ -135,7 +173,8 @@ class LauncherPackageTest(unittest.TestCase):
             sdk.write_bytes(zipped({"VERSION": b"1.1.0\n", "bin/mknemesismod.sh": b"invalid"}))
             with patch("launcher.package.subprocess.run") as run:
                 with self.assertRaisesRegex(ValueError, "SDK archive SHA-256"):
-                    package(sdk, source, path / "out", "11111111-1111-8111-8111-111111111111")
+                    package(sdk, source, path / "out", "11111111-1111-8111-8111-111111111111",
+                            hashlib.sha256(source.read_bytes()).hexdigest())
                 run.assert_not_called()
                 self.assertFalse((path / "out").exists())
 

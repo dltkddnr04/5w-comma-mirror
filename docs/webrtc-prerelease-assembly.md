@@ -77,8 +77,36 @@ rejects explicit synthetic hardware evidence. The resulting JSON records the
 five payload assets (APK, Manager ZIP, USB ZIP, combined sender installer
 archive, and installer bundle manifest digest), their hashes, the proposed unified `SHA256SUMS`, run provenance,
 and evidence receipt hashes. The HMG-API launcher metadata is validated and
-bound by the existing evidence contract; it is not packaged as an extra module
-by this command.
+bound by the existing evidence contract. Without the explicit launcher inputs
+below, the proposal records `hmgapi_launcher.status=not-included` and
+`product_completeness=incomplete_hmgapi_launcher_omitted`; it is not a complete
+product preview. The protected parked-test workflow only uploads the APK,
+Manager, USB and checksums. Its launcher tile metadata is not a deployable
+HMG-API module. The target is limited to `NEEV.KOR.` firmware `260902`; the map
+is mapped but not vehicle-verified.
+
+To prepare a proposal that includes the separate HMG launcher, explicitly add
+all four inputs below to the command above. The module SHA must come from the
+module supplier's independent published manifest or approved handoff, not from
+the module itself. The proposal calls the existing package path, which checks
+the exact module bytes and target manifest, verifies the author signature with
+the pinned SDK and public author UUID, and adds the signed mod plus its NEMESIS
+Manager and USB wrappers to the asset and checksum inventory. Partial inputs
+or inputs without the explicit flag are rejected. The candidate workflow and
+its ordinary APK-only test path remain unchanged.
+
+```sh
+  --include-hmgapi-launcher \
+  --hmgapi-signed-mod /path/to/approved/comma-mirror-0.1.2.zip \
+  --hmgapi-signed-mod-sha256 REPLACE_WITH_EXTERNAL_64_HEX_SHA256 \
+  --hmgapi-sdk-archive /path/to/hmgapi-mod-sdk-1.1.0.zip \
+  --hmgapi-author-uuid EXISTING_PUBLIC_AUTHOR_UUID
+```
+
+The direct package output can also be assembled with `scripts/package.py`
+using the same four values (`--signed-launcher-mod`,
+`--signed-launcher-mod-sha256`, `--hmgapi-sdk-archive`, and
+`--hmgapi-author-uuid`).
 
 No fixture or synthetic run in the test suite produces a complete proposal.
 The structural receipt gate cannot establish that a human's observation is

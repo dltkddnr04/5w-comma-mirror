@@ -18,6 +18,7 @@ from scripts.android_native import native_api, unique_read
 from scripts.verify_webrtc_release_apk import (
     ACTIVITY, PACKAGE, assert_badging, assert_signer, release_version,
 )
+from launcher.package import validate_mod_manifest
 
 ANDROID = "{http://schemas.android.com/apk/res/android}"
 MANAGER_APK = "app/CommaMirror.apk"
@@ -76,7 +77,7 @@ def _archive_payload(path, expected_type):
 def check_launcher(path):
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 256 * 1024:
         raise ValueError("Invalid HMG-API launcher metadata")
-    mod = json.loads(path.read_text(encoding="utf-8"))
+    mod = validate_mod_manifest(path.read_bytes())
     tiles = mod.get("provides", {}).get("launcher") if isinstance(mod.get("provides"), dict) else None
     if (mod.get("id") != LAUNCHER_ID or not isinstance(tiles, list) or len(tiles) != 1
             or not isinstance(tiles[0], dict)
