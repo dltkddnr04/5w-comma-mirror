@@ -10,6 +10,7 @@ one-session synthetic encode observation. No mode starts ZoomPilot or systemd.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import datetime
 import errno
 import fcntl
@@ -596,6 +597,40 @@ def _internal_v4l2_probe_main(probe=None) -> int:
         return 1
 
 
+def _load_native_probe_api(stage: Path):
+    """Resolve the native adapter from the already verified bundled payload."""
+    path = str(stage)
+    sys.path.insert(0, path)
+    try:
+        from zoompilot import native_v4l2_backend
+        from comma.media_contract import PRIMARY
+        return native_v4l2_backend, PRIMARY
+    finally:
+        sys.path.remove(path)
+
+
+@contextmanager
+def _local_probe_guard(helper: Path):
+    """Fence another project probe or currently registered Sender on this target."""
+    fd = os.open(helper, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_CLOEXEC", 0))
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("another local encoder probe is running") from exc
+        for path in (Path("/run/systemd/system/5w-comma-mirror-webrtc.service"),
+                     Path(SENDER_INSTALL_ROOT) / "private" / "approved"):
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue
+            raise ValueError("Sender is registered or approved; stop it before one-session proof")
+        yield
+    finally:
+        os.close(fd)
+
+
 def run_single_synthetic_encoder_session(bundle_manifest_sha256: str, *,
                                          reviewed_agnos_release: str,
                                          confirm_parked: bool,
@@ -640,18 +675,16 @@ def run_single_synthetic_encoder_session(bundle_manifest_sha256: str, *,
         sys.path.insert(0, str(repository))
     from scripts import stage_webrtc_sender as stager
     from scripts import verify_webrtc_sender_bundle as verifier
-    from zoompilot.native_v4l2_backend import (
-        NativeV4L2Error, _InputFrame, _decode_output, _encode_input,
-        target_bitrate_bps, validate_helper_runtime,
-    )
-    from comma.media_contract import PRIMARY
 
     verifier.verify(repository, bundle_manifest_sha256)
-    stage_helper = repository / "payload" / stager.NAME / stager.ENCODER_PATH
+    stage = repository / "payload" / stager.NAME
+    native, primary = _load_native_probe_api(stage)
+    stage_helper = stage / stager.ENCODER_PATH
     installed_helper = Path(SENDER_INSTALL_ROOT) / stager.ENCODER_PATH
     stager.validate_encoder_binary(stage_helper)
-    helper = validate_helper_runtime(installed_helper)
-    if _sha256_file(Path("/"), str(installed_helper)) != _sha256_file(Path("/"), str(stage_helper)):
+    helper = native.validate_helper_runtime(installed_helper)
+    expected_helper = _sha256_file(Path("/"), str(stage_helper))
+    if expected_helper is None or _sha256_file(Path("/"), str(installed_helper)) != expected_helper:
         raise ValueError("installed native helper differs from the verified package")
 
     # A compact color-bar frame has no camera, DM, or vehicle data. It uses the
@@ -671,25 +704,25 @@ def run_single_synthetic_encoder_session(bundle_manifest_sha256: str, *,
     # Qualcomm may deliver CODECCONFIG on one input and the first IDR on the
     # next. A tiny 20 Hz sequence lets the persistent session reach that IDR
     # without falsely treating a config-only output as a completed proof.
+    first_capture_ns = time.monotonic_ns()
     for sequence in range(1, 4):
-        captured_at_ns = time.monotonic_ns()
+        captured_at_ns = first_capture_ns + (sequence - 1) * 50_000_000
         captured_by_sequence[sequence] = captured_at_ns
-        frame = _InputFrame(bytes(rgba), "rgba", width, height, width * 4, 0,
+        frame = native._InputFrame(bytes(rgba), "rgba", width, height, width * 4, 0,
                             sequence, captured_at_ns, epoch)
-        cmri_records.append(_encode_input(frame, PRIMARY))
-        if sequence != 3:
-            time.sleep(0.05)
+        cmri_records.append(native._encode_input(frame, primary))
     cmri = b"".join(cmri_records)
     command = [
         str(helper), "--device", V4L2_DEVICE, "--feed", "ui", "--profile", "primary",
         "--fps", "20", "--format", "rgba", "--width", str(width), "--height", str(height),
         "--stride", str(width * 4), "--uv-offset", "0", "--output-width", str(width),
-        "--output-height", str(height), "--bitrate", str(target_bitrate_bps(width, height, 20)),
+        "--output-height", str(height), "--bitrate", str(native.target_bitrate_bps(width, height, 20)),
     ]
     try:
-        result = subprocess.run(command, input=cmri, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, timeout=8, check=False,
-                                env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+        with _local_probe_guard(helper):
+            result = subprocess.run(command, input=cmri, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, timeout=8, check=False,
+                                    env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
     except subprocess.TimeoutExpired as exc:
         raise ValueError("one-session synthetic encode exceeded its eight-second deadline") from exc
     except OSError as exc:
@@ -702,10 +735,10 @@ def run_single_synthetic_encoder_session(bundle_manifest_sha256: str, *,
     stream = io.BytesIO(result.stdout)
     try:
         while stream.tell() < len(result.stdout):
-            events.append(_decode_output(stream, (width, height)))
-            if len(events) > 3:
+            events.append(native._decode_output(stream, (width, height)))
+            if len(events) > 4:
                 raise ValueError("native helper emitted more records than the three-frame probe permits")
-    except (EOFError, NativeV4L2Error) as exc:
+    except (EOFError, native.NativeV4L2Error) as exc:
         raise ValueError("native helper output failed CMRO/SPS/access-unit validation") from exc
     kinds = [event.kind for event in events]
     configs = [index for index, event in enumerate(events) if event.kind == "config"]
@@ -713,6 +746,9 @@ def run_single_synthetic_encoder_session(bundle_manifest_sha256: str, *,
     if (not events or len(configs) != 1 or not idrs or configs[0] > idrs[0]
             or any(kind == "p" for kind in kinds[:idrs[0]])):
         raise ValueError("native helper did not return SPS/PPS followed by a complete IDR")
+    picture_sequences = [event.sequence for event in events if event.kind != "config"]
+    if picture_sequences != sorted(set(picture_sequences)):
+        raise ValueError("native helper returned duplicate or reordered synthetic pictures")
     for event in events:
         if (event.epoch != epoch or event.sequence not in captured_by_sequence
                 or event.captured_at_ns != captured_by_sequence[event.sequence]):

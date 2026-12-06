@@ -289,7 +289,7 @@ umask 077
 The command re-verifies the bundle, the installed helper digest, the target
 Python imports, `/data` same-directory rename, and read-only V4L2 capabilities
 before it starts one helper process. The helper receives at most three generated
-536×240 RGBA color-bar frames at 50 ms intervals in the primary 20 FPS profile.
+536×240 RGBA color-bar frames stamped 50 ms apart in the primary 20 FPS profile.
 This allows hardware that emits CODECCONFIG separately from the first IDR to
 complete initialization in the same session. It opens the pinned V4L2 encoder,
 requests Constrained Baseline/CAVLC, and stops after that bounded sequence. There is no
@@ -301,8 +301,10 @@ complete IDR access unit; any additional output must correspond to one of the
 submitted frames. The helper verifies the requested CAVLC control by readback;
 this probe does not independently decode the IDR or prove recorder coexistence.
 
-The `--confirm-no-other-encoder-session` flag is an operator attestation, not
-a kernel lock. The current MSM VIDC interface has no verified exclusive-open
+The probe refuses an already registered or approved Sender and takes a local
+lock to prevent a second copy of this probe. The
+`--confirm-no-other-encoder-session` flag is still an operator attestation for
+other software, not a kernel-wide lock. The current MSM VIDC interface has no verified exclusive-open
 contract, and a read-only capability query cannot reveal other sessions. Only
 run this action when the operator can establish that no other process is using
 the encoder; if that cannot be established, stop here. An `EBUSY` response is

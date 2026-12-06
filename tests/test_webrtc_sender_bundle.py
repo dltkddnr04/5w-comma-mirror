@@ -147,6 +147,18 @@ class WebRTCSenderBundleTests(unittest.TestCase):
             spec = importlib.util.spec_from_file_location("bundled_target_collector", collector_path)
             bundled_collector = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(bundled_collector)
+            stage_root = bundle / "payload" / stager.NAME
+            imports = subprocess.run(
+                [sys.executable, "-I", "-B", "-c",
+                 "import importlib.util, pathlib, sys; "
+                 "spec=importlib.util.spec_from_file_location('target', sys.argv[1]); "
+                 "m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
+                 "root=pathlib.Path(sys.argv[2]); native, _=m._load_native_probe_api(root); "
+                 "assert pathlib.Path(native.__file__).resolve().is_relative_to(root.resolve())",
+                 str(collector_path), str(stage_root)],
+                cwd=bundle, capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(imports.returncode, 0, imports.stderr)
             commit = "62258a0d7ca1cbcf2267013bf2f77319fddb3ba0"
             report = {
                 "report_kind": "diagnostic-not-install-evidence", "synthetic_root": True,

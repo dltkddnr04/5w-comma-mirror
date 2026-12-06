@@ -1,4 +1,5 @@
 import builtins
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -48,6 +49,22 @@ class ReadOnlyTargetEvidenceTests(unittest.TestCase):
             name: {"status": "measured", "value": value} for name, value in values.items()
         }}
 
+    def test_probe_guard_refuses_a_concurrent_local_proof(self):
+        with tempfile.TemporaryDirectory(prefix="encoder-probe-guard-") as temp:
+            helper = Path(temp) / "test-helper"
+            helper.write_bytes(b"fixture; never executed")
+            with patch.object(collector, "SENDER_INSTALL_ROOT", temp):
+                with collector._local_probe_guard(helper):
+                    with self.assertRaisesRegex(ValueError, "another local encoder probe"):
+                        with collector._local_probe_guard(helper):
+                            self.fail("a second probe obtained the lock")
+                private = Path(temp) / "private"
+                private.mkdir()
+                (private / "approved").write_text("fixture marker")
+                with self.assertRaisesRegex(ValueError, "registered or approved"):
+                    with collector._local_probe_guard(helper):
+                        self.fail("a probe ran with the Sender approval marker")
+
     def test_supervised_probe_uses_one_three_frame_session_and_waits_for_idr(self):
         from scripts import stage_webrtc_sender as stager
         from scripts import verify_webrtc_sender_bundle as verifier
@@ -58,7 +75,8 @@ class ReadOnlyTargetEvidenceTests(unittest.TestCase):
         idr = b"\x00\x00\x00\x01\x65\x88\x84"
         pframe = b"\x00\x00\x00\x01\x41\x9a"
         stdout = self._cmro(0, captured=captured[0], epoch=epoch, config=config)
-        stdout += self._cmro(1, captured=captured[1], epoch=epoch, sequence=2, payload=idr)
+        stdout += self._cmro(1, captured=captured[0], epoch=epoch, sequence=1, payload=idr)
+        stdout += self._cmro(2, captured=captured[1], epoch=epoch, sequence=2, payload=pframe)
         stdout += self._cmro(2, captured=captured[2], epoch=epoch, sequence=3, payload=pframe)
         calls = []
 
@@ -101,20 +119,18 @@ class ReadOnlyTargetEvidenceTests(unittest.TestCase):
                 patch.object(collector.os, "geteuid", return_value=1000), \
                 patch.object(collector.os, "getegid", return_value=44), \
                 patch.object(collector.time, "monotonic_ns", side_effect=captured), \
-                patch.object(collector.time, "sleep") as sleep, \
                 patch.object(collector.uuid, "uuid4", return_value=SimpleNamespace(hex="0123456789abcdef")), \
                 patch.object(verifier, "verify", return_value={}), \
                 patch.object(stager, "validate_encoder_binary"), \
                 patch.object(native_v4l2_backend, "validate_helper_runtime", return_value=Path("/data/5w-comma-mirror-webrtc/bin/msm-v4l2-encoder-helper")), \
                 patch.object(collector, "_sha256_file", return_value="a" * 64), \
+                patch.object(collector, "_local_probe_guard", side_effect=lambda _helper: nullcontext()), \
                 patch.object(collector.subprocess, "run", side_effect=fake_run):
             observation = collector.run_single_synthetic_encoder_session(
                 "b" * 64, reviewed_agnos_release="20.6", confirm_parked=True,
                 confirm_no_other_encoder_session=True)
 
         self.assertEqual(len(calls), 1)
-        sleep.assert_any_call(0.05)
-        self.assertEqual(sleep.call_count, 2)
         self.assertEqual(observation["encoder"]["sps_profile"], "ConstrainedBaseline")
         self.assertEqual(observation["encoder"]["entropy"], "CAVLC")
         self.assertTrue(observation["encoder"]["one_session_output_verified"])
@@ -136,7 +152,8 @@ class ReadOnlyTargetEvidenceTests(unittest.TestCase):
                   patch.object(verifier, "verify", return_value={}),
                   patch.object(stager, "validate_encoder_binary"),
                   patch.object(native_v4l2_backend, "validate_helper_runtime", return_value=Path("/data/5w-comma-mirror-webrtc/bin/msm-v4l2-encoder-helper")),
-                  patch.object(collector, "_sha256_file", return_value="a" * 64))
+                  patch.object(collector, "_sha256_file", return_value="a" * 64),
+                  patch.object(collector, "_local_probe_guard", side_effect=lambda _helper: nullcontext()))
         with patch.object(collector.subprocess, "run") as run:
             with self.assertRaisesRegex(ValueError, "confirmations"):
                 collector.run_single_synthetic_encoder_session(
@@ -159,14 +176,14 @@ class ReadOnlyTargetEvidenceTests(unittest.TestCase):
                     confirm_no_other_encoder_session=True)
             run.assert_not_called()
 
-        with common[0], common[1], common[2], common[3], common[4], common[5], common[6], common[7], common[8], common[9], \
+        with common[0], common[1], common[2], common[3], common[4], common[5], common[6], common[7], common[8], common[9], common[10], \
                 patch.object(collector.subprocess, "run", return_value=SimpleNamespace(returncode=2, stdout=b"")):
             with self.assertRaisesRegex(ValueError, "rejected"):
                 collector.run_single_synthetic_encoder_session(
                     "b" * 64, reviewed_agnos_release="20.6", confirm_parked=True,
                     confirm_no_other_encoder_session=True)
 
-        with common[0], common[1], common[2], common[3], common[4], common[5], common[6], common[7], common[8], common[9], \
+        with common[0], common[1], common[2], common[3], common[4], common[5], common[6], common[7], common[8], common[9], common[10], \
                 patch.object(collector.subprocess, "run", side_effect=subprocess.TimeoutExpired("helper", 8)):
             with self.assertRaisesRegex(ValueError, "eight-second deadline"):
                 collector.run_single_synthetic_encoder_session(
@@ -180,7 +197,7 @@ class ReadOnlyTargetEvidenceTests(unittest.TestCase):
             epoch="probe-0123456789abcdef",
             config=b"\x00\x00\x00\x01\x67\x42\xe0\x1f\x01\x00\x00\x00\x01\x68\xce")
         captured_values = (1_234_567_890_000, 1_234_617_890_000, 1_234_667_890_000)
-        with common[0], common[1], common[2], common[3], common[4], common[5], common[6], common[7], common[8], common[9], \
+        with common[0], common[1], common[2], common[3], common[4], common[5], common[6], common[7], common[8], common[9], common[10], \
                 patch.object(collector.time, "monotonic_ns", side_effect=captured_values), \
                 patch.object(collector.time, "sleep"), \
                 patch.object(collector.uuid, "uuid4", return_value=SimpleNamespace(hex="0123456789abcdef")), \
