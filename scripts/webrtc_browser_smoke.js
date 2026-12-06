@@ -210,7 +210,15 @@ async function lanPlaybackSnapshot() {
 }
 async function testLANViewer() {
   lanPhase(lanMode === 'untrusted' ? 'navigate untrusted HTTPS origin' : 'navigate trusted HTTPS origin');
-  const navigation = await command('Page.navigate', {url});
+  let navigation = await command('Page.navigate', {url});
+  if (lanMode !== 'untrusted' && navigation.errorText === 'net::ERR_NETWORK_CHANGED') {
+    // Chrome's netlink observer can settle just after the fixture namespace
+    // starts. Retry this pre-credential navigation once. All later TLS,
+    // PIN and actual pixel checks must still pass on the same trusted URL.
+    lanPhase('retry trusted navigation after fixture network change');
+    await new Promise(resolve => setTimeout(resolve, 250));
+    navigation = await command('Page.navigate', {url});
+  }
   if (lanMode === 'untrusted') {
     if (navigation.errorText !== 'net::ERR_CERT_AUTHORITY_INVALID') {
       throw new Error('untrusted fixture certificate was not rejected');
