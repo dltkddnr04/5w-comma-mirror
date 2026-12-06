@@ -20,13 +20,17 @@ usage:
   ./install.sh plan-start|start|plan-restore|restore|plan-stop|stop|plan-uninstall|uninstall|recover <bundle-manifest-sha256> [target evidence options]
   sudo ./install.sh plan-parked-run <bundle-manifest-sha256> --target-evidence FILE --target-evidence-sha256 SHA --version-code N --interface IFACE --bind IPV4 --scope CIDR [--enrollment-dir DIR]
   sudo ./install.sh parked-run <bundle-manifest-sha256> --target-evidence FILE --target-evidence-sha256 SHA --version-code N --interface IFACE --bind IPV4 --scope CIDR [--enrollment-dir DIR] --approve-plan-sha256 SHA
+  sudo ./install.sh install-and-start <bundle-manifest-sha256> --target-evidence FILE --target-evidence-sha256 SHA --version-code N --interface IFACE --bind IPV4 --scope CIDR [--enrollment-dir DIR]
 
 Install only places the sender inactive. Start is a separate, manually
 approved action and never enables boot startup. After reboot, `plan-restore`
 and `restore` can re-register a still-approved sender unit for the current boot
-without replacing enrollment or the approval marker. The parked plan creates first-use
-TLS enrollment only when its private directory is absent; existing enrollment
-is never rotated. This script never calls sudo.
+without replacing enrollment or the approval marker. `install-and-start` is a
+single interactive clean-install command: it prints the complete plan and
+continues only after the operator types the exact plan digest. The separate
+plan/run commands remain available for review workflows. First-use TLS
+enrollment is created only when its private directory is absent; existing
+enrollment is never rotated. This script never calls sudo.
 EOF
   exit 2
 }
@@ -117,5 +121,7 @@ case "$COMMAND" in
     exec python3 -E -s -B -m scripts.parked_sender_flow plan "$EXPECTED_BUNDLE_SHA" "$@" ;;
   parked-run)
     exec python3 -E -s -B -m scripts.parked_sender_flow run "$EXPECTED_BUNDLE_SHA" "$@" ;;
+  install-and-start)
+    exec python3 -E -s -B -m scripts.parked_sender_flow install-and-start "$EXPECTED_BUNDLE_SHA" "$@" ;;
   *) usage ;;
 esac

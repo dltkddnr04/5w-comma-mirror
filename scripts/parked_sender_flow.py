@@ -10,6 +10,7 @@ hook, and owned payload. Private enrollment is retained for recovery.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import ipaddress
 import json
 import os
@@ -664,11 +665,41 @@ def run_deploy(installer: sender.SenderInstaller, bundle_root: Path, bundle_sha:
             "private enrollment is retained") from exc
 
 
+def interactive_deploy(installer: sender.SenderInstaller, bundle_root: Path, bundle_sha: str,
+                       evidence: dict, evidence_sha: str, version_code: int,
+                       enrollment_dir: Path, *, interface: str | None,
+                       bind: str | None, scope: str | None,
+                       input_fn, output_fn, interactive: bool) -> dict:
+    """Review and apply a fresh parked deployment in one TTY invocation.
+
+    The plan remains an explicit approval boundary: this helper displays the
+    complete non-secret plan and proceeds only when the operator types its
+    exact SHA-256. It never accepts piped/automated input.
+    """
+    if not interactive:
+        raise sender.InstallError("install-and-start requires an interactive terminal for plan approval")
+    plan, digest, _ = plan_deploy(installer, bundle_root, bundle_sha, evidence, evidence_sha,
+                                  version_code, enrollment_dir, interface=interface,
+                                  bind=bind, scope=scope)
+    output_fn(json.dumps({"plan": plan, "approval_sha256": digest}, sort_keys=True))
+    try:
+        entered = input_fn("Type the exact approval_sha256 to install and start, or press Enter to cancel: ")
+    except EOFError:
+        raise sender.InstallError(
+            "approval input ended; deployment was not run and first-use enrollment is retained") from None
+    if not isinstance(entered, str) or not hmac.compare_digest(entered, digest):
+        raise sender.InstallError(
+            "plan approval did not match; deployment was not run and first-use enrollment is retained")
+    return run_deploy(installer, bundle_root, bundle_sha, evidence, evidence_sha,
+                      version_code, enrollment_dir, digest, interface=interface,
+                      bind=bind, scope=scope)
+
+
 def _cli(argv=None) -> int:
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("plan", "run"))
+    parser.add_argument("action", choices=("plan", "run", "install-and-start"))
     parser.add_argument("bundle_sha256")
     parser.add_argument("--target-evidence", type=Path, required=True)
     parser.add_argument("--target-evidence-sha256", required=True)
@@ -680,11 +711,16 @@ def _cli(argv=None) -> int:
     parser.add_argument("--scope", help="explicit private IPv4 subnet in CIDR notation")
     parser.add_argument("--approve-plan-sha256")
     args = parser.parse_args(argv)
-    mutating = args.action == "run"
+    mutating = args.action in {"run", "install-and-start"}
     if sys.platform != "linux" or (mutating and os.geteuid() != 0):
         parser.error("target flow requires Linux; run requires root after explicit plan review")
     if mutating and not args.approve_plan_sha256:
-        parser.error("run requires the exact reviewed combined plan digest")
+        if args.action == "run":
+            parser.error("run requires the exact reviewed combined plan digest")
+    if args.action == "install-and-start" and args.approve_plan_sha256 is not None:
+        parser.error("install-and-start accepts approval only through its interactive digest prompt")
+    if args.action == "install-and-start" and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        parser.error("install-and-start requires a TTY so the exact plan digest can be reviewed and approved")
     if Path("/data").is_symlink() or not Path("/data").is_dir():
         parser.error("required AGNOS /data directory is missing or unsafe")
     try:
@@ -703,11 +739,18 @@ def _cli(argv=None) -> int:
                                               args.enrollment_dir, interface=args.interface,
                                               bind=args.bind, scope=args.scope)
                 print(json.dumps({"plan": plan, "approval_sha256": digest}, sort_keys=True))
-            else:
+            elif args.action == "run":
                 result = run_deploy(installer, bundle_root, args.bundle_sha256,
                                     evidence, evidence_sha, args.version_code,
                                     args.enrollment_dir, args.approve_plan_sha256,
                                     interface=args.interface, bind=args.bind, scope=args.scope)
+                print(json.dumps(result, sort_keys=True))
+            else:
+                result = interactive_deploy(
+                    installer, bundle_root, args.bundle_sha256, evidence, evidence_sha,
+                    args.version_code, args.enrollment_dir, interface=args.interface,
+                    bind=args.bind, scope=args.scope, input_fn=input, output_fn=print,
+                    interactive=sys.stdin.isatty() and sys.stdout.isatty())
                 print(json.dumps(result, sort_keys=True))
     except (sender.InstallError, OSError, ValueError) as exc:
         print(f"parked sender flow refused: {exc}", file=sys.stderr)

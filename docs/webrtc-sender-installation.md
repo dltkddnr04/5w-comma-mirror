@@ -52,8 +52,27 @@ scope and address membership before creating files. It does not probe or
 change network interfaces; the sender rechecks the selected interface/address
 before binding and fails closed if they do not match.
 
-First review the combined plan, then pass its exact digest once to the run
-command with the same network selection:
+For a clean target, the bundled `install-and-start` command presents and
+approves the complete plan in one interactive invocation. It requires a real
+TTY and does not accept a shortened digest or piped input. Review the printed
+non-secret summary, then type the complete `approval_sha256` exactly when
+prompted:
+
+```sh
+sudo ./install.sh install-and-start '<bundle-manifest SHA-256>' \
+  --target-evidence /path/to/reviewed-target-evidence.json \
+  --target-evidence-sha256 '<reviewed evidence file SHA-256>' \
+  --version-code 1 --interface wlan0 \
+  --bind 192.168.25.43 --scope 192.168.25.0/24
+```
+
+This retains the same plan digest approval, target-evidence checks and
+transaction rollback as the two-command review flow below. If the approval
+does not match, installation does not run; newly created first-use TLS
+enrollment remains private for the exact retry and is never replaced.
+
+For a separate review/apply workflow, first print the plan and then pass its
+exact digest to the run command with the same network selection:
 
 ```sh
 sudo ./install.sh plan-parked-run '<bundle-manifest SHA-256>' \
