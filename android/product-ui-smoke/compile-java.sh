@@ -12,5 +12,5 @@ peer="$repo/android/native-receiver/java/com/nemesis/viewer/diagnostic"
 surface="$repo/android/receiver-surface/java/com/nemesis/viewer/diagnostic"
 "${java_bin}javac" --release 8 -classpath "$platform" -d "$2" \
     "$here/ProductUiInstrumentation.java" "$product/MainActivity.java" "$product/diagnostic/"*.java \
-    "$viewer/Discovery.java" "$viewer/LanOfferClient.java" "$viewer/LanPairingClient.java" "$viewer/ViewerSession.java" \
+    "$viewer/Discovery.java" "$viewer/FeedPlaybackState.java" "$viewer/LanOfferClient.java" "$viewer/LanPairingClient.java" "$viewer/ViewerSession.java" \
     "$peer/DiagnosticPeer.java" "$peer/NativeReceiver.java" "$surface/AnnexBInput.java" "$surface/SurfaceDecoder.java"
