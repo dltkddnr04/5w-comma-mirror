@@ -1,4 +1,7 @@
+import contextlib
 import hashlib
+import importlib.util
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -11,6 +14,7 @@ from unittest.mock import patch
 from scripts import package_webrtc_sender_bundle as packager
 from scripts import stage_webrtc_sender as stager
 from scripts import verify_webrtc_sender_bundle as verifier
+from scripts import install_webrtc_sender as installer
 
 
 def _fake_aarch64_elf(payload=b"bundle-test"):
@@ -89,8 +93,110 @@ class WebRTCSenderBundleTests(unittest.TestCase):
             self.assertIn("--interface", parked_help.stdout)
             self.assertIn("--bind", parked_help.stdout)
             self.assertIn("--scope", parked_help.stdout)
-            self.assertFalse((bundle / "scripts/collect_webrtc_target_evidence.py").exists())
+            self.assertTrue((bundle / "scripts/collect_webrtc_target_evidence.py").is_file())
             self.assertFalse((bundle / "scripts/rehearse_webrtc_sender_bundle.py").exists())
+            collected = subprocess.run(
+                [str(bundle / "install.sh"), "collect-target", manifest_sha],
+                cwd=bundle, capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(collected.returncode, 0, collected.stderr)
+            self.assertIn('"report_kind": "diagnostic-not-install-evidence"', collected.stdout)
+            self.assertIn('"v4l_device_opened_or_streamed": false', collected.stdout)
+            prepared = subprocess.run(
+                [str(bundle / "install.sh"), "prepare-target-evidence", manifest_sha,
+                 "--reviewed-agnos-release", "20.6"],
+                cwd=bundle, capture_output=True, text=True, timeout=20,
+            )
+            self.assertNotEqual(prepared.returncode, 0,
+                                "host without target facts must not produce install evidence")
+            self.assertNotIn('"evidence_scope": "inactive-placement-only"', prepared.stdout)
+            activation = subprocess.run(
+                [str(bundle / "install.sh"), "prepare-activation-evidence", manifest_sha,
+                 "--reviewed-agnos-release", "20.6"],
+                cwd=bundle, capture_output=True, text=True, timeout=20,
+            )
+            self.assertNotEqual(activation.returncode, 0,
+                                "the shipped activation command must require its separate reviewed observation")
+            self.assertEqual(activation.stdout, "")
+            self.assertIn("reviewed one-session encoder observation is required", activation.stderr)
+
+            # Run the exact collector shipped in the extracted archive through
+            # its activation CLI. Local probes and operator observation are
+            # mocked as fixture evidence and must remain synthetic/rejected by
+            # the production validator.
+            collector_path = bundle / "scripts/collect_webrtc_target_evidence.py"
+            spec = importlib.util.spec_from_file_location("bundled_target_collector", collector_path)
+            bundled_collector = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(bundled_collector)
+            commit = "62258a0d7ca1cbcf2267013bf2f77319fddb3ba0"
+            report = {
+                "report_kind": "diagnostic-not-install-evidence", "synthetic_root": True,
+                "installer_fields": {
+                    "architecture": {"status": "measured", "value": "aarch64"},
+                    "init_system": {"status": "measured", "value": "systemd"},
+                    "openpilot_root": {"status": "measured", "value": "/data/openpilot"},
+                    "zoompilot_commit": {"status": "measured", "value": commit},
+                    "service_account": {"status": "measured", "value": "comma"},
+                    "service_uid": {"status": "measured", "value": 1000},
+                    "service_gid": {"status": "measured", "value": 44},
+                    "primary_group": {"status": "measured", "value": "comma"},
+                    "unit_directory": {"status": "measured", "value": "/run/systemd/system"},
+                    "systemctl_path": {"status": "measured", "value": "/usr/bin/systemctl",
+                                       "details": {"uid": 0, "gid": 0, "mode": 0o755}},
+                    "systemctl_sha256": {"status": "measured", "value": "a" * 64},
+                    "data_mount": {"status": "unknown", "value": {"path": "/data", "filesystem": "ext4"},
+                                   "details": {"mount_flag_suggests_rw": True}},
+                },
+            }
+            runtime = {"effective_uid": 1000, "effective_gid": 44,
+                       "service_groups": ["comma", "video"], "python_version": "3.12.3",
+                       "python_imports": list(bundled_collector.REQUIRED_IMPORTS),
+                       "data_write_rename": True,
+                       "v4l2": {"driver": "msm_vidc_driver", "card": "msm_vidc_venc",
+                                "input_format": "NV12", "output_format": "H264",
+                                "read_only_query_succeeded": True}}
+            observation = {
+                "schema": bundled_collector.ENCODER_OBSERVATION_SCHEMA, "operator_reviewed": True,
+                "observed_at_utc": "2026-12-06T00:00:00Z",
+                "method": "parked-synthetic-frame-one-session",
+                "target": {"agnos_release": "20.6", "architecture": "aarch64",
+                           "openpilot_root": "/data/openpilot", "zoompilot_commit": commit,
+                           "service_uid": 1000, "service_gid": 44},
+                "encoder": {"driver": "msm_vidc_driver", "card": "msm_vidc_venc",
+                            "input_format": "NV12", "output_format": "H264",
+                            "sps_profile": "ConstrainedBaseline", "entropy": "CAVLC",
+                            "one_session_output_verified": True},
+            }
+            evidence_args = ["--prepare-activation-evidence", "--reviewed-agnos-release", "20.6",
+                             "--encoder-observation", str(base / "observed.json")]
+            output = io.StringIO()
+            with patch.object(bundled_collector, "collect", return_value=report), \
+                    patch.object(bundled_collector, "_live_activation_probes", return_value=runtime), \
+                    patch.object(bundled_collector, "read_encoder_observation", return_value=observation), \
+                    contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(bundled_collector.main(evidence_args), 0)
+            generated = json.loads(output.getvalue())
+            installer.validate_target_evidence(generated, allow_synthetic=True)
+            self.assertTrue(generated["synthetic"])
+            with self.assertRaisesRegex(installer.InstallError, "synthetic"):
+                installer.validate_target_evidence(generated)
+
+            output = io.StringIO()
+            with patch.object(bundled_collector, "collect", return_value=report), \
+                    contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(bundled_collector.main(
+                    ["--prepare-activation-evidence", "--reviewed-agnos-release", "20.6"]), 1)
+            self.assertEqual(output.getvalue(), "")
+
+            invalid = {**observation, "encoder": {**observation["encoder"],
+                                                   "one_session_output_verified": False}}
+            output = io.StringIO()
+            with patch.object(bundled_collector, "collect", return_value=report), \
+                    patch.object(bundled_collector, "_live_activation_probes", return_value=runtime), \
+                    patch.object(bundled_collector, "read_encoder_observation", return_value=invalid), \
+                    contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(bundled_collector.main(evidence_args), 1)
+            self.assertEqual(output.getvalue(), "")
 
             rehearsal = subprocess.run(
                 [sys.executable, str(Path(__file__).resolve().parents[1] /
@@ -108,6 +214,7 @@ class WebRTCSenderBundleTests(unittest.TestCase):
             self.assertEqual(report["start_failure_rollback"], "pass")
             self.assertEqual(report["pinned_hook_plan_install_idempotence_rollback"], "pass")
             self.assertEqual(report["parked_install_run"], "pass")
+            self.assertEqual(report["placement_evidence_to_full_parked_run"], "pass")
             self.assertEqual(report["parked_repeat_noop"], "pass")
             self.assertEqual(report["parked_start_failure_rollback"], "pass")
             self.assertEqual(report["unowned_state_preserved"], "pass")

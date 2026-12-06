@@ -399,10 +399,17 @@ def plan_deploy(installer: sender.SenderInstaller, bundle_root: Path, bundle_sha
                 enrollment_dir: Path, *, interface: str | None = None,
                 bind: str | None = None, scope: str | None = None,
                 allow_initial_enrollment: bool = True) -> tuple[dict, str, dict]:
+    sender.validate_target_evidence(evidence, allow_synthetic=installer.allow_synthetic)
     verified = bundle_verifier.verify(bundle_root, bundle_sha)
     stage = Path(bundle_root) / "payload" / sender.PRODUCT
     stage_manifest_sha = _sha((stage / stager.MANIFEST).read_bytes())
     current, current_sha = installer._current(evidence)
+    placement_completion = bool(
+        current is not None and current.get("status") == "installed"
+        and current.get("schema") == 2 and current.get("evidence_schema_version") == 2
+        and current.get("version_code") == version_code
+        and current.get("source_manifest_sha256") == stage_manifest_sha
+    )
     if current is None:
         preexisting_service = installer.service_boundary.inspect(stager.UNIT.encode("utf-8"))
         if (preexisting_service["registered"] or preexisting_service["active"]
@@ -411,11 +418,61 @@ def plan_deploy(installer: sender.SenderInstaller, bundle_root: Path, bundle_sha
     supplied, enrollment_sha = _load_or_create_enrollment(
         enrollment_dir, expected_uid=evidence["service_uid"], expected_gid=evidence["service_gid"],
         interface=interface, bind=bind, scope=scope,
-        allow_create=allow_initial_enrollment and current is None)
+        allow_create=allow_initial_enrollment and (current is None or placement_completion))
     lan_config = sender._strict_json(supplied["private/lan.json"], "private LAN enrollment")
     lan_selection = {"interface": lan_config["interface"],
                      "bind": lan_config["bind"], "scope": lan_config["scope"]}
     if current is not None:
+        if placement_completion:
+            service_state = installer.service_boundary.inspect(stager.UNIT.encode("utf-8"))
+            if service_state["registered"] or service_state["active"] or service_state["boot_enabled"]:
+                raise sender.InstallError("inactive placement unexpectedly has project service state")
+            private_entries = set(installer.fs.listdir(f"{sender.DEST}/{sender.PRIVATE}"))
+            if private_entries:
+                if private_entries != {Path(name).name for name in ENROLLMENT_FILES}:
+                    raise sender.InstallError("inactive placement has partial or unknown enrollment files")
+                if (_installed_enrollment_digest(installer, evidence["service_uid"], evidence["service_gid"])
+                        != enrollment_sha):
+                    raise sender.InstallError("installed LAN enrollment differs; trust will not be replaced")
+                enrollment_already_installed = True
+            else:
+                enrollment_already_installed = False
+            hook_plan, hook_sha = hook.make_plan(
+                _openpilot_root(installer, evidence), "install", bundle_manifest_sha256=bundle_sha,
+                target_evidence_sha256=evidence_sha)
+            if hook_plan["state"] not in {"absent", "installed"}:
+                raise sender.InstallError("capture hook state is not recognized for placement completion")
+            activation_plan = installer._service_plan(
+                "activate", current_sha, evidence_sha, stager.UNIT.encode("utf-8"), service_state)
+            activation_sha = _sha(_canonical(activation_plan))
+            plan = {
+                "schema": 1, "product": sender.PRODUCT,
+                "operation": "complete-inactive-placement-after-full-evidence",
+                "bundle_manifest_sha256": bundle_sha,
+                "stage_manifest_sha256": stage_manifest_sha,
+                "target_evidence_sha256": evidence_sha, "version_code": version_code,
+                "current_manifest_sha256": current_sha,
+                "capture_hook_plan_sha256": hook_sha,
+                "activation_plan_sha256": activation_sha,
+                "enrollment_sha256": enrollment_sha, "lan_selection": lan_selection,
+                "viewer_enrollment_export": (str(Path(enrollment_dir) / ENROLLMENT_EXPORT)
+                                             if (Path(enrollment_dir) / ENROLLMENT_EXPORT).is_file() else None),
+                "unit_sha256": _sha(stager.UNIT.encode("utf-8")),
+                "readiness_timeout_seconds": sender.SENDER_READY_TIMEOUT_SECONDS,
+                "boot_enable": False,
+                "package_placement": "already-installed-inactive",
+                "private_enrollment_already_installed": enrollment_already_installed,
+                "ui_process_restart": "never; use the supported parked UI lifecycle if the exact hook was newly installed",
+            }
+            return plan, _sha(_canonical(plan)), {
+                "stage": stage, "stage_manifest_sha256": stage_manifest_sha,
+                "install_plan_sha256": None, "supplied": supplied,
+                "enrollment_sha256": enrollment_sha, "lan_selection": lan_selection,
+                "hook_plan": hook_plan, "hook_plan_sha256": hook_sha,
+                "activation_plan_sha256": activation_sha,
+                "activation_only": True,
+                "enrollment_already_installed": enrollment_already_installed,
+            }
         stage_manifest_sha = _sha((stage / stager.MANIFEST).read_bytes())
         if (current.get("status") == "removed-private-retained"
                 and current.get("version_code") == version_code
@@ -562,18 +619,20 @@ def run_deploy(installer: sender.SenderInstaller, bundle_root: Path, bundle_sha:
     if context.get("no_op"):
         return {"result": "already-active-no-op", "mutations": False, "boot_enabled": False,
                 "readiness": "previously-verified-loopback-process-and-CMIP"}
-    if installer.fs.stat(sender.DEST) is not None and not context.get("retry"):
+    if (installer.fs.stat(sender.DEST) is not None
+            and not context.get("retry") and not context.get("activation_only")):
         raise sender.InstallError("sender destination changed after review; no deployment mutation made")
     installed = False
     openpilot_root = _openpilot_root(installer, evidence)
     hook_was_absent = context["hook_plan"].get("state") == "absent"
     phase = "inactive-package-placement"
     try:
-        installer.apply_install(context["stage"], context["stage_manifest_sha256"], evidence,
-                                evidence_sha, version_code, context["install_plan_sha256"])
-        installed = True
+        if not context.get("activation_only"):
+            installer.apply_install(context["stage"], context["stage_manifest_sha256"], evidence,
+                                    evidence_sha, version_code, context["install_plan_sha256"])
+            installed = True
         phase = "private-enrollment-placement"
-        if not context.get("retry"):
+        if not context.get("retry") and not context.get("enrollment_already_installed"):
             for relative, data in sorted(context["supplied"].items()):
                 installer.fs.write_new(f"{sender.DEST}/{relative}", data, 0o600,
                                        evidence["service_uid"], evidence["service_gid"])

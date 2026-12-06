@@ -114,6 +114,41 @@ class WebRTCSenderInstallTest(unittest.TestCase):
         return app.apply_install(self.stage, self.manifest_sha, self.evidence,
                                  self.evidence_sha, version, approved)
 
+    def test_inactive_placement_install_can_later_use_full_evidence_without_encoder_claim(self):
+        placement = {
+            "schema_version": 2, "evidence_scope": "inactive-placement-only", "synthetic": True,
+            "agnos_release": "20.6", "agnos_release_source": "operator-reviewed target identification",
+            "architecture": "aarch64", "init_system": "systemd", "openpilot_root": "/data/openpilot",
+            "zoompilot_commit": "62258a0d7ca1cbcf2267013bf2f77319fddb3ba0",
+            "service_account": "comma", "service_uid": self.evidence["service_uid"],
+            "service_gid": self.evidence["service_gid"], "primary_group": "comma",
+            "unit_directory": "/run/systemd/system", "systemctl_path": "/usr/bin/systemctl",
+            "systemctl_sha256": "0" * 64, "video_capability": "unknown",
+        }
+        placement_sha = _sha(_canonical(placement))
+        app = self._app()
+        plan, plan_sha, _ = app.plan_install(
+            self.stage, self.manifest_sha, placement, placement_sha, 1)
+        self.assertEqual(plan["activation"], "inactive")
+        self.assertEqual(plan["unit_registration"], "none")
+        self.assertEqual(app.apply_install(self.stage, self.manifest_sha, placement,
+                                           placement_sha, 1, plan_sha), "installed-inactive")
+        state, _ = app._current(self.evidence)
+        self.assertEqual(state["status"], "installed")
+        self.assertEqual(state["schema"], 2)
+        status = app.service_status(placement, placement_sha)
+        self.assertTrue(status["installed"])
+        self.assertFalse(status["registered"])
+        self.assertFalse(status["active"])
+        with self.assertRaises(install.InstallError):
+            install.validate_target_evidence(placement, allow_synthetic=True)
+        # A later full evidence object must match the stable target identity;
+        # the strict activation validator still checks its complete encoder data.
+        full, full_sha = self.evidence, self.evidence_sha
+        install.validate_target_evidence(full, allow_synthetic=True)
+        remove_plan, _remove_sha = app.plan_remove(full, full_sha)
+        self.assertEqual(remove_plan["operation"], "remove-preserving-private")
+
     def _installed_with_private_lan(self):
         app = self._app()
         self._install(app, 1)

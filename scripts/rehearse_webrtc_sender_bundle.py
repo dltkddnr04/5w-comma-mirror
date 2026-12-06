@@ -304,6 +304,57 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
         finally:
             parked_fs.close()
 
+        # Exercise the supported two-phase route: collector-shaped placement
+        # facts may install files inactive, then only complete reviewed evidence
+        # can authorize the later hook/enrollment/service transaction.
+        placement_data = fake_root / "placement-phase-data"
+        placement_data.mkdir(mode=0o700)
+        placement_renderer_root = placement_data / "openpilot"
+        placement_renderer = fresh_renderer(placement_renderer_root)
+        placement_boundary = installer.FakeServiceBoundary()
+        placement_fs, placement_app = new_flow_app(
+            placement_data, placement_boundary, placement_renderer_root)
+        placement_evidence = {
+            "schema_version": 2, "evidence_scope": "inactive-placement-only", "synthetic": True,
+            "agnos_release": "20.6", "agnos_release_source": "operator-reviewed target identification",
+            "architecture": "aarch64", "init_system": "systemd", "openpilot_root": "/data/openpilot",
+            "zoompilot_commit": "62258a0d7ca1cbcf2267013bf2f77319fddb3ba0",
+            "service_account": "comma", "service_uid": uid, "service_gid": gid,
+            "primary_group": evidence["primary_group"], "unit_directory": "/run/systemd/system",
+            "systemctl_path": "/usr/bin/systemctl", "systemctl_sha256": "0" * 64,
+            "video_capability": "unknown",
+        }
+        placement_sha = _sha(_canonical(placement_evidence))
+        placement_version = version_code + 10
+        try:
+            placement_plan, placement_plan_sha, _ = placement_app.plan_install(
+                stage, stage_manifest_sha, placement_evidence, placement_sha, placement_version)
+            if (placement_plan["activation"] != "inactive"
+                    or placement_plan["unit_registration"] != "none"):
+                raise ValueError("partial placement evidence authorized activation")
+            placement_app.apply_install(stage, stage_manifest_sha, placement_evidence,
+                                        placement_sha, placement_version, placement_plan_sha)
+            full_enrollment = enrollment_fixture(fake_root / "placement-phase-enrollment")
+            with patch.object(install_capture, "UPSTREAM_BLOB", synthetic_renderer_sha), \
+                    patch.object(install_capture, "SETTINGS_UPSTREAM_BLOB", synthetic_settings_sha), \
+                    redirect_stdout(io.StringIO()):
+                full_plan, full_plan_sha, full_context = parked_flow.plan_deploy(
+                    placement_app, bundle_root, expected_bundle_sha256, evidence, evidence_sha,
+                    placement_version, full_enrollment, **lan_options)
+                if (full_plan["operation"] != "complete-inactive-placement-after-full-evidence"
+                        or not full_context["activation_only"]):
+                    raise ValueError("full evidence did not select the separated activation transaction")
+                full_result = parked_flow.run_deploy(
+                    placement_app, bundle_root, expected_bundle_sha256, evidence, evidence_sha,
+                    placement_version, full_enrollment, full_plan_sha, **lan_options)
+            if (full_result["result"] != "active-manual-only"
+                    or full_result["media_frames_verified"]
+                    or not placement_boundary.active or placement_boundary.boot_enabled
+                    or placement_app.service_status(evidence, evidence_sha)["service"] != "active"):
+                raise ValueError("full-evidence activation of inactive placement failed")
+        finally:
+            placement_fs.close()
+
         failed_flow_data = fake_root / "failed-flow-data"
         failed_flow_data.mkdir(mode=0o700)
         failed_renderer_root = failed_flow_data / "openpilot"
@@ -392,6 +443,7 @@ def rehearse(bundle_root: Path, expected_bundle_sha256: str, version_code: int) 
         "fixed_ui_socket": "pass", "start_failure_rollback": "pass",
         "pinned_hook_plan_install_idempotence_rollback": "pass",
         "parked_install_run": "pass", "parked_repeat_noop": "pass",
+        "placement_evidence_to_full_parked_run": "pass",
         "parked_start_failure_rollback": "pass",
         "unowned_state_preserved": "pass", "system_manager_invocations": 0,
         "boot_enable": False, "hardware_acceptance": "not-run", "release_eligible": False,

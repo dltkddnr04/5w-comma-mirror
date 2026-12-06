@@ -9,6 +9,9 @@ usage() {
   cat >&2 <<'EOF'
 usage:
   ./install.sh verify <bundle-manifest-sha256>
+  ./install.sh collect-target <bundle-manifest-sha256>
+  ./install.sh prepare-target-evidence <bundle-manifest-sha256> --reviewed-agnos-release 20.6
+  ./install.sh prepare-activation-evidence <bundle-manifest-sha256> --reviewed-agnos-release 20.6 --encoder-observation FILE
   ./install.sh plan-install <bundle-manifest-sha256> --target-evidence FILE --target-evidence-sha256 SHA --version-code N
   ./install.sh install <bundle-manifest-sha256> --target-evidence FILE --target-evidence-sha256 SHA --version-code N --approve-plan-sha256 SHA
   ./install.sh status <bundle-manifest-sha256> --target-evidence FILE --target-evidence-sha256 SHA
@@ -54,6 +57,15 @@ STAGE_SHA=$(sha256sum "$STAGE/manifest.json" | awk '{print $1}')
 cd "$ROOT"
 
 case "$COMMAND" in
+  collect-target)
+    [ "$#" -eq 0 ] || usage
+    exec python3 -I -B "$ROOT/scripts/collect_webrtc_target_evidence.py" ;;
+  prepare-target-evidence)
+    exec python3 -I -B "$ROOT/scripts/collect_webrtc_target_evidence.py" \
+      --prepare-inactive-placement "$@" ;;
+  prepare-activation-evidence)
+    exec python3 -I -B "$ROOT/scripts/collect_webrtc_target_evidence.py" \
+      --prepare-activation-evidence "$@" ;;
   plan-install)
     exec python3 -E -s -B -m scripts.install_webrtc_sender plan --stage "$STAGE" \
       --manifest-sha256 "$STAGE_SHA" "$@" ;;

@@ -777,6 +777,62 @@ def validate_target_evidence(evidence: dict, *, allow_synthetic: bool = False) -
     return evidence
 
 
+PLACEMENT_EVIDENCE_KEYS = {
+    "schema_version", "evidence_scope", "synthetic", "agnos_release", "agnos_release_source",
+    "architecture", "init_system", "openpilot_root", "zoompilot_commit", "service_account",
+    "service_uid", "service_gid", "primary_group", "unit_directory", "systemctl_path",
+    "systemctl_sha256", "video_capability",
+}
+
+
+def validate_inactive_placement_evidence(evidence: dict, *, allow_synthetic: bool = False) -> dict:
+    """Validate facts sufficient only for inactive payload placement/removal.
+
+    The schema deliberately carries no encoder capability. It cannot authorize
+    registration, service start, or media publication; those continue to require
+    the complete v1 target evidence and its encoder gate.
+    """
+    if (not isinstance(evidence, dict) or set(evidence) != PLACEMENT_EVIDENCE_KEYS
+            or type(evidence.get("schema_version")) is not int or evidence["schema_version"] != 2
+            or evidence.get("evidence_scope") != "inactive-placement-only"):
+        raise InstallError("target evidence is not the exact inactive-placement schema")
+    if type(evidence["synthetic"]) is not bool or (evidence["synthetic"] and not allow_synthetic):
+        raise InstallError("synthetic placement facts cannot authorize target changes")
+    if (evidence["agnos_release"] != SUPPORTED_AGNOS_RELEASE
+            or evidence["agnos_release_source"] != "operator-reviewed target identification"):
+        raise InstallError("operator-reviewed AGNOS 20.6 identification is required")
+    if (evidence["architecture"] != "aarch64" or evidence["init_system"] != "systemd"
+            or evidence["openpilot_root"] != "/data/openpilot"
+            or evidence["zoompilot_commit"] != "62258a0d7ca1cbcf2267013bf2f77319fddb3ba0"):
+        raise InstallError("observed target does not match the pinned inactive-placement scope")
+    if (evidence["service_account"] != "comma" or type(evidence["service_uid"]) is not int
+            or evidence["service_uid"] <= 0 or type(evidence["service_gid"]) is not int
+            or evidence["service_gid"] <= 0 or not isinstance(evidence["primary_group"], str)
+            or not evidence["primary_group"]):
+        raise InstallError("observed comma account identity is incomplete")
+    if (evidence["unit_directory"] != SYSTEMD_UNIT_DIRECTORY
+            or evidence["systemctl_path"] not in SYSTEMCTL_CANDIDATES
+            or not isinstance(evidence["systemctl_sha256"], str)
+            or not DIGEST.fullmatch(evidence["systemctl_sha256"])):
+        raise InstallError("fixed systemd runtime path and systemctl digest are required")
+    if evidence["video_capability"] != "unknown":
+        raise InstallError("inactive placement evidence cannot claim encoder or video capability")
+    return evidence
+
+
+def validate_install_evidence(evidence: dict, *, allow_synthetic: bool = False) -> dict:
+    if isinstance(evidence, dict) and evidence.get("schema_version") == 2:
+        return validate_inactive_placement_evidence(evidence, allow_synthetic=allow_synthetic)
+    return validate_target_evidence(evidence, allow_synthetic=allow_synthetic)
+
+
+def target_identity_sha256(evidence: dict) -> str:
+    """Bind installed ownership to stable host identity across evidence phases."""
+    fields = ("agnos_release", "architecture", "init_system", "openpilot_root", "zoompilot_commit",
+              "service_account", "service_uid", "service_gid", "primary_group")
+    return _sha(_canonical({name: evidence[name] for name in fields}))
+
+
 def validate_runtime_identity(evidence: dict, *, system: str | None = None, machine: str | None = None,
                               account_lookup=None, group_lookup=None, group_ids=None):
     """Match reviewed evidence to this running Linux ARM64 target."""
@@ -790,12 +846,22 @@ def validate_runtime_identity(evidence: dict, *, system: str | None = None, mach
     try:
         account = account_lookup(evidence["service_account"])
         primary_group = group_lookup(account.pw_gid).gr_name
-        observed_groups = {group_lookup(gid).gr_name for gid in group_ids(account.pw_name, account.pw_gid)}
+        observed_groups = (None if evidence.get("schema_version") == 2 else
+                           {group_lookup(gid).gr_name for gid in group_ids(account.pw_name, account.pw_gid)})
     except (KeyError, OSError, AttributeError) as exc:
         raise InstallError("cannot resolve the local comma account and groups") from exc
     if (account.pw_uid != evidence["service_uid"] or account.pw_gid != evidence["service_gid"]
-            or primary_group != evidence["primary_group"]
-            or observed_groups != set(evidence["service_groups"])):
+            or primary_group != evidence["primary_group"]):
+        raise InstallError("local comma UID/GID/groups differ from reviewed target evidence")
+    if evidence.get("schema_version") == 2:
+        # Placement evidence intentionally omits effective supplementary groups;
+        # they are checked again by the full activation evidence gate.
+        from scripts import collect_webrtc_target_evidence as collector
+        if (collector.read_pid1_comm(Path("/")) != b"systemd\n"
+                or collector._git_commit(Path("/"), evidence["openpilot_root"]) != evidence["zoompilot_commit"]):
+            raise InstallError("local init manager or ZoomPilot checkout differs from placement evidence")
+        return
+    if observed_groups != set(evidence["service_groups"]):
         raise InstallError("local comma UID/GID/groups differ from reviewed target evidence")
 
 
@@ -978,14 +1044,28 @@ class SenderInstaller:
         base_keys = {"schema", "product", "status", "activation", "version_code", "source_manifest_sha256",
                      "target_evidence_sha256", "approved_plan_sha256", "service_account", "service_uid",
                      "service_gid", "private_directory", "owned_files"}
-        if (set(state) != base_keys or type(state.get("schema")) is not int
-                or state.get("schema") != 1 or state.get("product") != PRODUCT):
+        state_schema = state.get("schema")
+        schema2_keys = base_keys | {"target_identity_sha256", "evidence_schema_version"}
+        if (not isinstance(state, dict) or type(state_schema) is not int
+                or state_schema not in {1, 2} or set(state) != (base_keys if state_schema == 1 else schema2_keys)
+                or state.get("product") != PRODUCT):
             raise InstallError("managed sender manifest schema is not recognized")
         for field in ("source_manifest_sha256", "target_evidence_sha256", "approved_plan_sha256"):
             if not isinstance(state[field], str) or not DIGEST.fullmatch(state[field]):
                 raise InstallError("managed sender manifest contains an invalid digest")
-        if state["target_evidence_sha256"] != _sha(_canonical(evidence)):
-            raise InstallError("target evidence changed since this sender tree was installed")
+        if state_schema == 1:
+            if state["target_evidence_sha256"] != _sha(_canonical(evidence)):
+                raise InstallError("target evidence changed since this sender tree was installed")
+        elif (not isinstance(state["target_identity_sha256"], str)
+              or not DIGEST.fullmatch(state["target_identity_sha256"])
+              or type(state["evidence_schema_version"]) is not int
+              or state["evidence_schema_version"] not in {1, 2}):
+            raise InstallError("managed sender target identity declaration is invalid")
+        elif state["evidence_schema_version"] == 1:
+            if state["target_evidence_sha256"] != _sha(_canonical(evidence)):
+                raise InstallError("full target evidence changed since this sender tree was installed")
+        elif state["target_identity_sha256"] != target_identity_sha256(evidence):
+            raise InstallError("target identity differs from the installed sender tree")
         if type(state.get("version_code")) is not int or state["version_code"] < 1:
             raise InstallError("managed sender version code is invalid")
         if state["activation"] != "inactive" or state["service_account"] != evidence["service_account"]:
@@ -1067,7 +1147,7 @@ class SenderInstaller:
 
     def plan_install(self, stage_root: Path, expected_manifest_sha256: str,
                      evidence: dict, expected_evidence_sha256: str, version_code: int) -> tuple[dict, str, dict]:
-        validate_target_evidence(evidence, allow_synthetic=self.allow_synthetic)
+        validate_install_evidence(evidence, allow_synthetic=self.allow_synthetic)
         evidence_sha = _sha(_canonical(evidence))
         if evidence_sha != expected_evidence_sha256:
             raise InstallError("target-evidence digest mismatch")
@@ -1092,7 +1172,7 @@ class SenderInstaller:
         return plan, _sha(_canonical(plan)), bundle
 
     def plan_remove(self, evidence: dict, expected_evidence_sha256: str) -> tuple[dict, str]:
-        validate_target_evidence(evidence, allow_synthetic=self.allow_synthetic)
+        validate_install_evidence(evidence, allow_synthetic=self.allow_synthetic)
         evidence_sha = _sha(_canonical(evidence))
         if evidence_sha != expected_evidence_sha256:
             raise InstallError("target-evidence digest mismatch")
@@ -1111,9 +1191,11 @@ class SenderInstaller:
                          approved_sha: str, version_code: int) -> dict:
         owned = _target_owned_entries(bundle, self.fs)
         return {
-            "schema": 1, "product": PRODUCT, "status": "installed", "activation": "inactive",
+            "schema": 2, "product": PRODUCT, "status": "installed", "activation": "inactive",
             "version_code": version_code, "source_manifest_sha256": bundle["manifest_sha256"],
             "target_evidence_sha256": evidence_sha, "approved_plan_sha256": approved_sha,
+            "target_identity_sha256": target_identity_sha256(evidence),
+            "evidence_schema_version": evidence["schema_version"],
             "service_account": evidence["service_account"], "service_uid": evidence["service_uid"],
             "service_gid": evidence["service_gid"],
             "private_directory": {"path": PRIVATE, "mode": 0o700,
@@ -1173,10 +1255,12 @@ class SenderInstaller:
                 new_state_sha = _sha(_target_state_bytes(state))
             else:
                 state = {
-                    "schema": 1, "product": PRODUCT, "status": "removed-private-retained",
+                    "schema": 2, "product": PRODUCT, "status": "removed-private-retained",
                     "activation": "inactive", "version_code": current["version_code"],
                     "source_manifest_sha256": current["source_manifest_sha256"],
                     "target_evidence_sha256": evidence_sha, "approved_plan_sha256": plan_sha,
+                    "target_identity_sha256": target_identity_sha256(evidence),
+                    "evidence_schema_version": evidence["schema_version"],
                     "service_account": evidence["service_account"], "service_uid": evidence["service_uid"],
                     "service_gid": evidence["service_gid"],
                     "private_directory": {"path": PRIVATE, "mode": 0o700,
@@ -1317,12 +1401,12 @@ class SenderInstaller:
         self.fs.rmdir(TXN)
 
     def recover(self, evidence: dict) -> str:
-        validate_target_evidence(evidence, allow_synthetic=self.allow_synthetic)
+        validate_install_evidence(evidence, allow_synthetic=self.allow_synthetic)
         with self.fs.transaction_lock():
             return self._recover_locked(evidence)
 
     def _recover_locked(self, evidence: dict) -> str:
-        validate_target_evidence(evidence, allow_synthetic=self.allow_synthetic)
+        validate_install_evidence(evidence, allow_synthetic=self.allow_synthetic)
         self.service_boundary.assert_inactive_and_unregistered()
         txn_info = self.fs.stat(TXN)
         if txn_info is None:
@@ -1605,7 +1689,7 @@ class SenderInstaller:
             return "service-inactive-unregistered"
 
     def service_status(self, evidence: dict, expected_evidence_sha256: str) -> dict:
-        validate_target_evidence(evidence, allow_synthetic=self.allow_synthetic)
+        validate_install_evidence(evidence, allow_synthetic=self.allow_synthetic)
         evidence_sha = _sha(_canonical(evidence))
         if evidence_sha != expected_evidence_sha256:
             raise InstallError("target-evidence digest mismatch")
@@ -1657,7 +1741,7 @@ def _read_evidence_cli(path: Path, expected_digest: str) -> tuple[dict, str]:
     if _sha(data) != expected_digest:
         raise InstallError("target-evidence digest mismatch")
     evidence = _strict_json(data, "target evidence")
-    validate_target_evidence(evidence)
+    validate_install_evidence(evidence)
     return evidence, _sha(_canonical(evidence))
 
 
@@ -1721,6 +1805,13 @@ def _cli(argv=None) -> int:
         parser.error("required AGNOS /data directory is missing or unsafe")
     try:
         evidence, evidence_sha = _read_evidence_cli(args.target_evidence, args.target_evidence_sha256)
+        placement_actions = {"plan", "apply", "plan-remove", "remove", "recover", "status-service"}
+        if args.action in placement_actions:
+            validate_install_evidence(evidence)
+        else:
+            validate_target_evidence(evidence)
+        if evidence.get("schema_version") == 2 and args.action not in placement_actions:
+            raise InstallError("inactive-placement evidence cannot authorize service or video operations")
         validate_runtime_identity(evidence)
         with SafeRoot(Path("/data"), expected_uid=0, expected_gid=0) as fs:
             boundary = SystemdProjectBoundary(evidence["systemctl_path"], evidence["systemctl_sha256"])

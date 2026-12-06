@@ -6,7 +6,7 @@ The trusted-main `webrtc-sender-stage-unsigned` artifact includes
 `comma-mirror-webrtc-sender-installer-unsigned.tar.gz`. It bundles the
 installer, its Python modules, the exact inactive ARM64 payload, hook helpers,
 and this guide. The artifact-level `SHA256SUMS` covers the archive and
-`SENDER-BUNDLE-MANIFEST-SHA256` is the bundle's canonical-manifest digest.
+`BUNDLE-MANIFEST-SHA256` is the bundle's canonical-manifest digest.
 These are integrity values, not signatures. Obtain the artifact and expected
 manifest digest from the reviewed CI run over a trusted channel; never accept
 a digest merely because it came from the same untrusted archive.
@@ -80,8 +80,10 @@ method and do not paste its contents into a terminal, issue, log, or release
 artifact. The first run leaves this local
 owner-only enrollment directory in place for exact retries and recovery.
 
-This combined action accepts only a clean first WebRTC install. It places the
-payload, copies only the three bounded owner-only server enrollment files, installs
+This combined action accepts a clean first WebRTC install or the exact
+inactive schema-v2 placement above. For a clean install it places the payload;
+for a reviewed placement it leaves that payload unchanged. It copies only the
+three bounded owner-only server enrollment files, installs
 the exact pinned hook when absent, registers the project unit for this boot
 only, starts it manually, and waits at most 30 seconds for the loopback
 readiness API and local CMIP publisher connection. The readiness result does
@@ -228,19 +230,127 @@ manifest and target-evidence digests over a trusted channel. The apply command
 also requires the exact plan digest printed by the plan command. Neither hash
 is a substitute for review or a protected release signature.
 
-## Required target evidence
+## Prepare clean-install evidence
 
 ### Evidence requirements
 
-The installer bundle contains no test or diagnostic utility. The repository's
-optional `scripts/collect_webrtc_target_evidence.py` is not part of the runtime
-package and never emits install authorization. Do not treat a read-only report,
-path presence, or synthetic CI fixture as target evidence. The install flow
-requires an independently reviewed evidence object with no unknown fields;
-this remains a separate parked acceptance gate.
+The combined archive now contains the same bounded read-only collector used by
+the repository. On the target, after independently checking the archive and
+bundle-manifest digests, prepare **inactive-placement-only** evidence:
 
-The JSON evidence input has a strict schema. It must be created from read-only
-inspection of the intended, parked comma four and include the exact AGNOS
+```sh
+umask 077
+./install.sh prepare-target-evidence '<bundle manifest SHA-256>' \
+  --reviewed-agnos-release 20.6 > target-placement-evidence.json
+sha256sum target-placement-evidence.json
+```
+
+The command reads local metadata only and writes its JSON to stdout. Shell
+redirection creates the file with owner-only permissions. The AGNOS release is
+an explicit operator-reviewed value because the generic Ubuntu `os-release`
+does not identify the AGNOS build. Architecture, PID 1, pinned checkout,
+comma UID/GID and primary group, fixed systemctl path/digest, and unit path must
+be measured by the collector; if any are missing it refuses to emit evidence.
+The report contains no V4L capability claim: `video_capability` is always
+`unknown`.
+
+Schema-v2 evidence can authorize only inactive payload placement and its
+removal. Review the evidence file and its SHA-256, then use the ordinary
+`plan-install` / `install` commands below. The plan binds both digests and the
+exact approval remains required. The unit is not registered or started. This
+is a staged installation, not a compatible-video or first-frame acceptance.
+Later service operations still require the complete schema-v1 target evidence
+described below, including the approved encoder/session facts. Schema-v2 is
+rejected by every service, hook, LAN, and video operation. An install made
+using schema v2 can later be bound to schema-v1 evidence only when the stable
+target identity is unchanged; the installer state remains tied to that
+identity and each activation plan binds the full evidence digest. Once full
+evidence exists, the same `plan-parked-run` / `parked-run` flow can complete
+this exact inactive placement: it prepares enrollment and the pinned hook,
+then uses the separately gated manual start without replacing the payload.
+Approval binds the bundle, full evidence, network selection, hook, and service
+plan. A mismatched version, bundle, target identity, or existing enrollment
+fails closed.
+
+### Prepare complete activation evidence
+
+After a separately approved parked acceptance has observed one bounded
+synthetic-frame encode on this exact target, the same bundled entry point can
+assemble the existing strict schema-v1 evidence used by `plan-parked-run`:
+
+```sh
+umask 077
+./install.sh prepare-activation-evidence '<bundle manifest SHA-256>' \
+  --reviewed-agnos-release 20.6 \
+  --encoder-observation /path/to/reviewed-one-session-observation.json \
+  > target-activation-evidence.json
+sha256sum target-activation-evidence.json
+```
+
+Run this command as the `comma` account, without `sudo`. It performs bounded
+local checks of the service Python version and required imports, creates and
+removes one private temporary directory under `/data` to verify same-directory
+rename, and opens only the pinned V4L2 node read-only for QUERYCAP and bounded
+NV12/H264 format enumeration. It does not start ZoomPilot, systemd, the sender,
+or a camera stream. The inactive payload must already be staged so the exact
+service working directory and `zoompilot.feed_dispatcher` import are checked.
+Missing or mismatched facts produce no evidence output.
+The AGNOS release remains an explicitly reviewed operator input because the
+generic Ubuntu release file does not identify the AGNOS build.
+
+The owner-only observation JSON is a distinct prior hardware observation, not a
+value inferred by the collector. Its exact schema is:
+
+```json
+{
+  "schema": "com.dltkddnr04.webrtc-encoder-observation/v1",
+  "operator_reviewed": true,
+  "observed_at_utc": "2026-12-06T00:00:00Z",
+  "method": "parked-synthetic-frame-one-session",
+  "target": {
+    "agnos_release": "20.6",
+    "architecture": "aarch64",
+    "openpilot_root": "/data/openpilot",
+    "zoompilot_commit": "62258a0d7ca1cbcf2267013bf2f77319fddb3ba0",
+    "service_uid": 1000,
+    "service_gid": 44
+  },
+  "encoder": {
+    "driver": "msm_vidc_driver",
+    "card": "msm_vidc_venc",
+    "input_format": "NV12",
+    "output_format": "H264",
+    "sps_profile": "ConstrainedBaseline",
+    "entropy": "CAVLC",
+    "one_session_output_verified": true
+  }
+}
+```
+
+The observation must come from a separately approved parked procedure using
+synthetic pixels only, with the emitted SPS and one complete output session
+reviewed. Do not create or accept it from QUERYCAP alone, CI, or a fixture. The
+installer schema has a `max_sessions` field; this path sets it to **one** only
+after that one-session output was observed, and the product remains capped at
+one hardware encode session. It does not claim the driver maximum or prove
+recorder coexistence. The observation does not authorize an installation by
+itself: independently review the generated evidence and digest, and retain the
+observation file alongside that review. The normal exact bundle/evidence/plan
+approval and stock-service guards still apply. The procedure has not been run
+on hardware as part of this change.
+
+The read-only report mode is also available through the same bundled entry
+point with `./install.sh collect-target` only if explicitly requested; no
+separate collector package or synthetic report is accepted as target
+authorization.
+
+## Full target evidence for service activation
+
+The schema-v1 evidence object remains required before registering or starting
+the service. It must be independently reviewed and contain no unknown values.
+
+The JSON evidence input has a strict schema. It must be created from inspection
+of the intended comma four and include the exact AGNOS
 release and architecture, init system, ZoomPilot path and pinned commit,
 service account UID, primary GID/group and supplemental groups, Python version
 and imports, the canonical root-owned `systemctl` executable path and
@@ -262,11 +372,11 @@ command through inherited `PATH`.
 Do not include tokens, private keys, LAN IP addresses, camera data, or DM data.
 The SHA-256 must be reviewed separately from the JSON file.
 
-The code currently admits only the schema values listed in
+The code admits the exact schema values listed in
 `scripts/install_webrtc_sender.py`; a missing or changed target fact fails
-closed. In particular, an AGNOS version or identity value should not be guessed
-to make a plan pass. Update the compatibility contract only after collecting
-target evidence and reviewing the systemd/runtime assumptions.
+closed. Do not infer encoder formats, profile, service access, or concurrent
+session capacity from a device node or software build. The inactive placement
+path does not waive those activation requirements.
 
 ## Offline transaction tests
 
