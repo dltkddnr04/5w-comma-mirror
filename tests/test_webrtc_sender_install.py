@@ -1164,6 +1164,75 @@ class SenderReadinessBoundaryTests(unittest.TestCase):
                 boundary.wait_ready(install.SENDER_READY_TIMEOUT_SECONDS)
         sleep.assert_called_once_with(install.SENDER_READY_POLL_SECONDS)
 
+    def test_recovery_reloads_only_stale_cache_for_exact_removed_runtime_unit(self):
+        boundary = install.SystemdProjectBoundary(
+            "/usr/bin/systemctl", "0" * 64,
+            path_verifier=lambda *_: Path("/usr/bin/systemctl"))
+
+        class EmptyUnitDirectory:
+            def __enter__(self):
+                return self
+            def __exit__(self, *_args):
+                return False
+            @staticmethod
+            def stat(_name):
+                return None
+
+        boundary._unit_fs = lambda: EmptyUnitDirectory()
+        calls = []
+        answers = {
+            "LoadState": ["loaded", "not-found"],
+            "ActiveState": ["inactive", "inactive"],
+            "FragmentPath": [f"{install.SYSTEMD_UNIT_DIRECTORY}/{install.UNIT_NAME}"],
+        }
+
+        def systemctl(argv, **_kwargs):
+            args = argv[1:]
+            calls.append(args)
+            if args[0] == "show":
+                prop = next(part.split("=", 1)[1] for part in args if part.startswith("--property="))
+                return SimpleNamespace(returncode=0, stdout=answers[prop].pop(0) + "\n")
+            self.assertEqual(args, ["daemon-reload"])
+            return SimpleNamespace(returncode=0, stdout="")
+
+        with patch.object(install.subprocess, "run", side_effect=systemctl):
+            result = boundary.recover(stager.UNIT.encode("utf-8"))
+
+        self.assertEqual(result["state"], "absent")
+        self.assertFalse(result["registered"])
+        self.assertEqual(sum(args == ["daemon-reload"] for args in calls), 1)
+
+    def test_recovery_does_not_reload_a_foreign_cached_unit(self):
+        boundary = install.SystemdProjectBoundary(
+            "/usr/bin/systemctl", "0" * 64,
+            path_verifier=lambda *_: Path("/usr/bin/systemctl"))
+
+        class EmptyUnitDirectory:
+            def __enter__(self):
+                return self
+            def __exit__(self, *_args):
+                return False
+            @staticmethod
+            def stat(_name):
+                return None
+
+        boundary._unit_fs = lambda: EmptyUnitDirectory()
+        calls = []
+        properties = {"LoadState": "loaded", "ActiveState": "inactive",
+                      "FragmentPath": f"/usr/lib/systemd/system/{install.UNIT_NAME}"}
+
+        def systemctl(argv, **_kwargs):
+            args = argv[1:]
+            calls.append(args)
+            prop = next(part.split("=", 1)[1] for part in args if part.startswith("--property="))
+            return SimpleNamespace(returncode=0, stdout=properties[prop] + "\n")
+
+        with patch.object(install.subprocess, "run", side_effect=systemctl):
+            with self.assertRaisesRegex(install.InstallError, "without its owned unit file"):
+                boundary.recover(stager.UNIT.encode("utf-8"))
+
+        self.assertFalse(any(args == ["daemon-reload"] for args in calls))
+
     def test_runtime_unit_path_is_volatile_and_does_not_target_etc(self):
         self.assertEqual(install.SYSTEMD_UNIT_DIRECTORY, "/run/systemd/system")
         evidence = _evidence()

@@ -607,6 +607,18 @@ class SystemdProjectBoundary:
             if info is None:
                 load_state = self._property("LoadState")
                 active_state = self._property("ActiveState")
+                if load_state == "loaded" and active_state in {"inactive", "failed"}:
+                    # A crash or transient daemon-reload failure can happen
+                    # after unlinking our volatile unit but before systemd
+                    # drops its cached fragment. Only reconcile that cache
+                    # when systemd still names our exact runtime-owned path.
+                    # A same-named unit loaded from any other location must
+                    # remain untouched.
+                    fragment = self._property("FragmentPath")
+                    expected_path = str(self.unit_directory / UNIT_NAME)
+                    if fragment == expected_path:
+                        return {"registered": False, "active": False,
+                                "boot_enabled": False, "state": "stale-cache"}
                 if load_state != "not-found" or active_state not in {"inactive", "failed"}:
                     raise InstallError("sender is present in systemd without its owned unit file")
                 return {"registered": False, "active": False, "boot_enabled": False,
@@ -634,6 +646,8 @@ class SystemdProjectBoundary:
             if state["active"]:
                 return state
             raise InstallError("sender unit is registered but inactive; recover or deactivate first")
+        if state["state"] == "stale-cache":
+            self.recover(expected_unit)
         with self._unit_fs() as unit_fs:
             unit_fs.write_new(UNIT_NAME, expected_unit, SERVICE_UNIT_MODE, 0, 0)
         try:
@@ -689,6 +703,12 @@ class SystemdProjectBoundary:
     def recover(self, expected_unit: bytes) -> dict:
         state = self.inspect(expected_unit)
         if not state["registered"]:
+            if state["state"] == "stale-cache":
+                self._call("daemon-reload")
+                final = self.inspect(expected_unit)
+                if final["registered"] or final["active"] or final["state"] != "absent":
+                    raise InstallError("stale project unit cache did not clear after daemon-reload")
+                return final
             return state
         if state["state"] == "needs-reload":
             self._call("daemon-reload")
@@ -706,7 +726,8 @@ class SystemdProjectBoundary:
             unit_fs.unlink(UNIT_NAME)
         self._call("daemon-reload")
         final = self.inspect(expected_unit)
-        if final["registered"] or final["active"] or final["boot_enabled"]:
+        if (final["registered"] or final["active"] or final["boot_enabled"]
+                or final["state"] != "absent"):
             raise InstallError("project service removal did not finish cleanly")
         return final
 
