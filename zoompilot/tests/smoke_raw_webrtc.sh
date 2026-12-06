@@ -46,10 +46,13 @@ from pathlib import Path
 import subprocess
 import sys
 
+from zoompilot.feed_dispatcher import secondary_size
+
 stage = Path(sys.argv[1])
 result = json.loads((stage / "result.json").read_text())
 video = {row["feed"]: row for row in result["videos"]}
-for feed, size in {"ui": (320, 240), "wide": (104, 78), "narrow": (104, 78)}.items():
+secondary = secondary_size(320, 240)
+for feed, size in {"ui": (320, 240), "wide": secondary, "narrow": secondary}.items():
     actual = (video[feed]["width"], video[feed]["height"])
     assert actual == size, (feed, actual, size)
 assert not video["driver"]["tracks"]

@@ -67,6 +67,11 @@ constexpr int kBuffers = 3;
 volatile sig_atomic_t force_idr = 0;
 volatile sig_atomic_t stop_requested = 0;
 
+void native_signal_handler(int signal_number) {
+  if (signal_number == SIGUSR1) force_idr = 1;
+  else stop_requested = 1;
+}
+
 // Injectable at compile time for native/tests/fake_driver_test.cc. Production
 // builds always use the real Linux ioctl syscall.
 using IoctlHook = int (*)(int, unsigned long, void *);
@@ -653,7 +658,7 @@ bool capture_one(Device &d, const Args &a, Buffer &in, uint32_t in_index,
 
 [[maybe_unused]] int run(int argc,char **argv) {
   Args a=parse_args(argc,argv);
-  struct sigaction sa{}; sa.sa_handler=[](int sig){if(sig==SIGUSR1) force_idr=1; else stop_requested=1;}; sigemptyset(&sa.sa_mask);
+  struct sigaction sa{}; sa.sa_handler=native_signal_handler; sigemptyset(&sa.sa_mask);
   if (sigaction(SIGUSR1,&sa,nullptr) || sigaction(SIGTERM,&sa,nullptr) || sigaction(SIGINT,&sa,nullptr)) fail("could not install bounded signal handlers");
   struct sigaction pipe_sa{}; pipe_sa.sa_handler=SIG_IGN; sigemptyset(&pipe_sa.sa_mask);
   if (sigaction(SIGPIPE,&pipe_sa,nullptr)) fail("could not ignore closed output pipe");

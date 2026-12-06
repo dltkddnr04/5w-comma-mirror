@@ -11,6 +11,12 @@ std::map<uint32_t, int32_t> controls;
 unsigned int poll_calls=0, capture_eagain=0;
 uint32_t fake_rate_num=2, fake_rate_den=40;
 uint32_t fake_buffer_count=3;
+bool clamp_bitrate_control=false;
+unsigned int iframe_control_writes=0, bitrate_control_writes=0;
+std::array<unsigned long,kBuffers> capture_userptrs{};
+std::vector<uint8_t> recovery_config, recovery_idr;
+bool emit_recovery_idr=false;
+unsigned int recovery_output_index=0;
 int fake_ioctl(int, unsigned long req, void *arg) {
   seen.push_back(req);
   if (req == VIDIOC_QUERYCAP) {
@@ -38,7 +44,14 @@ int fake_ioctl(int, unsigned long req, void *arg) {
     p->parm.output.timeperframe.numerator = fake_rate_num;
     p->parm.output.timeperframe.denominator = fake_rate_den;
   } else if (req == VIDIOC_S_CTRL) {
-    auto *c = static_cast<v4l2_control *>(arg); controls[c->id] = c->value;
+    auto *c = static_cast<v4l2_control *>(arg);
+    if (c->id == V4L2_CID_MPEG_VIDEO_BITRATE) {
+      ++bitrate_control_writes;
+      controls[c->id] = clamp_bitrate_control ? c->value - 1 : c->value;
+    } else {
+      if (c->id == V4L2_CID_MPEG_VIDC_VIDEO_REQUEST_IFRAME) ++iframe_control_writes;
+      controls[c->id] = c->value;
+    }
   } else if (req == VIDIOC_G_CTRL) {
     auto *c = static_cast<v4l2_control *>(arg); c->value = controls[c->id];
   } else if (req == VIDIOC_REQBUFS) {
@@ -50,8 +63,12 @@ int fake_ioctl(int, unsigned long req, void *arg) {
     assert(b->length == 1);
     assert(b->m.planes[0].m.userptr != 0);
     assert(b->m.planes[0].reserved[0] > 0);
-    if (b->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
+    if (b->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+      assert(b->index < capture_userptrs.size());
+      capture_userptrs[b->index]=b->m.planes[0].m.userptr;
+    } else if (b->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
       assert(b->m.planes[0].bytesused == b->m.planes[0].length); // contiguous NV12 Y+UV
+    }
   } else if (req == VIDIOC_STREAMON) {
     auto *type = static_cast<v4l2_buf_type *>(arg);
     assert(*type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE || *type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
@@ -60,8 +77,26 @@ int fake_ioctl(int, unsigned long req, void *arg) {
     assert(*type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE || *type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
   } else if (req == VIDIOC_DQBUF) {
     auto *b = static_cast<v4l2_buffer *>(arg);
-    assert(b->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
-    ++capture_eagain; errno=EAGAIN; return -1;
+    if (b->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+      if (emit_recovery_idr && recovery_output_index < 2) {
+        const bool config_event=recovery_output_index==0;
+        const auto &bytes=config_event ? recovery_config : recovery_idr;
+        assert(!bytes.empty() && capture_userptrs[0]!=0);
+        memcpy(reinterpret_cast<void *>(capture_userptrs[0]),bytes.data(),bytes.size());
+        b->index=0;
+        b->m.planes[0].data_offset=0;
+        b->m.planes[0].bytesused=uint32_t(bytes.size());
+        b->flags=config_event ? V4L2_QCOM_BUF_FLAG_CODECCONFIG : 0;
+        b->timestamp.tv_sec=9;
+        b->timestamp.tv_usec=0;
+        ++recovery_output_index;
+        return 0;
+      }
+      ++capture_eagain; errno=EAGAIN; return -1;
+    }
+    assert(b->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+    b->index=0;
+    return 0;
   } else {
     assert(false && "unexpected ioctl in fake driver");
   }
@@ -90,6 +125,7 @@ int main() {
   assert(controls[V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE] == V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CAVLC);
   assert(controls[V4L2_CID_MPEG_VIDC_VIDEO_NUM_B_FRAMES] == 0);
   assert(controls[V4L2_CID_MPEG_VIDEO_BITRATE] == 1000000);
+  assert(bitrate_control_writes == 1); // one explicit requested rate, then G_CTRL readback
   d.request_keyframe();
   assert(controls[V4L2_CID_MPEG_VIDC_VIDEO_REQUEST_IFRAME] == 1);
   const std::vector<uint8_t> sps_pps={0,0,1,0x67,0x42,0xc0,0x1f,0xdc,0x0a,0x02,0xff,0x97,
@@ -161,7 +197,38 @@ int main() {
   timeout_device.capture_timeout=std::chrono::milliseconds(3); timeout_device.start();
   InputFrame timeout_frame; timeout_frame.sequence=8; timeout_frame.captured_ns=9000000000ULL;
   timeout_frame.epoch="epoch"; timeout_frame.pixels.assign(640*360*3/2,128);
-  OutputValidator timeout_validator(640,360); rejected=false;
+  OutputValidator timeout_validator(640,360);
+  events=timeout_validator.accept(true,sps_pps.data(),sps_pps.size());
+  assert(events.size()==1 && events[0].kind==OutKind::kConfig);
+  events=timeout_validator.accept(false,idr_bytes,sizeof(idr_bytes));
+  assert(events.size()==1 && events[0].kind==OutKind::kIdr);
+  assert(timeout_validator.accept(false,p_au,sizeof(p_au)).size()==1);
+  // This is the same handler registered by run(). Its next capture consumes
+  // the signal, requests a V4L2 I-frame, and accepts only the synthetic
+  // CODECCONFIG -> IDR response before reopening the output P-frame gate.
+  unsigned int iframe_before_signal=iframe_control_writes;
+  struct sigaction test_pli_action{};
+  test_pli_action.sa_handler=native_signal_handler;
+  sigemptyset(&test_pli_action.sa_mask);
+  assert(sigaction(SIGUSR1,&test_pli_action,nullptr)==0);
+  assert(raise(SIGUSR1)==0);
+  assert(force_idr==1);
+  recovery_config=sps_pps;
+  recovery_idr.assign(idr_bytes,idr_bytes+sizeof(idr_bytes));
+  recovery_output_index=0;
+  emit_recovery_idr=true;
+  const int saved_stdout=dup(STDOUT_FILENO); assert(saved_stdout>=0);
+  const int null_stdout=open("/dev/null",O_WRONLY|O_CLOEXEC); assert(null_stdout>=0);
+  assert(dup2(null_stdout,STDOUT_FILENO)>=0); close(null_stdout);
+  const bool recovered=capture_one(timeout_device,a,timeout_device.inputs[0],0,timeout_frame,timeout_validator);
+  assert(dup2(saved_stdout,STDOUT_FILENO)>=0); close(saved_stdout);
+  emit_recovery_idr=false;
+  assert(recovered && recovery_output_index==2);
+  assert(force_idr==0 && iframe_control_writes==iframe_before_signal+1);
+  assert(controls[V4L2_CID_MPEG_VIDC_VIDEO_REQUEST_IFRAME]==1);
+  assert(timeout_validator.accept(false,p_au,sizeof(p_au)).size()==1);
+  // A later blocked dequeue still times out rather than spinning forever.
+  rejected=false;
   try { capture_one(timeout_device,a,timeout_device.inputs[0],0,timeout_frame,timeout_validator); } catch (const std::runtime_error &) { rejected=true; }
   assert(rejected && poll_calls>0 && capture_eagain>0);
   timeout_device.stop(); timeout_device.fd=-1; poll_hook=real_poll;
@@ -176,6 +243,18 @@ int main() {
   try { wrong_rate.configure(a); } catch (const std::runtime_error &) { rejected=true; }
   assert(rejected);
   wrong_rate.fd=-1; fake_rate_num=2; fake_rate_den=40;
+
+  // A driver which silently clamps the requested bitrate is not accepted as
+  // the configured profile: the mandatory readback fails before allocation.
+  const auto request_buffers_before_bad_bitrate =
+      std::count(seen.begin(), seen.end(), VIDIOC_REQBUFS);
+  clamp_bitrate_control=true;
+  Device bad_bitrate; bad_bitrate.fd=14; bad_bitrate.check_driver(); rejected=false;
+  try { bad_bitrate.configure(a); } catch (const std::runtime_error &) { rejected=true; }
+  assert(rejected);
+  assert(std::count(seen.begin(), seen.end(), VIDIOC_REQBUFS)==request_buffers_before_bad_bitrate);
+  bad_bitrate.fd=-1; clamp_bitrate_control=false;
+
   fake_buffer_count=4;
   Device excessive_buffers; excessive_buffers.fd=13; excessive_buffers.check_driver(); rejected=false;
   try { excessive_buffers.configure(a); } catch (const std::runtime_error &) { rejected=true; }

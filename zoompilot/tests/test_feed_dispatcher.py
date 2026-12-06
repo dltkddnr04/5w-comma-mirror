@@ -7,6 +7,7 @@ import tempfile
 from dataclasses import replace
 import shutil
 import subprocess
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -15,7 +16,8 @@ from comma.media_contract import ClockDomain, PRIMARY, SECONDARY
 from comma.media_ipc_v3 import EncodedEnvelope
 from zoompilot.feed_coordinator import FeedCoordinator, MediaInput, RawLayout, SourceFormat
 from zoompilot.feed_dispatcher import (FeedDispatcher, LocalFrameTrace, SyntheticRoadClient, SyntheticUiReader,
-                                       MirrorIntegrationProcess, _ActiveFeed, _parse_args, _parse_keyframe_requests,
+                                       CMIPPublisher, DispatchError, MirrorIntegrationProcess, _ActiveFeed,
+                                       _parse_args, _parse_keyframe_requests,
                                        main as dispatcher_main,
                                        pack_nv12, secondary_size)
 from zoompilot.road_source import VisionIpcRoadSource
@@ -89,6 +91,158 @@ class FakePublisher:
     def publish(self, record):
         self.records.append(EncodedEnvelope.decode(record))
         return True
+
+
+def cmip_record(feed="ui", profile=PRIMARY, kind="idr", sequence=1, epoch="epoch-1",
+                captured_at_ns=None, clock_domain="monotonic_ns"):
+    return EncodedEnvelope(
+        feed_id=feed, profile=profile, kind=kind, clock_domain=clock_domain, epoch=epoch,
+        sequence=sequence, captured_at_ns=captured_at_ns or time.monotonic_ns(),
+        config=b"\x00\x00\x00\x01\x67\x42\xe0\x1f\x00\x00\x00\x01\x68\xce\x06\xe2",
+        payload=(b"\x00\x00\x00\x01\x65\x88" if kind == "idr" else b"\x00\x00\x00\x01\x41\x9a"),
+    ).encode()
+
+
+class BlockingSocket:
+    def __init__(self, *, block_first=False, fail=False):
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.sent = []
+        self.block_first = block_first
+        self.fail = fail
+        self.closed = False
+
+    def settimeout(self, _timeout):
+        pass
+
+    def sendall(self, record):
+        if self.block_first and not self.sent:
+            self.entered.set()
+            self.release.wait(2)
+        if self.fail:
+            raise OSError("synthetic socket failure")
+        self.sent.append(EncodedEnvelope.decode(record))
+
+    def shutdown(self, _how):
+        self.release.set()
+
+    def close(self):
+        self.closed = True
+
+
+class CMIPPublisherTests(unittest.TestCase):
+    def start_publisher(self, connection):
+        publisher = CMIPPublisher(("127.0.0.1", 8768), timeout_seconds=0.1)
+        with patch("zoompilot.feed_dispatcher.socket.create_connection", return_value=connection):
+            self.assertTrue(publisher.connect())
+        return publisher
+
+    def wait_for(self, predicate, message):
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            time.sleep(0.005)
+        self.fail(message)
+
+    def test_synthetic_boottime_mapping_is_not_enabled_for_real_publisher(self):
+        synthetic = CMIPPublisher(("127.0.0.1", 8768), synthetic_test=True)
+        production = CMIPPublisher(("127.0.0.1", 8768), synthetic_test=False)
+        with (patch("zoompilot.feed_dispatcher.time.CLOCK_BOOTTIME", None, create=True),
+              patch("zoompilot.feed_dispatcher.time.monotonic_ns", return_value=1_000_000_000)):
+            captured_at_ns = 900_000_000
+            self.assertTrue(synthetic._is_fresh(captured_at_ns, "boottime_ns"))
+            self.assertFalse(production._is_fresh(captured_at_ns, "boottime_ns"))
+
+    def test_blocked_writer_does_not_block_other_stream_enqueues_and_resyncs_after_p_drop(self):
+        connection = BlockingSocket(block_first=True)
+        publisher = self.start_publisher(connection)
+        try:
+            self.assertTrue(publisher.publish(cmip_record("ui", kind="idr", sequence=1)))
+            self.assertTrue(connection.entered.wait(1), "writer did not enter blocked send")
+            start = time.monotonic()
+            self.assertTrue(publisher.publish(cmip_record("ui", kind="p", sequence=2)))
+            self.assertTrue(publisher.publish(cmip_record("ui", kind="p", sequence=3)))
+            self.assertTrue(publisher.publish(cmip_record("wide", kind="idr", sequence=1)))
+            self.assertTrue(publisher.publish(cmip_record("narrow", kind="idr", sequence=1)))
+            self.assertLess(time.monotonic() - start, 0.1, "dispatch enqueue waited on socket I/O")
+            self.assertEqual(publisher.take_keyframe_requests(), {("ui", PRIMARY)})
+            connection.release.set()
+            self.wait_for(lambda: len(connection.sent) == 3, "writer did not drain bounded feed slots")
+            self.assertEqual([(item.feed_id, item.sequence) for item in connection.sent],
+                             [("ui", 1), ("wide", 1), ("narrow", 1)])
+
+            # Once the gap was detected, no P can follow the unsent IDR until
+            # another IDR establishes a clean decoder chain.
+            self.assertTrue(publisher.publish(cmip_record("ui", kind="p", sequence=4)))
+            self.assertTrue(publisher.publish(cmip_record("ui", kind="idr", sequence=5)))
+            self.wait_for(lambda: len(connection.sent) == 4, "resync IDR was not sent")
+            self.assertTrue(publisher.publish(cmip_record("ui", kind="p", sequence=6)))
+            self.wait_for(lambda: len(connection.sent) == 5, "P after fresh IDR was not sent")
+            self.assertEqual([(item.kind, item.sequence) for item in connection.sent[-2:]],
+                             [("idr", 5), ("p", 6)])
+        finally:
+            publisher.close()
+
+    def test_demand_and_epoch_cleanup_remove_stale_pending_records(self):
+        connection = BlockingSocket(block_first=True)
+        publisher = self.start_publisher(connection)
+        try:
+            publisher.publish(cmip_record("ui", kind="idr", sequence=1))
+            self.assertTrue(connection.entered.wait(1))
+            publisher.publish(cmip_record("wide", kind="idr", sequence=1))
+            dispatcher = FeedDispatcher(FakeCoordinator({}), publisher, encoder="unused", synthetic_test=True)
+            dispatcher.reconcile(demand("ui"))
+            self.assertNotIn(("wide", PRIMARY), publisher._streams)
+            self.assertIn(("ui", PRIMARY), publisher._streams)
+            self.assertNotIn(("wide", PRIMARY), publisher._keyframe_requests)
+            # A new epoch replaces old pending data and starts at IDR again.
+            publisher.publish(cmip_record("ui", kind="p", sequence=2, epoch="epoch-2"))
+            publisher.publish(cmip_record("ui", kind="idr", sequence=3, epoch="epoch-2"))
+            self.assertEqual(publisher._streams[("ui", PRIMARY)].pending[2], "idr")
+            publisher.reset_stream("ui", PRIMARY)
+            self.assertIsNone(publisher._streams[("ui", PRIMARY)].pending)
+            self.assertTrue(publisher._streams[("ui", PRIMARY)].awaiting_idr)
+        finally:
+            connection.release.set()
+            publisher.close()
+
+    def test_stale_queued_access_unit_is_skipped_and_requests_idr(self):
+        connection = BlockingSocket(block_first=True)
+        publisher = self.start_publisher(connection)
+        freshness = iter((True, False, True))
+        try:
+            with patch.object(CMIPPublisher, "_is_fresh", side_effect=lambda *_: next(freshness)):
+                publisher.publish(cmip_record("ui", kind="idr", sequence=1))
+                self.assertTrue(connection.entered.wait(1))
+                publisher.publish(cmip_record("ui", kind="p", sequence=2, captured_at_ns=1))
+                connection.release.set()
+                self.wait_for(lambda: publisher._streams[("ui", PRIMARY)].awaiting_idr,
+                              "stale queued P frame did not force IDR recovery")
+                self.assertEqual(len(connection.sent), 1, "stale P frame reached the transport")
+                self.assertEqual(publisher.take_keyframe_requests(), {("ui", PRIMARY)})
+                publisher.publish(cmip_record("ui", kind="idr", sequence=3))
+                self.wait_for(lambda: len(connection.sent) == 2, "fresh IDR was not sent")
+                self.assertEqual([frame.kind for frame in connection.sent], ["idr", "idr"])
+        finally:
+            publisher.close()
+
+    def test_global_write_failure_fails_bridge_generation_not_one_feed(self):
+        connection = BlockingSocket(fail=True)
+        publisher = self.start_publisher(connection)
+        coordinator = FakeCoordinator({"ui": [raw_ui()]})
+        dispatcher = FeedDispatcher(coordinator, publisher, encoder="unused", synthetic_test=True)
+        dispatcher.reconcile(demand("ui"))
+        try:
+            self.assertTrue(publisher.publish(cmip_record("ui")))
+            self.wait_for(lambda: publisher.failure is not None, "socket failure was not surfaced")
+            with self.assertRaisesRegex(DispatchError, "publisher generation failed"):
+                dispatcher.dispatch_once()
+            self.assertIn("ui", dispatcher.active, "global bridge failure was misattributed to one feed")
+            self.assertFalse(coordinator.released)
+        finally:
+            dispatcher.close()
+            publisher.close()
 
 
 class FakePersistentSession:

@@ -2,6 +2,8 @@ import io
 import platform
 import struct
 import tempfile
+import threading
+import time
 from pathlib import Path
 from unittest import TestCase, mock
 
@@ -187,6 +189,153 @@ class NativeProtocolTests(TestCase):
         self.assertTrue(process.terminated)
         self.assertFalse(session._decoder_ready)
         self.assertTrue(session._output.empty())
+
+    def test_blocked_native_output_reader_does_not_block_sibling_session_and_close_releases_it(self):
+        read_started = threading.Event()
+        unblock_read = threading.Event()
+
+        class BlockingReader:
+            def __init__(self):
+                self.closed = False
+
+            def read(self, _size):
+                read_started.set()
+                unblock_read.wait(1.0)
+                return b"" if self.closed else b""
+
+            def close(self):
+                self.closed = True
+                unblock_read.set()
+
+        class Sink:
+            def close(self):
+                pass
+
+        class Process:
+            def __init__(self):
+                self.stdin = Sink()
+                self.stdout = BlockingReader()
+                self.returncode = None
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                self.returncode = 0
+                self.stdout.close()
+
+            def kill(self):
+                self.terminate()
+
+            def wait(self, timeout=None):
+                self.returncode = 0
+                return self.returncode
+
+        slow_process = Process()
+        slow = self._session(slow_process)
+        slow_reader = threading.Thread(target=slow._read_loop, name="test-slow-wide-output", daemon=True)
+        slow._threads = [slow_reader]
+        slow_reader.start()
+        self.assertTrue(read_started.wait(1.0), "slow helper should block in its own stdout reader")
+
+        sibling = self._session(Process())
+        self.assertTrue(sibling._queue_video_event(
+            NativeEncodedOutput(11, 11_000, "sibling-epoch", "idr", b"", IDR)))
+        delivered = sibling.read_latest()
+        self.assertIsNotNone(delivered, "another feed's output must remain independently readable")
+        self.assertEqual((delivered.sequence, delivered.epoch), (11, "sibling-epoch"))
+        self.assertIsNone(slow._failure, "a blocked sibling reader is not a global encoder fault")
+
+        slow.close()
+        self.assertTrue(slow._reaped.wait(1.5), "closing the feed must reap its blocked helper")
+        self.assertFalse(slow_reader.is_alive(), "closing the helper pipe must release the output worker")
+        self.assertIsNone(sibling._failure)
+        sibling.close()
+        self.assertTrue(sibling._reaped.wait(1.5))
+
+    def test_blocked_input_pipe_failure_is_local_and_releases_only_its_own_worker(self):
+        write_started = threading.Event()
+        release_bad_write = threading.Event()
+
+        class Sink:
+            def __init__(self, *, blocks=False):
+                self.blocks = blocks
+                self.closed = False
+                self.bytes_written = bytearray()
+
+            def write(self, data):
+                if self.blocks:
+                    write_started.set()
+                    release_bad_write.wait(1.0)
+                    raise BrokenPipeError("synthetic V4L2 input failure")
+                self.bytes_written.extend(data)
+                return len(data)
+
+            def close(self):
+                self.closed = True
+                release_bad_write.set()
+
+        class Reader:
+            def close(self):
+                pass
+
+        class Process:
+            def __init__(self, stdin):
+                self.stdin = stdin
+                self.stdout = Reader()
+                self.returncode = None
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                self.returncode = 0
+                self.stdin.close()
+
+            def kill(self):
+                self.terminate()
+
+            def wait(self, timeout=None):
+                self.returncode = 0
+                return self.returncode
+
+        blocked_process = Process(Sink(blocks=True))
+        blocked = self._session(blocked_process)
+        blocked._input.put_nowait(_InputFrame(bytes(320 * 240 * 3 // 2), "nv12", 320, 240,
+                                              320, 320 * 240, 1, 1_000, "blocked-epoch"))
+        blocked_writer = threading.Thread(target=blocked._write_loop, name="test-blocked-wide-input", daemon=True)
+        blocked._threads = [blocked_writer]
+        blocked_writer.start()
+        self.assertTrue(write_started.wait(1.0), "slow helper should block in its own stdin writer")
+
+        healthy_process = Process(Sink())
+        healthy = self._session(healthy_process)
+        healthy._input.put_nowait(_InputFrame(bytes(320 * 240 * 3 // 2), "nv12", 320, 240,
+                                              320, 320 * 240, 2, 2_000, "healthy-epoch"))
+        healthy_writer = threading.Thread(target=healthy._write_loop, name="test-healthy-wide-input", daemon=True)
+        healthy._threads = [healthy_writer]
+        healthy_writer.start()
+        deadline = time.monotonic() + 1.0
+        while len(healthy_process.stdin.bytes_written) == 0 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertGreater(len(healthy_process.stdin.bytes_written), 0,
+                           "sibling feed input must progress while one helper pipe is blocked")
+        self.assertIsNone(healthy._failure)
+
+        release_bad_write.set()
+        deadline = time.monotonic() + 1.0
+        while not blocked._stop.is_set() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertEqual(blocked._failure, "native helper input pipe failed")
+        self.assertIsNone(healthy._failure, "one helper failure must not fault sibling session state")
+        self.assertGreater(len(healthy_process.stdin.bytes_written), 0)
+
+        blocked.close()
+        healthy.close()
+        self.assertTrue(blocked._reaped.wait(1.5))
+        self.assertTrue(healthy._reaped.wait(1.5))
+        self.assertFalse(blocked_writer.is_alive())
+        self.assertFalse(healthy_writer.is_alive())
 
     def test_runtime_preflight_refuses_non_target_without_opening_device(self):
         if platform.system() != "Linux" or platform.machine().lower() not in ("aarch64", "arm64"):

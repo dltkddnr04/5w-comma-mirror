@@ -177,19 +177,50 @@ def secondary_size(width: int, height: int) -> tuple[int, int]:
 
 
 class CMIPPublisher:
-    """A bounded loopback-only writer for self-framed CMIP v3 records."""
+    """One ordered socket writer with one dependency-safe pending AU per stream.
 
-    def __init__(self, address: tuple[str, int], timeout_seconds: float = 0.5) -> None:
+    Dispatch never performs socket I/O. A replaced/dropped P frame invalidates
+    that stream's pending reference chain until a fresh IDR arrives.
+    """
+
+    MAX_STREAMS = 6
+
+    @dataclass
+    class _Stream:
+        epoch: str | None = None
+        pending: tuple[int, bytes, str, str, str, int] | None = None
+        # order, record, kind, epoch, source clock, capture time
+        awaiting_idr: bool = True
+        decoder_ready: bool = False
+        request_pending: bool = False
+        active: bool = True
+
+    def __init__(self, address: tuple[str, int], timeout_seconds: float = 0.5,
+                 *, synthetic_test: bool = False) -> None:
         host, port = address
         if not _loopback_ipv4(host) or not 1 <= port <= 65535:
             raise ValueError("CMIP publisher must be a numeric loopback IPv4 endpoint")
         self.address = address
         self.timeout_seconds = timeout_seconds
+        self.synthetic_test = synthetic_test
         self._socket: socket.socket | None = None
+        self._condition = threading.Condition()
+        self._streams: dict[tuple[str, object], CMIPPublisher._Stream] = {}
+        self._writer: threading.Thread | None = None
+        self._order = 0
+        self._closing = False
+        self._failure: str | None = None
+        self._keyframe_requests: set[tuple[str, object]] = set()
 
     @property
     def connected(self) -> bool:
-        return self._socket is not None
+        with self._condition:
+            return self._socket is not None and self._failure is None and not self._closing
+
+    @property
+    def failure(self) -> str | None:
+        with self._condition:
+            return self._failure
 
     def connect(self) -> bool:
         if self._socket is not None:
@@ -199,7 +230,13 @@ class CMIPPublisher:
             connection.settimeout(self.timeout_seconds)
         except OSError:
             return False
-        self._socket = connection
+        with self._condition:
+            if self._closing:
+                connection.close()
+                return False
+            self._socket = connection
+            self._writer = threading.Thread(target=self._write_loop, name="cmip-socket-writer", daemon=True)
+            self._writer.start()
         return True
 
     def publish(self, record: bytes) -> bool:
@@ -208,23 +245,178 @@ class CMIPPublisher:
         envelope = EncodedEnvelope.decode(record)
         if envelope.feed_id == "driver":
             raise ValueError("Driver feed dispatch is disabled")
-        if not self.connect():
-            return False
-        try:
-            self._socket.sendall(record)
+        key = (envelope.feed_id, envelope.profile)
+        with self._condition:
+            if self._socket is None or self._failure is not None or self._closing:
+                return False
+            stream = self._streams.get(key)
+            if stream is None:
+                if len(self._streams) >= self.MAX_STREAMS:
+                    raise ValueError("CMIP stream limit exceeded")
+                stream = self._Stream()
+                self._streams[key] = stream
+            if stream.epoch != envelope.epoch:
+                stream.epoch = envelope.epoch
+                stream.pending = None
+                stream.awaiting_idr = True
+                stream.decoder_ready = False
+                stream.request_pending = False
+            if envelope.kind == "idr":
+                stream.pending = None
+                self._order += 1
+                stream.pending = (self._order, record, "idr", envelope.epoch,
+                                  envelope.clock_domain, envelope.captured_at_ns)
+                stream.awaiting_idr = False
+                stream.decoder_ready = False
+                stream.request_pending = False
+                self._keyframe_requests.discard(key)
+            elif envelope.kind == "p":
+                if stream.awaiting_idr:
+                    self._request_keyframe_locked(key, stream)
+                    return True
+                if stream.pending is not None:
+                    pending_kind = stream.pending[2]
+                    if pending_kind == "idr":
+                        # Preserve the random access point. Since this P was
+                        # omitted, do not accept later P frames after it.
+                        stream.awaiting_idr = True
+                        stream.decoder_ready = False
+                        self._request_keyframe_locked(key, stream)
+                        return True
+                    # Replacing a P AU can invalidate every later reference.
+                    stream.pending = None
+                    stream.awaiting_idr = True
+                    stream.decoder_ready = False
+                    self._request_keyframe_locked(key, stream)
+                    return True
+                if not stream.decoder_ready and stream.awaiting_idr:
+                    self._request_keyframe_locked(key, stream)
+                    return True
+                self._order += 1
+                stream.pending = (self._order, record, "p", envelope.epoch,
+                                  envelope.clock_domain, envelope.captured_at_ns)
+            else:
+                raise ValueError("unknown CMIP access unit kind")
+            self._condition.notify()
             return True
-        except OSError:
-            self.close()
+
+    def _request_keyframe_locked(self, key, stream) -> None:
+        if not stream.request_pending:
+            stream.request_pending = True
+            self._keyframe_requests.add(key)
+
+    def take_keyframe_requests(self) -> set[tuple[str, object]]:
+        with self._condition:
+            requests, self._keyframe_requests = self._keyframe_requests, set()
+            return requests
+
+    def sync_streams(self, active: set[tuple[str, object]]) -> None:
+        """Remove pending data as soon as demand for a stream disappears."""
+        with self._condition:
+            for key in tuple(self._streams):
+                if key not in active:
+                    stream = self._streams.pop(key)
+                    stream.active = False
+                    stream.pending = None
+                    self._keyframe_requests.discard(key)
+
+    def reset_stream(self, feed_id: str, profile) -> None:
+        with self._condition:
+            stream = self._streams.get((feed_id, profile))
+            if stream is not None:
+                stream.pending = None
+                stream.epoch = None
+                stream.awaiting_idr = True
+                stream.decoder_ready = False
+                stream.request_pending = False
+            self._keyframe_requests.discard((feed_id, profile))
+
+    def _write_loop(self) -> None:
+        while True:
+            with self._condition:
+                while not self._closing and self._failure is None and not any(
+                    stream.pending is not None for stream in self._streams.values()
+                ):
+                    self._condition.wait()
+                if self._closing or self._failure is not None:
+                    return
+                key, stream = min(
+                    ((key, value) for key, value in self._streams.items() if value.pending is not None),
+                    key=lambda item: item[1].pending[0],
+                )
+                _order, record, kind, epoch, clock, captured_at_ns = stream.pending
+                stream.pending = None
+                connection = self._socket
+            if not self._is_fresh(captured_at_ns, clock):
+                with self._condition:
+                    current = self._streams.get(key)
+                    if current is stream and stream.active and stream.epoch == epoch:
+                        # A stale AU cannot be sent as fresh by the bridge.
+                        # Since it may reference omitted frames, wait for a new
+                        # IDR and request one only for this stream.
+                        stream.awaiting_idr = True
+                        stream.decoder_ready = False
+                        stream.pending = None
+                        self._request_keyframe_locked(key, stream)
+                continue
+            with self._condition:
+                if (self._streams.get(key) is not stream or not stream.active
+                        or stream.epoch != epoch or self._closing or self._failure is not None):
+                    continue
+            try:
+                if connection is None:
+                    raise OSError("CMIP socket closed")
+                connection.sendall(record)
+            except OSError as exc:
+                with self._condition:
+                    if self._failure is None and not self._closing:
+                        # A TCP framing failure invalidates the whole ordered
+                        # generation; it is never attributed to one feed.
+                        self._failure = type(exc).__name__
+                    for item in self._streams.values():
+                        item.pending = None
+                    self._condition.notify_all()
+                return
+            with self._condition:
+                current = self._streams.get(key)
+                if current is stream and stream.active and stream.epoch == epoch:
+                    if kind == "idr":
+                        stream.decoder_ready = not stream.awaiting_idr
+                    elif kind == "p":
+                        stream.decoder_ready = True
+
+    def _is_fresh(self, captured_at_ns: int, clock_domain: str) -> bool:
+        if clock_domain == ClockDomain.MONOTONIC_NS.value:
+            now = time.monotonic_ns()
+        elif (clock_domain == ClockDomain.BOOTTIME_NS.value
+              and getattr(time, "CLOCK_BOOTTIME", None) is not None):
+            now = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+        elif clock_domain == ClockDomain.BOOTTIME_NS.value and self.synthetic_test:
+            # The synthetic VisionIPC fixture uses monotonic_ns on hosts that
+            # lack CLOCK_BOOTTIME, while retaining the target-domain label.
+            # This mapping is never enabled for real-source operation.
+            now = time.monotonic_ns()
+        else:
             return False
+        age = now - captured_at_ns
+        return 0 <= age <= DEFAULT_MAX_FRAME_AGE_NS
 
     def close(self) -> None:
-        connection, self._socket = self._socket, None
+        with self._condition:
+            self._closing = True
+            connection, self._socket = self._socket, None
+            self._streams.clear()
+            self._keyframe_requests.clear()
+            self._condition.notify_all()
         if connection is not None:
             try:
                 connection.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
             connection.close()
+        writer = self._writer
+        if writer is not None and writer is not threading.current_thread():
+            writer.join(timeout=max(0.1, self.timeout_seconds + 0.1))
 
 
 class LocalFrameTrace:
@@ -449,9 +641,10 @@ class FeedDispatcher:
             for feed_id, profiles in requested.items()
             for profile, count in profiles.items()
         }
-        active_demands = {
-            (feed_id, profile) for feed_id, profiles in requested.items() for profile in profiles
-        }
+        active_demands = set(admitted)
+        sync_streams = getattr(self.publisher, "sync_streams", None)
+        if callable(sync_streams):
+            sync_streams(active_demands)
         self._pending_keyframes.intersection_update(active_demands)
         self._pending_keyframes.update(keyframe_requests & active_demands)
         self._deliver_pending_keyframes()
@@ -526,6 +719,34 @@ class FeedDispatcher:
                 self.last_errors[feed_id] = _error_name(exc)
                 continue
             self._pending_keyframes.discard((feed_id, profile))
+
+    def _publish_record(self, record: bytes) -> None:
+        """Enqueue without socket I/O; transport errors fail the generation."""
+        if not self.publisher.publish(record):
+            failure = getattr(self.publisher, "failure", None)
+            if isinstance(failure, str) and failure:
+                raise DispatchError(f"CMIP publisher generation failed: {failure}")
+            raise DispatchError("CMIP publisher is unavailable")
+        self._consume_publisher_keyframe_requests()
+
+    def _consume_publisher_keyframe_requests(self) -> None:
+        take_requests = getattr(self.publisher, "take_keyframe_requests", None)
+        if callable(take_requests):
+            requests = take_requests()
+            if not isinstance(requests, (set, frozenset)):
+                return
+            for key in requests:
+                feed_id, profile = key
+                state = self.active.get(feed_id)
+                if state is None or profile not in state.profiles:
+                    continue
+                if state.encoders.get(profile) is None:
+                    # Passive Cereal H.264 has no safe per-stream PLI source;
+                    # remain blank until its natural random access point.
+                    if self.road_encoded and feed_id in ("wide", "narrow"):
+                        continue
+                self._pending_keyframes.add(key)
+            self._deliver_pending_keyframes()
 
     def _plan_admission(
         self, requested: dict[str, dict]
@@ -682,6 +903,10 @@ class FeedDispatcher:
         return pending
 
     def dispatch_once(self) -> int:
+        failure = getattr(self.publisher, "failure", None)
+        if isinstance(failure, str) and failure:
+            raise DispatchError(f"CMIP publisher generation failed: {failure}")
+        self._consume_publisher_keyframe_requests()
         self._prune_retiring_encoders()
         published = 0
         # Admission priority must also govern actual slot reuse. Otherwise a
@@ -714,8 +939,11 @@ class FeedDispatcher:
                                  (state.last_raw_sequence is not None and
                                   sample.sequence < state.last_raw_sequence))
                         if reset:
-                            for profile in tuple(state.encoders):
+                            reset_stream = getattr(self.publisher, "reset_stream", None)
+                            for profile in tuple(state.profiles):
                                 self._close_encoder(feed_id, state, profile)
+                                if callable(reset_stream):
+                                    reset_stream(feed_id, profile)
                             state.last_submitted.clear()
                             state.raw_signature = signature
                             state.last_raw_sequence = None
@@ -726,6 +954,10 @@ class FeedDispatcher:
                 elif source_epoch != state.last_source_epoch:
                     state.ready_profiles.clear()
                     state.last_sent.clear()
+                    reset_stream = getattr(self.publisher, "reset_stream", None)
+                    if callable(reset_stream):
+                        for profile in state.profiles:
+                            reset_stream(feed_id, profile)
                     state.last_source_epoch = source_epoch
             for profile, session in tuple(state.encoders.items()):
                 try:
@@ -756,11 +988,7 @@ class FeedDispatcher:
                 if self.performance is not None and output.completed_at_ns is not None:
                     self.performance.record("encoded_for_dispatch", feed_id, profile, output.epoch,
                                             output.sequence, output.captured_at_ns, clock, output.completed_at_ns)
-                if not self.publisher.publish(record):
-                    self.last_errors[feed_id] = "publisher_disconnected"
-                    self._retire_after_fault(feed_id)
-                    feed_failed = True
-                    break
+                self._publish_record(record)
                 state.last_sent[profile] = time.monotonic()
                 if output.kind == "idr":
                     state.ready_profiles.add(profile)
@@ -897,16 +1125,11 @@ class FeedDispatcher:
                 else:
                     self.last_errors[feed_id] = "unsupported_raw_source"
                     continue
-                if self.publisher.publish(record):
-                    state.last_sent[profile] = now
-                    self.last_errors.pop(feed_id, None)
-                    self._retry_count.pop(feed_id, None)
-                    published += 1
-                else:
-                    state.ready_profiles.clear()
-                    self.last_errors[feed_id] = "publisher_disconnected"
-                    self._retire_after_fault(feed_id)
-                    break
+                self._publish_record(record)
+                state.last_sent[profile] = now
+                self.last_errors.pop(feed_id, None)
+                self._retry_count.pop(feed_id, None)
+                published += 1
         return published
 
     def _fresh(self, captured_ns: int, clock: ClockDomain,
@@ -952,6 +1175,9 @@ class FeedDispatcher:
         self._schedule_retry(feed_id)
 
     def close(self) -> None:
+        sync_streams = getattr(self.publisher, "sync_streams", None)
+        if callable(sync_streams):
+            sync_streams(set())
         for feed_id in tuple(self.active):
             self._release(feed_id)
 
@@ -1160,7 +1386,7 @@ def _run_generation(args, stop, enrollment, performance=None):
                                       road_h264=H264CerealSource() if road_encoded else None,
                                       road_nv12=road_raw,
                                       road_source_kind="h264" if road_encoded else "nv12")
-        publisher = CMIPPublisher(publisher_address)
+        publisher = CMIPPublisher(publisher_address, synthetic_test=args.synthetic)
         if not publisher.connect():
             raise DispatchError("Go CMIP listener refused loopback connection")
         dispatcher = FeedDispatcher(coordinator, publisher, encoder=args.encoder, ffmpeg=args.ffmpeg,
