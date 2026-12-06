@@ -169,18 +169,34 @@ type cmipPublisher struct {
 	performance *localPerformance
 	admission   *mediaAdmission
 	mu          sync.Mutex
-	active      net.Conn
+	connections map[net.Conn]struct{}
+	claims      map[cmipProducerIdentity]net.Conn
+	closing     bool
+	handlers    sync.WaitGroup
+}
+
+// The first complete IDR on a loopback connection claims exactly one public
+// feed/profile producer lane. Three public feeds times two profiles is the
+// fixed producer bound. One additional bounded connection is reserved for
+// the short-lived listener readiness probe used before demand begins.
+const maxCMIPProducerLanes = 6
+const maxCMIPConnections = maxCMIPProducerLanes + 1
+
+type cmipProducerIdentity struct {
+	feed    string
+	profile webrtcmirror.Profile
 }
 
 func (p *cmipPublisher) serve(ctx context.Context, listener net.Listener) error {
+	done := make(chan struct{})
+	defer close(done)
+	defer p.closeAll()
 	go func() {
-		<-ctx.Done()
-		_ = listener.Close()
-		p.mu.Lock()
-		active := p.active
-		p.mu.Unlock()
-		if active != nil {
-			_ = active.Close()
+		select {
+		case <-ctx.Done():
+			_ = listener.Close()
+			p.closeConnections()
+		case <-done:
 		}
 	}()
 	for {
@@ -191,59 +207,207 @@ func (p *cmipPublisher) serve(ctx context.Context, listener net.Listener) error 
 			}
 			return err
 		}
-		p.mu.Lock()
-		if p.active != nil {
-			p.mu.Unlock()
+		if !p.reserveConnection(conn) {
 			_ = conn.Close()
 			continue
 		}
-		p.active = conn
-		p.mu.Unlock()
 		go func(conn net.Conn) {
-			p.handleConnection(conn)
+			p.handleReservedConnection(conn)
 		}(conn)
 	}
 }
 
 func (p *cmipPublisher) handleConnection(conn net.Conn) {
-	p.state.setConnected(true)
-	defer func() {
-		p.mu.Lock()
-		if p.active == conn {
-			p.active = nil
-		}
-		p.mu.Unlock()
-		p.state.setConnected(false)
+	if !p.reserveConnection(conn) {
 		_ = conn.Close()
-	}()
-	p.processConnection(conn)
+		return
+	}
+	p.handleReservedConnection(conn)
 }
 
-func (p *cmipPublisher) processConnection(conn net.Conn) {
+func (p *cmipPublisher) reserveConnection(conn net.Conn) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closing || len(p.connections) >= maxCMIPConnections {
+		return false
+	}
+	if p.connections == nil {
+		p.connections = make(map[net.Conn]struct{})
+	}
+	p.connections[conn] = struct{}{}
+	p.handlers.Add(1)
+	return true
+}
+
+func (p *cmipPublisher) claimConnection(conn net.Conn, identity cmipProducerIdentity) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closing {
+		return false
+	}
+	if _, reserved := p.connections[conn]; !reserved {
+		return false
+	}
+	if p.claims == nil {
+		p.claims = make(map[cmipProducerIdentity]net.Conn)
+	}
+	if _, duplicate := p.claims[identity]; duplicate {
+		return false
+	}
+	p.claims[identity] = conn
+	p.updateConnectedLocked()
+	return true
+}
+
+func (p *cmipPublisher) releaseConnection(conn net.Conn) {
+	p.mu.Lock()
+	delete(p.connections, conn)
+	for identity, current := range p.claims {
+		if current == conn {
+			delete(p.claims, identity)
+		}
+	}
+	p.updateConnectedLocked()
+	p.mu.Unlock()
+	p.handlers.Done()
+	_ = conn.Close()
+}
+
+func (p *cmipPublisher) updateConnectedLocked() {
+	if p.state != nil {
+		p.state.setConnected(len(p.claims) > 0)
+	}
+}
+
+func (p *cmipPublisher) closeConnections() {
+	p.mu.Lock()
+	connections := make([]net.Conn, 0, len(p.connections))
+	for conn := range p.connections {
+		connections = append(connections, conn)
+	}
+	p.mu.Unlock()
+	for _, conn := range connections {
+		_ = conn.Close()
+	}
+}
+
+func (p *cmipPublisher) closeAll() {
+	p.mu.Lock()
+	p.closing = true
+	connections := make([]net.Conn, 0, len(p.connections))
+	for conn := range p.connections {
+		connections = append(connections, conn)
+	}
+	p.mu.Unlock()
+	for _, conn := range connections {
+		_ = conn.Close()
+	}
+	p.handlers.Wait()
+}
+
+func (p *cmipPublisher) handleReservedConnection(conn net.Conn) {
+	defer p.releaseConnection(conn)
+	// Bound unclaimed loopback sockets so idle or partial producers cannot
+	// occupy one of the six fixed lanes indefinitely.
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	first, err := webrtcmirror.ReadSourceEnvelope(conn)
+	if err != nil {
+		if !errors.Is(err, io.EOF) && p.state != nil {
+			p.state.recordError(errors.New("publisher_stream_claim_invalid"))
+		}
+		return
+	}
+	if first.Feed == "driver" {
+		if p.state != nil {
+			p.state.recordError(errors.New("mirror integration rejects Driver feed"))
+		}
+		return
+	}
+	if first.Kind != "idr" {
+		if p.state != nil {
+			p.state.recordError(errors.New("publisher_stream_must_begin_with_idr"))
+		}
+		return
+	}
+	identity := cmipProducerIdentity{feed: first.Feed, profile: first.Profile}
+	if !p.claimConnection(conn, identity) {
+		if p.state != nil {
+			p.state.recordError(errors.New("publisher_stream_identity_duplicate_or_unavailable"))
+		}
+		return
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+	p.processConnection(conn, identity, first)
+}
+
+func (p *cmipPublisher) processConnection(conn net.Conn, identity cmipProducerIdentity, first webrtcmirror.SourceEnvelope) {
+	envelope := first
+	var epoch string
+	var sequence uint64
 	for {
-		envelope, err := webrtcmirror.ReadSourceEnvelope(conn)
+		if envelope.Feed != identity.feed || envelope.Profile != identity.profile {
+			if p.state != nil {
+				if envelope.Feed == "driver" {
+					p.state.recordError(errors.New("mirror integration rejects Driver feed"))
+				} else {
+					p.state.recordError(errors.New("publisher_stream_identity_mismatch"))
+				}
+			}
+			return
+		}
+		if envelope.Kind != "idr" && epoch == "" {
+			if p.state != nil {
+				p.state.recordError(errors.New("publisher_stream_must_begin_with_idr"))
+			}
+			return
+		}
+		if envelope.Epoch != epoch {
+			if envelope.Kind != "idr" {
+				if p.state != nil {
+					p.state.recordError(errors.New("publisher_stream_epoch_requires_idr"))
+				}
+				return
+			}
+			epoch, sequence = envelope.Epoch, 0
+		}
+		if envelope.Sequence <= sequence {
+			if p.state != nil {
+				p.state.recordError(errors.New("publisher_stream_sequence_invalid"))
+			}
+			return
+		}
+		sequence = envelope.Sequence
+		if envelope.Feed == "driver" {
+			if p.state != nil {
+				p.state.recordError(errors.New("mirror integration rejects Driver feed"))
+			}
+			return
+		}
+		if p.admission == nil || p.admission.Enabled() {
+			if p.performance != nil {
+				p.performance.observe(envelope)
+			}
+			if err := p.broker.PublishEnvelope(envelope); err != nil {
+				if p.state != nil {
+					p.state.recordError(fmt.Errorf("CMIP record rejected: %w", err))
+				}
+				return
+			}
+			if p.state != nil {
+				p.state.recordEnvelope(envelope)
+			}
+		}
+		next, err := webrtcmirror.ReadSourceEnvelope(conn)
 		if errors.Is(err, io.EOF) {
 			return
 		}
 		if err != nil {
-			p.state.recordError(fmt.Errorf("CMIP publisher connection closed: %w", err))
+			if p.state != nil {
+				p.state.recordError(fmt.Errorf("CMIP publisher connection closed: %w", err))
+			}
 			return
 		}
-		if envelope.Feed == "driver" {
-			p.state.recordError(errors.New("CMIP Driver feed is disabled in mirror integration"))
-			return
-		}
-		if p.admission != nil && !p.admission.Enabled() {
-			// Disabling Mici media admission drops ingress without stopping the
-			// approved service or changing its hardware authorization state.
-			continue
-		}
-		p.performance.observe(envelope)
-		if err = p.broker.PublishEnvelope(envelope); err != nil {
-			p.state.recordError(fmt.Errorf("CMIP record rejected: %w", err))
-			return
-		}
-		p.state.recordEnvelope(envelope)
+		envelope = next
 	}
 }
 

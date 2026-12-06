@@ -53,8 +53,14 @@ RTP marker. It excludes capture, encoding, decoding, and display time.
 ## Supervised sender integration
 
 The integration publisher is built separately from `annexb-dev`. It accepts
-only CMIP records at its loopback publisher socket. The supervisor coordinates
-local subscriber demand with source leases and forwards encoded access units.
+only CMIP records at its loopback publisher socket. Each public feed/profile
+uses its own persistent producer connection, bounded to the three public feeds
+and two quality profiles (six lanes total, plus one short-lived startup probe).
+A connection claims its identity
+with its first IDR; later records cannot change feed or profile. This keeps a
+stalled producer from blocking sibling feeds while retaining per-lane sequence,
+epoch, and decoder-recovery checks. The supervisor coordinates local subscriber
+demand with source leases and forwards encoded access units.
 For raw ZoomPilot UI and road demand, the production dispatcher uses the
 persistent native Qualcomm V4L2 helper. Its default hardware session cap is
 one, including processes still being reaped; host fixtures may exercise a

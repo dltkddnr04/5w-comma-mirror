@@ -193,13 +193,14 @@ def secondary_size(width: int, height: int) -> tuple[int, int]:
 
 
 class CMIPPublisher:
-    """One ordered socket writer with one dependency-safe pending AU per stream.
+    """Bounded per-feed/profile socket writers with one pending AU per stream.
 
-    Dispatch never performs socket I/O. A replaced/dropped P frame invalidates
-    that stream's pending reference chain until a fresh IDR arrives.
+    Dispatch never performs socket I/O. A stalled socket can only stall its
+    own lane. A replaced/dropped P frame invalidates that stream's pending
+    reference chain until a fresh IDR arrives.
     """
 
-    MAX_STREAMS = 6
+    MAX_STREAMS = len(PUBLIC_FEEDS) * len(PROFILE_PRIORITY)
 
     @dataclass
     class _Stream:
@@ -210,6 +211,9 @@ class CMIPPublisher:
         decoder_ready: bool = False
         request_pending: bool = False
         active: bool = True
+        connection: socket.socket | None = None
+        writer: threading.Thread | None = None
+        failure: str | None = None
 
     def __init__(self, address: tuple[str, int], timeout_seconds: float = 0.5,
                  *, synthetic_test: bool = False) -> None:
@@ -217,12 +221,13 @@ class CMIPPublisher:
         if not _loopback_ipv4(host) or not 1 <= port <= 65535:
             raise ValueError("CMIP publisher must be a numeric loopback IPv4 endpoint")
         self.address = address
+        if not math.isfinite(timeout_seconds) or not 0.05 <= timeout_seconds <= 5.0:
+            raise ValueError("CMIP socket timeout must be between 0.05 and 5 seconds")
         self.timeout_seconds = timeout_seconds
         self.synthetic_test = synthetic_test
-        self._socket: socket.socket | None = None
         self._condition = threading.Condition()
         self._streams: dict[tuple[str, object], CMIPPublisher._Stream] = {}
-        self._writer: threading.Thread | None = None
+        self._connected = False
         self._order = 0
         self._closing = False
         self._failure: str | None = None
@@ -231,7 +236,7 @@ class CMIPPublisher:
     @property
     def connected(self) -> bool:
         with self._condition:
-            return self._socket is not None and self._failure is None and not self._closing
+            return self._connected and self._failure is None and not self._closing
 
     @property
     def failure(self) -> str | None:
@@ -239,20 +244,24 @@ class CMIPPublisher:
             return self._failure
 
     def connect(self) -> bool:
-        if self._socket is not None:
-            return True
+        with self._condition:
+            if self._connected:
+                return True
+            if self._closing or self._failure is not None:
+                return False
         try:
-            connection = socket.create_connection(self.address, timeout=self.timeout_seconds)
-            connection.settimeout(self.timeout_seconds)
-        except OSError:
+            # Probe that the supervised loopback listener is accepting. Actual
+            # streams open their own socket in their own bounded writer thread.
+            probe = socket.create_connection(self.address, timeout=self.timeout_seconds)
+            probe.close()
+        except OSError as exc:
+            with self._condition:
+                self._failure = type(exc).__name__
             return False
         with self._condition:
             if self._closing:
-                connection.close()
                 return False
-            self._socket = connection
-            self._writer = threading.Thread(target=self._write_loop, name="cmip-socket-writer", daemon=True)
-            self._writer.start()
+            self._connected = True
         return True
 
     def publish(self, record: bytes) -> bool:
@@ -263,7 +272,7 @@ class CMIPPublisher:
             raise ValueError("Driver feed dispatch is disabled")
         key = (envelope.feed_id, envelope.profile)
         with self._condition:
-            if self._socket is None or self._failure is not None or self._closing:
+            if not self._connected or self._failure is not None or self._closing:
                 return False
             stream = self._streams.get(key)
             if stream is None:
@@ -271,6 +280,14 @@ class CMIPPublisher:
                     raise ValueError("CMIP stream limit exceeded")
                 stream = self._Stream()
                 self._streams[key] = stream
+            elif not stream.active:
+                stream.active = True
+                stream.epoch = None
+                stream.pending = None
+                stream.awaiting_idr = True
+                stream.decoder_ready = False
+                stream.request_pending = False
+                stream.failure = None
             if stream.epoch != envelope.epoch:
                 stream.epoch = envelope.epoch
                 stream.pending = None
@@ -286,6 +303,11 @@ class CMIPPublisher:
                 stream.decoder_ready = False
                 stream.request_pending = False
                 self._keyframe_requests.discard(key)
+                if stream.writer is None:
+                    stream.writer = threading.Thread(
+                        target=self._write_loop, args=(key, stream),
+                        name="cmip-{}-{}".format(key[0], key[1].name), daemon=True)
+                    stream.writer.start()
             elif envelope.kind == "p":
                 if stream.awaiting_idr:
                     self._request_keyframe_locked(key, stream)
@@ -313,7 +335,10 @@ class CMIPPublisher:
                                   envelope.clock_domain, envelope.captured_at_ns)
             else:
                 raise ValueError("unknown CMIP access unit kind")
-            self._condition.notify()
+            # Every stream has its own worker, but they share this Condition.
+            # A single notify may wake an unrelated idle lane and leave the
+            # lane whose record was queued asleep indefinitely.
+            self._condition.notify_all()
             return True
 
     def _request_keyframe_locked(self, key, stream) -> None:
@@ -327,16 +352,29 @@ class CMIPPublisher:
             return requests
 
     def sync_streams(self, active: set[tuple[str, object]]) -> None:
-        """Remove pending data as soon as demand for a stream disappears."""
+        """Close idle lane sockets and purge data while retaining bounded workers."""
+        closing = []
         with self._condition:
-            for key in tuple(self._streams):
-                if key not in active:
-                    stream = self._streams.pop(key)
-                    stream.active = False
-                    stream.pending = None
-                    self._keyframe_requests.discard(key)
+            for key, stream in self._streams.items():
+                if key in active:
+                    continue
+                stream.active = False
+                stream.pending = None
+                stream.epoch = None
+                stream.awaiting_idr = True
+                stream.decoder_ready = False
+                stream.request_pending = False
+                stream.failure = None
+                if stream.connection is not None:
+                    closing.append(stream.connection)
+                    stream.connection = None
+                self._keyframe_requests.discard(key)
+            self._condition.notify_all()
+        for connection in closing:
+            self._close_socket(connection)
 
     def reset_stream(self, feed_id: str, profile) -> None:
+        connection = None
         with self._condition:
             stream = self._streams.get((feed_id, profile))
             if stream is not None:
@@ -345,57 +383,88 @@ class CMIPPublisher:
                 stream.awaiting_idr = True
                 stream.decoder_ready = False
                 stream.request_pending = False
+                if stream.connection is not None:
+                    connection = stream.connection
+                    stream.connection = None
             self._keyframe_requests.discard((feed_id, profile))
+            self._condition.notify_all()
+        if connection is not None:
+            self._close_socket(connection)
 
-    def _write_loop(self) -> None:
+    @staticmethod
+    def _close_socket(connection) -> None:
+        try:
+            connection.shutdown(socket.SHUT_RDWR)
+        except (OSError, AttributeError):
+            pass
+        try:
+            connection.close()
+        except OSError:
+            pass
+
+    def _fail_stream(self, key, stream, epoch, connection, exc) -> None:
+        close_connection = connection
+        with self._condition:
+            if stream.connection is connection and connection is not None:
+                stream.connection = None
+            if stream.active and stream.epoch == epoch and not self._closing:
+                stream.pending = None
+                stream.awaiting_idr = True
+                stream.decoder_ready = False
+                stream.failure = type(exc).__name__
+                self._request_keyframe_locked(key, stream)
+            self._condition.notify_all()
+        if close_connection is not None:
+            self._close_socket(close_connection)
+
+    def _write_loop(self, key, stream) -> None:
         while True:
             with self._condition:
-                while not self._closing and self._failure is None and not any(
-                    stream.pending is not None for stream in self._streams.values()
-                ):
+                while not self._closing and (not stream.active or stream.pending is None):
                     self._condition.wait()
-                if self._closing or self._failure is not None:
+                if self._closing:
                     return
-                key, stream = min(
-                    ((key, value) for key, value in self._streams.items() if value.pending is not None),
-                    key=lambda item: item[1].pending[0],
-                )
                 _order, record, kind, epoch, clock, captured_at_ns = stream.pending
                 stream.pending = None
-                connection = self._socket
             if not self._is_fresh(captured_at_ns, clock):
                 with self._condition:
-                    current = self._streams.get(key)
-                    if current is stream and stream.active and stream.epoch == epoch:
+                    if self._streams.get(key) is stream and stream.active and stream.epoch == epoch:
                         # A stale AU cannot be sent as fresh by the bridge.
                         # Since it may reference omitted frames, wait for a new
                         # IDR and request one only for this stream.
                         stream.awaiting_idr = True
                         stream.decoder_ready = False
-                        stream.pending = None
-                        self._request_keyframe_locked(key, stream)
+                        if stream.pending is None or stream.pending[2] != "idr":
+                            stream.pending = None
+                            self._request_keyframe_locked(key, stream)
                 continue
             with self._condition:
                 if (self._streams.get(key) is not stream or not stream.active
-                        or stream.epoch != epoch or self._closing or self._failure is not None):
+                        or stream.epoch != epoch or self._closing):
                     continue
+                connection = stream.connection
             try:
                 if connection is None:
-                    raise OSError("CMIP socket closed")
+                    connection = socket.create_connection(self.address, timeout=self.timeout_seconds)
+                    connection.settimeout(self.timeout_seconds)
+                    with self._condition:
+                        if (self._closing or not stream.active or stream.epoch != epoch
+                                or self._streams.get(key) is not stream or stream.connection is not None):
+                            reject = True
+                        else:
+                            stream.connection = connection
+                            stream.failure = None
+                            reject = False
+                    if reject:
+                        self._close_socket(connection)
+                        continue
                 connection.sendall(record)
             except OSError as exc:
-                with self._condition:
-                    if self._failure is None and not self._closing:
-                        # A TCP framing failure invalidates the whole ordered
-                        # generation; it is never attributed to one feed.
-                        self._failure = type(exc).__name__
-                    for item in self._streams.values():
-                        item.pending = None
-                    self._condition.notify_all()
-                return
+                self._fail_stream(key, stream, epoch, connection, exc)
+                continue
             with self._condition:
-                current = self._streams.get(key)
-                if current is stream and stream.active and stream.epoch == epoch:
+                if (self._streams.get(key) is stream and stream.active and stream.epoch == epoch
+                        and stream.connection is connection):
                     if kind == "idr":
                         stream.decoder_ready = not stream.awaiting_idr
                     elif kind == "p":
@@ -420,19 +489,24 @@ class CMIPPublisher:
     def close(self) -> None:
         with self._condition:
             self._closing = True
-            connection, self._socket = self._socket, None
-            self._streams.clear()
+            self._connected = False
+            connections = []
+            workers = []
+            for stream in self._streams.values():
+                stream.active = False
+                stream.pending = None
+                if stream.connection is not None:
+                    connections.append(stream.connection)
+                    stream.connection = None
+                if stream.writer is not None:
+                    workers.append(stream.writer)
             self._keyframe_requests.clear()
             self._condition.notify_all()
-        if connection is not None:
-            try:
-                connection.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            connection.close()
-        writer = self._writer
-        if writer is not None and writer is not threading.current_thread():
-            writer.join(timeout=max(0.1, self.timeout_seconds + 0.1))
+        for connection in connections:
+            self._close_socket(connection)
+        for writer in workers:
+            if writer is not threading.current_thread():
+                writer.join(timeout=self.timeout_seconds + 0.1)
 
 
 class LocalFrameTrace:
