@@ -237,13 +237,6 @@ InputFrame parse_frame_header(const Args &a, std::array<uint8_t,46> &h) {
   return f;
 }
 
-InputFrame read_frame(const Args &a, bool &eof) {
-  std::array<uint8_t,46> h{};
-  if (!read_exact(h.data(),h.size(),true)) { eof=true; return {}; }
-  eof=false;
-  return parse_frame_header(a,h);
-}
-
 InputCommand read_command(const Args &a, bool &eof) {
   uint8_t magic[4]{};
   if (!read_exact(magic,sizeof(magic),true)) { eof=true; return {}; }

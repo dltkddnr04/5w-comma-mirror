@@ -162,9 +162,10 @@ int main() {
   // A silent hardware clamp followed by a failed restore is not acknowledged:
   // the caller observes helper termination and retires only this encoder.
   Device unrestoreable; unrestoreable.fd=15; unrestoreable.check_driver(); unrestoreable.configure(a);
-  clamp_runtime_bitrate_value=2500000; fail_bitrate_value=a.bitrate; rejected=false;
-  try { unrestoreable.set_bitrate(2500000,observed_rate); } catch (const std::runtime_error &) { rejected=true; }
-  assert(rejected && unrestoreable.bitrate==a.bitrate);
+  clamp_runtime_bitrate_value=2500000; fail_bitrate_value=a.bitrate;
+  bool restore_rejected=false;
+  try { unrestoreable.set_bitrate(2500000,observed_rate); } catch (const std::runtime_error &) { restore_rejected=true; }
+  assert(restore_rejected && unrestoreable.bitrate==a.bitrate);
   clamp_runtime_bitrate_value=0; fail_bitrate_value=0; unrestoreable.fd=-1;
   InputFrame black; black.pixels.assign(16, 0);
   uint8_t yuv[6]{}; rgba_to_nv12(black,2,2,2,4,8,yuv);
