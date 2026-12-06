@@ -67,6 +67,28 @@ final class ThumbnailPlan {
         }
     }
 
+    /** Main-thread retry state for decoders whose output stops reaching the Surface. */
+    static final class FreshnessRecovery {
+        private int failures;
+        private long retryAtUptimeMs;
+
+        long delay(long nowUptimeMs) {
+            return Math.max(0L, retryAtUptimeMs - nowUptimeMs);
+        }
+
+        long failed(long nowUptimeMs) {
+            long delay = Math.min(250L << Math.min(failures, 7), 32_000L);
+            failures = Math.min(failures + 1, 7);
+            retryAtUptimeMs = nowUptimeMs + delay;
+            return delay;
+        }
+
+        void recovered() {
+            failures = 0;
+            retryAtUptimeMs = 0L;
+        }
+    }
+
     /**
      * Tracks decoder/Surface ownership across Activities. Call only from the
      * main thread. A feed remains leased after it is no longer

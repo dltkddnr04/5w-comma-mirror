@@ -28,6 +28,7 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import com.nemesis.viewer.Discovery;
+import com.nemesis.viewer.FeedPlaybackState;
 import com.nemesis.viewer.LanOfferClient;
 import com.nemesis.viewer.LanPairingClient;
 import com.nemesis.viewer.ViewerSession;
@@ -50,6 +51,8 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLPeerUnverifiedException;
 
@@ -85,10 +88,16 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
     private final Map<String, FrameLayout> feedTiles = new HashMap<>();
     private final Map<String, FrameLayout> previewAreas = new HashMap<>();
     private final Map<String, Thumbnail> thumbnails = new HashMap<>();
+    private final Map<String, FeedPlaybackState> feedPlayback = new HashMap<>();
+    private final Map<String, AtomicLong> feedGeneration = new HashMap<>();
+    private final Map<String, AtomicInteger> decodedWidth = new HashMap<>();
+    private final Map<String, AtomicInteger> decodedHeight = new HashMap<>();
+    private final Map<String, ThumbnailPlan.FreshnessRecovery> freshnessRecovery = new HashMap<>();
     private final ThumbnailPlan.Startup thumbnailStartup = new ThumbnailPlan.Startup();
     private static final ThumbnailPlan.Leases DECODER_LEASES = new ThumbnailPlan.Leases();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable retryLease = this::reconcile;
+    private final Runnable playbackFreshness = this::checkPlaybackFreshness;
     private boolean liveThumbnails;
     private boolean multiviewSupported;
     private ProductPaneGeometry.Layout paneLayout;
@@ -102,6 +111,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
     private TextureView textureView;
     private View cover;
     private String primaryState = "connecting";
+    private String activePrimaryFeed;
     private TextView status;
     private SurfaceTexture texture;
     private SurfaceDecoder.Target target;
@@ -115,6 +125,12 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        for (String feed : FeedSelectorModel.FEEDS) {
+            feedPlayback.put(feed, new FeedPlaybackState(feed));
+            feedGeneration.put(feed, new AtomicLong());
+            decodedWidth.put(feed, new AtomicInteger());
+            decodedHeight.put(feed, new AtomicInteger());
+        }
         // Paint only this Activity window, including the gap before content
         // layout. The system bars and higher-priority OEM windows stay owned
         // by Android/the vehicle.
@@ -386,11 +402,14 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         super.onResume();
         resumed = true;
         reconcile();
+        main.removeCallbacks(playbackFreshness);
+        main.post(playbackFreshness);
     }
 
     @Override protected void onPause() {
         resumed = false;
         endpointRecovery.cancel();
+        main.removeCallbacks(playbackFreshness);
         // ACTION_OPEN_DOCUMENT temporarily backgrounds this Activity.
         if (!awaitingEnrollmentFile) dismissEnrollment();
         detachVideo();
@@ -405,6 +424,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
     @Override protected void onDestroy() {
         destroyed = true;
         endpointRecovery.cancel();
+        main.removeCallbacks(playbackFreshness);
         detachVideo();
         config = null;
         timer.shutdownNow();
@@ -430,11 +450,16 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         }
         if (!enabled) {
             detachThumbnails();
-        } else if (target != null) {
-            thumbnailStartup.primaryStarted(SystemClock.uptimeMillis());
-            if ("receiving".equals(primaryState)) thumbnailStartup.primaryReady();
-            else if ("trust_failed".equals(primaryState) || "authentication_failed".equals(primaryState)) {
-                thumbnailStartup.primaryRejected();
+        } else {
+            for (String feed : FeedSelectorModel.FEEDS) {
+                if (!feed.equals(selected)) recoveryFor(feed).recovered();
+            }
+            if (target != null) {
+                thumbnailStartup.primaryStarted(SystemClock.uptimeMillis());
+                if ("receiving".equals(primaryState)) thumbnailStartup.primaryReady();
+                else if ("trust_failed".equals(primaryState) || "authentication_failed".equals(primaryState)) {
+                    thumbnailStartup.primaryRejected();
+                }
             }
         }
         // The primary video and its authenticated transport do not change when
@@ -445,6 +470,44 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
     private boolean videoVisible() {
         return !destroyed && resumed && hasWindowFocus() && config != null
                 && video.getWindowVisibility() == View.VISIBLE && video.isShown();
+    }
+
+    private void checkPlaybackFreshness() {
+        if (!resumed || destroyed) return;
+        long now = SystemClock.elapsedRealtime();
+        boolean restartPrimary = false;
+        if (activePrimaryFeed != null && target != null) {
+            FeedPlaybackState.Snapshot snapshot = feedPlayback.get(activePrimaryFeed).snapshot(
+                    now, FeedPlaybackState.DEFAULT_STALE_AFTER_MS);
+            if (snapshot.status == FeedPlaybackState.Status.STALE) {
+                status.setText("Frame stale · reconnecting");
+                recoveryFor(activePrimaryFeed).failed(SystemClock.uptimeMillis());
+                detachPrimary();
+                restartPrimary = true;
+            }
+        }
+        for (String feed : FeedSelectorModel.FEEDS) {
+            Thumbnail thumbnail = thumbnails.get(feed);
+            if (thumbnail == null) continue;
+            FeedPlaybackState.Snapshot snapshot = feedPlayback.get(feed).snapshot(
+                    now, FeedPlaybackState.DEFAULT_STALE_AFTER_MS);
+            if (snapshot.status == FeedPlaybackState.Status.STALE) {
+                recoveryFor(feed).failed(SystemClock.uptimeMillis());
+                thumbnails.remove(feed);
+                thumbnail.detach();
+            }
+        }
+        if (restartPrimary) main.postDelayed(this::reconcile, 250);
+        main.postDelayed(playbackFreshness, 250);
+    }
+
+    private ThumbnailPlan.FreshnessRecovery recoveryFor(String feed) {
+        ThumbnailPlan.FreshnessRecovery state = freshnessRecovery.get(feed);
+        if (state == null) {
+            state = new ThumbnailPlan.FreshnessRecovery();
+            freshnessRecovery.put(feed, state);
+        }
+        return state;
     }
 
     private void reconcile() {
@@ -467,7 +530,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         for (String feed : ThumbnailPlan.subscriptions(selected, true)) {
             if (feed.equals(selected) || thumbnails.containsKey(feed)) continue;
             long now = SystemClock.uptimeMillis();
-            long delay = thumbnailStartup.delay(now);
+            long delay = Math.max(thumbnailStartup.delay(now), recoveryFor(feed).delay(now));
             if (delay > 0) {
                 scheduleReconcile(delay);
                 break;
@@ -528,6 +591,10 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         ViewerSession old = session;
         session = null;
         primaryState = "connecting";
+        if (activePrimaryFeed != null) {
+            feedPlayback.get(activePrimaryFeed).closeTrack(feedGeneration.get(activePrimaryFeed).get());
+            activePrimaryFeed = null;
+        }
         if (cover != null) cover.setVisibility(View.VISIBLE);
         if (target != null) target.detach();
         target = null;
@@ -541,6 +608,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         Thumbnail promoted = thumbnails.remove(feed);
         if (promoted != null) promoted.detach();
         selected = feed;
+        recoveryFor(feed).recovered();
         refreshFeedTiles();
         placeSecondaryCards();
         detachPrimary();
@@ -553,42 +621,83 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
 
     private void startPrimary(SurfaceTexture available) {
         if (target != null || available == null) return;
+        long retryDelay = recoveryFor(selected).delay(SystemClock.uptimeMillis());
+        if (retryDelay > 0L) {
+            scheduleReconcile(retryDelay);
+            return;
+        }
         if (!DECODER_LEASES.acquire(selected)) {
             waitForLease();
             return;
         }
         String feedId = selected;
+        activePrimaryFeed = feedId;
         texture = available;
         ownedTextures.put(available, Boolean.TRUE);
         frameWidth = frameHeight = 0;
-        target = new SurfaceDecoder.Target(available, () -> releaseLease(feedId), (w, h) -> runOnUiThread(() -> {
-            if (texture != available) return;
-            frameWidth = w;
-            frameHeight = h;
-            fitVideo();
-        }));
+        decodedWidth.get(feedId).set(0);
+        decodedHeight.get(feedId).set(0);
+        target = new SurfaceDecoder.Target(available, () -> releaseLease(feedId), (w, h) -> {
+            decodedWidth.get(feedId).set(w);
+            decodedHeight.get(feedId).set(h);
+            runOnUiThread(() -> {
+                if (texture != available) return;
+                frameWidth = w;
+                frameHeight = h;
+                fitVideo();
+            });
+        });
         SurfaceDecoder.Target current = target;
         ProductConnection enrolled = config;
         if (liveThumbnails) thumbnailStartup.primaryStarted(SystemClock.uptimeMillis());
         final ViewerSession[] owner = new ViewerSession[1];
-        owner[0] = new ViewerSession(timer, feed -> DiagnosticPeer.routed(
-                enrolled.endpoint, enrolled.bearer, enrolled.trust, enrolled.routeInterface, feed,
-                current::open), new ViewerSession.Listener() {
+        owner[0] = new ViewerSession(timer, feed -> {
+            long generation = feedGeneration.get(feed).get();
+            return DiagnosticPeer.routed(enrolled.endpoint, enrolled.bearer, enrolled.trust,
+                    enrolled.routeInterface, feed, "primary", current::open,
+                    () -> feedPlayback.get(feed).accessUnitReceived(generation));
+        }, new ViewerSession.Listener() {
             @Override public void onFrame(String feed, byte[] marker) {
                 if (marker == null || marker.length == 0) return;
+                long generation = feedGeneration.get(feed).get();
+                feedPlayback.get(feed).decoderOutputEvent(generation,
+                        decodedWidth.get(feed).get(), decodedHeight.get(feed).get(),
+                        SystemClock.elapsedRealtime());
                 main.post(() -> {
                     if (target == current && session == owner[0]) endpointRecovery.onFrame();
                 });
             }
             @Override public void onState(String state, String feed) {
+                FeedPlaybackState playback = feedPlayback.get(feed);
+                long generation = feedGeneration.get(feed).get();
+                if ("connecting".equals(state)) {
+                    decodedWidth.get(feed).set(0);
+                    decodedHeight.get(feed).set(0);
+                    generation = playback.beginTrack(true);
+                    feedGeneration.get(feed).set(generation);
+                } else if ("stale".equals(state) || "reconnecting".equals(state)) {
+                    playback.snapshot(SystemClock.elapsedRealtime(), FeedPlaybackState.DEFAULT_STALE_AFTER_MS);
+                } else if ("trust_failed".equals(state) || "authentication_failed".equals(state)
+                        || "permission_denied".equals(state) || "feed_unavailable".equals(state)) {
+                    playback.closeTrack(generation);
+                }
+                final long callbackGeneration = generation;
                 runOnUiThread(() -> {
-                    if (target != current) return;
-                    primaryState = state;
-                    cover.setVisibility("receiving".equals(state) ? View.INVISIBLE : View.VISIBLE);
+                    if (target != current || feedGeneration.get(feed).get() != callbackGeneration) return;
+                    FeedPlaybackState.Snapshot snapshot = playback.snapshot(
+                            SystemClock.elapsedRealtime(), FeedPlaybackState.DEFAULT_STALE_AFTER_MS);
+                    boolean textureUpdated = snapshot.textureUpdates > 0;
+                    if ("receiving".equals(state)) {
+                        primaryState = textureUpdated ? "receiving" : "waiting_texture";
+                    } else {
+                        primaryState = state;
+                    }
+                    cover.setVisibility("receiving".equals(state) && textureUpdated
+                            ? View.INVISIBLE : View.VISIBLE);
                     switch (state) {
                         case "receiving":
-                            status.setText("Connected");
-                            if (liveThumbnails) {
+                            status.setText(textureUpdated ? "Connected" : "Waiting for texture update");
+                            if (liveThumbnails && textureUpdated) {
                                 thumbnailStartup.primaryReady();
                                 reconcile();
                             }
@@ -766,10 +875,15 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         private boolean targetOwnsLease;
         private int width;
         private int height;
+        private final FeedPlaybackState playbackState;
+        private final AtomicLong generation = new AtomicLong();
+        private final AtomicInteger decoderWidth = new AtomicInteger();
+        private final AtomicInteger decoderHeight = new AtomicInteger();
 
         Thumbnail(String feed, ProductConnection enrolled) {
             this.feed = feed;
             this.enrolled = enrolled;
+            this.playbackState = feedPlayback.get(feed);
         }
 
         void mount() {
@@ -793,6 +907,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         void detach() {
             retired = true;
             shade.setVisibility(View.VISIBLE);
+            playbackState.closeTrack(generation.get());
             // Close media before dropping the last Surface reference, but let GL
             // detach before Target releases the retained SurfaceTexture.
             if (playback != null) playback.close();
@@ -803,25 +918,49 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
 
         @Override public void onSurfaceTextureAvailable(SurfaceTexture available, int w, int h) {
             if (retired || targetOwnsLease) return;
-            output = new SurfaceDecoder.Target(available, () -> releaseLease(feed), (sw, sh) ->
-                    main.post(() -> {
-                        if (retired || output == null) return;
-                        width = sw;
-                        height = sh;
-                        fit();
-                    }));
+            output = new SurfaceDecoder.Target(available, () -> releaseLease(feed), (sw, sh) -> {
+                decoderWidth.set(sw);
+                decoderHeight.set(sh);
+                main.post(() -> {
+                    if (retired || output == null) return;
+                    width = sw;
+                    height = sh;
+                    fit();
+                });
+            });
             targetOwnsLease = true;
             SurfaceDecoder.Target current = output;
-            playback = new ViewerSession(timer, id -> DiagnosticPeer.routed(enrolled.endpoint,
-                    enrolled.bearer, enrolled.trust, enrolled.routeInterface, id, "secondary",
-                    current::open), new ViewerSession.Listener() {
-                @Override public void onFrame(String id, byte[] marker) { }
+            playback = new ViewerSession(timer, id -> {
+                long attemptGeneration = generation.get();
+                return DiagnosticPeer.routed(enrolled.endpoint, enrolled.bearer, enrolled.trust,
+                        enrolled.routeInterface, id, "secondary", current::open,
+                        () -> playbackState.accessUnitReceived(attemptGeneration));
+            }, new ViewerSession.Listener() {
+                @Override public void onFrame(String id, byte[] marker) {
+                    if (marker == null || marker.length == 0) return;
+                    playbackState.decoderOutputEvent(generation.get(), decoderWidth.get(), decoderHeight.get(),
+                            SystemClock.elapsedRealtime());
+                }
                 @Override public void onState(String state, String id) {
+                    if ("connecting".equals(state)) {
+                        decoderWidth.set(0);
+                        decoderHeight.set(0);
+                        generation.set(playbackState.beginTrack(true));
+                    } else if ("stale".equals(state) || "reconnecting".equals(state)) {
+                        playbackState.snapshot(SystemClock.elapsedRealtime(),
+                                FeedPlaybackState.DEFAULT_STALE_AFTER_MS);
+                    } else if ("trust_failed".equals(state) || "authentication_failed".equals(state)
+                            || "permission_denied".equals(state) || "feed_unavailable".equals(state)) {
+                        playbackState.closeTrack(generation.get());
+                    }
                     main.post(() -> {
                         if (retired || output != current) return;
-                        boolean live = "receiving".equals(state);
+                        FeedPlaybackState.Snapshot snapshot = playbackState.snapshot(
+                                SystemClock.elapsedRealtime(), FeedPlaybackState.DEFAULT_STALE_AFTER_MS);
+                        boolean live = "receiving".equals(state) && snapshot.textureUpdates > 0;
                         shade.setVisibility(live ? View.INVISIBLE : View.VISIBLE);
                         shade.setText("connecting".equals(state) ? "Connecting" :
+                                "receiving".equals(state) ? "Waiting for texture update" :
                                 "permission_denied".equals(state) ? "Access denied; change MICI permission" :
                                         "feed_unavailable".equals(state) ? "Unavailable · sender source/capacity" :
                                                 "Preview unavailable");
@@ -851,7 +990,13 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         }
 
         @Override public void onSurfaceTextureSizeChanged(SurfaceTexture available, int w, int h) { fit(); }
-        @Override public void onSurfaceTextureUpdated(SurfaceTexture available) { }
+        @Override public void onSurfaceTextureUpdated(SurfaceTexture available) {
+            if (retired || output == null || view.getSurfaceTexture() != available) return;
+            if (playbackState.textureUpdated(generation.get(), SystemClock.elapsedRealtime())) {
+                recoveryFor(feed).recovered();
+                shade.setVisibility(View.INVISIBLE);
+            }
+        }
 
         private void fit() {
             int[] size = ProductConnection.fit(frame.getWidth(), frame.getHeight(), width, height);
@@ -878,7 +1023,21 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
     }
 
     @Override public void onSurfaceTextureSizeChanged(SurfaceTexture current, int width, int height) { }
-    @Override public void onSurfaceTextureUpdated(SurfaceTexture current) { }
+    @Override public void onSurfaceTextureUpdated(SurfaceTexture current) {
+        if (current != texture || target == null) return;
+        String feed = activePrimaryFeed;
+        if (feed == null) return;
+        long generation = feedGeneration.get(feed).get();
+        if (!feedPlayback.get(feed).textureUpdated(generation, SystemClock.elapsedRealtime())) return;
+        recoveryFor(feed).recovered();
+        if (cover != null) cover.setVisibility(View.INVISIBLE);
+        primaryState = "receiving";
+        status.setText("Connected");
+        if (liveThumbnails) {
+            thumbnailStartup.primaryReady();
+            reconcile();
+        }
+    }
 
     private void showSettings() {
         if (enrollmentDialog != null) return;

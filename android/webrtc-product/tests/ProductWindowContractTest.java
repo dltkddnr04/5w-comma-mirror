@@ -23,6 +23,28 @@ public final class ProductWindowContractTest {
         reject(activity, "SYSTEM_UI_FLAG_FULLSCREEN", "app must not hide OEM/system UI");
         reject(activity, "FLAG_LAYOUT_FULLSCREEN", "app must not draw over the system status bar");
         reject(activity, "FLAG_LAYOUT_NO_LIMITS", "app must not escape the system-owned content bounds");
+        require(activity.contains("new FeedPlaybackState(feed)"),
+                "each canonical feed must keep independent playback counters");
+        require(activity.contains("accessUnitReceived(generation)")
+                        && activity.contains("decoderOutputEvent(generation"),
+                "receiver and decoder observations must be recorded per feed");
+        int surfaceUpdate = activity.indexOf("@Override public void onSurfaceTextureUpdated(SurfaceTexture current)");
+        int nextMethod = activity.indexOf("private void showSettings()", surfaceUpdate);
+        require(surfaceUpdate >= 0 && nextMethod > surfaceUpdate,
+                "primary texture update callback must exist");
+        String renderCallback = activity.substring(surfaceUpdate, nextMethod);
+        int rendered = renderCallback.indexOf("textureUpdated(generation");
+        int connected = renderCallback.indexOf("status.setText(\"Connected\")");
+        require(rendered >= 0 && connected > rendered,
+                "primary status must wait for a fresh TextureView update");
+        require(activity.contains("primaryState = textureUpdated ? \"receiving\" : \"waiting_texture\""),
+                "decoder output alone must not make thumbnails eligible");
+        require(activity.contains("private void checkPlaybackFreshness()")
+                        && activity.contains("snapshot.status == FeedPlaybackState.Status.STALE")
+                        && activity.contains("detachPrimary()")
+                        && activity.contains("recoveryFor(selected).delay")
+                        && activity.contains("recoveryFor(feed).delay"),
+                "decoded-but-unpresented or stalled frames must be covered and restarted");
         System.out.println("PRODUCT_WINDOW_CONTRACT_PASS");
     }
 

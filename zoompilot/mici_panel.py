@@ -199,7 +199,7 @@ class CommaMirrorLayout(NavScroller):
     age = state.get("last_frame_age_ms")
     fps_text = "--" if fps is None else "{:.1f} fps".format(fps)
     age_text = "--" if age is None else "{} ms".format(age)
-    self._performance.set_value("{} / {}".format(fps_text, age_text))
+    self._performance.set_value("{} total ingress / {} since ingress".format(fps_text, age_text))
     devices = state.get("devices", [])
     identifiers = [item["id"] for item in devices]
     if self._selected_device not in identifiers:

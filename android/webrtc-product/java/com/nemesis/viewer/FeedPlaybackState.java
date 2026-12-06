@@ -2,8 +2,8 @@ package com.nemesis.viewer;
 
 /**
  * Android-framework-free lifecycle and freshness contract for one negotiated
- * WebRTC feed. A receiver adapter can map track callbacks and renderer events
- * into this class without making transport or UI code share mutable counters.
+ * WebRTC feed. Access-unit, decoder-output, and TextureView events are counted
+ * separately; their independent counters are not frame-ID correlations.
  *
  * Times passed to this class must come from SystemClock.elapsedRealtime().
  */
@@ -18,10 +18,13 @@ public final class FeedPlaybackState {
     private final boolean privateFeed;
     private Status status;
     private long generation;
-    private long receivedFrames;
-    private long decodedFrames;
-    private long displayedFrames;
-    private long lastDisplayedAtMs;
+    private long receivedAccessUnits;
+    private long decoderOutputEvents;
+    private long textureUpdates;
+    private long lastDecodedAtMs;
+    private long lastTextureUpdateAtMs;
+    private long pendingPresentationSinceMs;
+    private boolean presentationPending;
     private int width;
     private int height;
 
@@ -34,8 +37,9 @@ public final class FeedPlaybackState {
 
     public synchronized long beginTrack(boolean authorized) {
         generation++;
-        receivedFrames = decodedFrames = displayedFrames = 0L;
-        lastDisplayedAtMs = 0L;
+        receivedAccessUnits = decoderOutputEvents = textureUpdates = 0L;
+        lastDecodedAtMs = lastTextureUpdateAtMs = pendingPresentationSinceMs = 0L;
+        presentationPending = false;
         width = height = 0;
         if (privateFeed && !authorized) {
             status = Status.DENIED;
@@ -45,38 +49,47 @@ public final class FeedPlaybackState {
         return generation;
     }
 
-    public synchronized boolean frameReceived(long trackGeneration) {
+    public synchronized boolean accessUnitReceived(long trackGeneration) {
         if (!isActive(trackGeneration)) return false;
-        receivedFrames++;
+        receivedAccessUnits++;
         return true;
     }
 
-    public synchronized boolean frameDecoded(long trackGeneration, int frameWidth,
-                                             int frameHeight) {
+    public synchronized boolean decoderOutputEvent(long trackGeneration, int frameWidth,
+                                                    int frameHeight, long nowElapsedMs) {
         if (!isActive(trackGeneration)) return false;
-        if (frameWidth <= 0 || frameHeight <= 0) {
+        if (frameWidth <= 0 || frameHeight <= 0 || nowElapsedMs < lastDecodedAtMs) {
             status = Status.DECODER_ERROR;
             return false;
         }
+        if (!presentationPending) pendingPresentationSinceMs = nowElapsedMs;
+        presentationPending = true;
         width = frameWidth;
         height = frameHeight;
-        decodedFrames++;
+        lastDecodedAtMs = nowElapsedMs;
+        decoderOutputEvents++;
         return true;
     }
 
-    public synchronized boolean frameDisplayed(long trackGeneration, long nowElapsedMs) {
-        if (!isActive(trackGeneration) || nowElapsedMs < lastDisplayedAtMs ||
-                displayedFrames >= decodedFrames) return false;
-        displayedFrames++;
-        lastDisplayedAtMs = nowElapsedMs;
+    public synchronized boolean textureUpdated(long trackGeneration, long nowElapsedMs) {
+        if (!isActive(trackGeneration) || !presentationPending ||
+                nowElapsedMs < lastTextureUpdateAtMs || nowElapsedMs < lastDecodedAtMs) return false;
+        textureUpdates++;
+        lastTextureUpdateAtMs = nowElapsedMs;
+        presentationPending = false;
+        pendingPresentationSinceMs = 0L;
         status = Status.RECEIVING;
         return true;
     }
 
     public synchronized void updateFreshness(long nowElapsedMs, long staleAfterMs) {
-        if (status == Status.RECEIVING && staleAfterMs >= 0L &&
-                nowElapsedMs >= lastDisplayedAtMs &&
-                nowElapsedMs - lastDisplayedAtMs > staleAfterMs) {
+        boolean decodedButNotPresented = presentationPending && staleAfterMs >= 0L
+                && nowElapsedMs >= pendingPresentationSinceMs
+                && nowElapsedMs - pendingPresentationSinceMs > staleAfterMs;
+        boolean presentedButStalled = status == Status.RECEIVING && staleAfterMs >= 0L
+                && nowElapsedMs >= lastTextureUpdateAtMs
+                && nowElapsedMs - lastTextureUpdateAtMs > staleAfterMs;
+        if (decodedButNotPresented || presentedButStalled) {
             status = Status.STALE;
         }
     }
@@ -89,7 +102,8 @@ public final class FeedPlaybackState {
         if (trackGeneration != generation) return;
         generation++;
         status = Status.CLOSED;
-        lastDisplayedAtMs = 0L;
+        lastDecodedAtMs = lastTextureUpdateAtMs = pendingPresentationSinceMs = 0L;
+        presentationPending = false;
         width = height = 0;
     }
 
@@ -97,21 +111,22 @@ public final class FeedPlaybackState {
         if (!privateFeed) return;
         generation++;
         status = Status.DENIED;
-        receivedFrames = decodedFrames = displayedFrames = 0L;
-        lastDisplayedAtMs = 0L;
+        receivedAccessUnits = decoderOutputEvents = textureUpdates = 0L;
+        lastDecodedAtMs = lastTextureUpdateAtMs = pendingPresentationSinceMs = 0L;
+        presentationPending = false;
         width = height = 0;
     }
 
     public synchronized Snapshot snapshot(long nowElapsedMs, long staleAfterMs) {
         updateFreshness(nowElapsedMs, staleAfterMs);
-        return new Snapshot(feedId, status, generation, receivedFrames, decodedFrames,
-                displayedFrames, lastDisplayedAtMs, width, height);
+        return new Snapshot(feedId, status, generation, receivedAccessUnits, decoderOutputEvents,
+                textureUpdates, lastDecodedAtMs, lastTextureUpdateAtMs, width, height);
     }
 
     private boolean isActive(long trackGeneration) {
         return generation > 0L && trackGeneration == generation &&
                 status != Status.CLOSED && status != Status.DENIED &&
-                status != Status.DECODER_ERROR;
+                status != Status.DECODER_ERROR && status != Status.STALE;
     }
 
     private static boolean isCanonical(String id) {
@@ -123,23 +138,25 @@ public final class FeedPlaybackState {
         public final String feedId;
         public final Status status;
         public final long generation;
-        public final long receivedFrames;
-        public final long decodedFrames;
-        public final long displayedFrames;
-        public final long lastDisplayedAtMs;
+        public final long receivedAccessUnits;
+        public final long decoderOutputEvents;
+        public final long textureUpdates;
+        public final long lastDecodedAtMs;
+        public final long lastTextureUpdateAtMs;
         public final int width;
         public final int height;
 
         private Snapshot(String feedId, Status status, long generation,
-                         long receivedFrames, long decodedFrames, long displayedFrames,
-                         long lastDisplayedAtMs, int width, int height) {
+                         long receivedAccessUnits, long decoderOutputEvents, long textureUpdates,
+                         long lastDecodedAtMs, long lastTextureUpdateAtMs, int width, int height) {
             this.feedId = feedId;
             this.status = status;
             this.generation = generation;
-            this.receivedFrames = receivedFrames;
-            this.decodedFrames = decodedFrames;
-            this.displayedFrames = displayedFrames;
-            this.lastDisplayedAtMs = lastDisplayedAtMs;
+            this.receivedAccessUnits = receivedAccessUnits;
+            this.decoderOutputEvents = decoderOutputEvents;
+            this.textureUpdates = textureUpdates;
+            this.lastDecodedAtMs = lastDecodedAtMs;
+            this.lastTextureUpdateAtMs = lastTextureUpdateAtMs;
             this.width = width;
             this.height = height;
         }

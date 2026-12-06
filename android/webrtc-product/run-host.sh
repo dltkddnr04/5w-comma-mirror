@@ -25,7 +25,7 @@ surface="$repo/android/receiver-surface/java/com/nemesis/viewer/diagnostic"
 "${java_bin}javac" --release 8 -classpath "$platform" -d "$stage" \
     "$product/java/com/nemesis/viewer/MainActivity.java" \
     "$product/java/com/nemesis/viewer/diagnostic/"*.java \
-    "$viewer/Discovery.java" "$viewer/LanOfferClient.java" "$viewer/LanPairingClient.java" "$viewer/ViewerSession.java" \
+    "$viewer/Discovery.java" "$viewer/FeedPlaybackState.java" "$viewer/LanOfferClient.java" "$viewer/LanPairingClient.java" "$viewer/ViewerSession.java" \
     "$peer/DiagnosticPeer.java" "$peer/NativeReceiver.java" \
     "$surface/AnnexBInput.java" "$surface/SurfaceDecoder.java" \
     "$product/tests/ProductPaneGeometryTest.java" \
@@ -36,7 +36,8 @@ surface="$repo/android/receiver-surface/java/com/nemesis/viewer/diagnostic"
     "$product/tests/EndpointRecoveryTest.java" \
     "$product/tests/ThumbnailPlanTest.java" \
     "$product/tests/ProductWindowContractTest.java" \
-    "$repo/android/host-tests/com/nemesis/viewer/ViewerSessionTest.java"
+    "$repo/android/host-tests/com/nemesis/viewer/ViewerSessionTest.java" \
+    "$repo/android/host-tests/com/nemesis/viewer/FeedPlaybackStateTest.java"
 "${java_bin}java" -cp "$stage:$platform" com.nemesis.viewer.diagnostic.FeedSelectorModelTest
 "${java_bin}java" -cp "$stage:$platform" com.nemesis.viewer.diagnostic.ProductPaneGeometryTest
 "${java_bin}java" -cp "$stage:$platform" com.nemesis.viewer.diagnostic.DiscoveryLifecycleTest
@@ -50,3 +51,4 @@ surface="$repo/android/receiver-surface/java/com/nemesis/viewer/diagnostic"
     "$product/AndroidManifest.xml" \
     "$product/java/com/nemesis/viewer/diagnostic/ProductViewerActivity.java"
 "${java_bin}java" -cp "$stage:$platform" com.nemesis.viewer.ViewerSessionTest
+"${java_bin}java" -cp "$stage:$platform" com.nemesis.viewer.FeedPlaybackStateTest

@@ -30,6 +30,14 @@ not a supported selector, source, subscription, decoder, or remote-input
 target. The decoder's visible dimensions determine each aspect-fit rectangle.
 The activity closes receivers when it loses focus or enters the background,
 and stale or failed sessions cover their own Surface.
+For each public feed the receiver keeps separate counts for complete H.264
+access units received, access units that yielded decoder output for the
+Surface, and `TextureView` update callbacks. These use the Android monotonic clock and are
+not a physical panel scanout measurement or cross-device end-to-end latency.
+The app keeps the cover up until a current-generation texture update arrives;
+it also blanks and recreates a feed if decoder output no longer reaches the
+texture, with bounded per-feed retry backoff. A Surface stall does not restart
+or block sibling feeds.
 
 The connection dialog preloads the last private IP and port. Import the local
 `viewer-enrollment.json` export to fill the address and public certificate, or

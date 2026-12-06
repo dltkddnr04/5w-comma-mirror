@@ -20,6 +20,9 @@ public final class DiagnosticPeer implements ViewerSession.Peer {
     public interface Attempt { boolean isActive(); }
     public interface DecoderFactory { Decoder open(Attempt attempt) throws IOException; }
 
+    /** Receives only complete depacketized access units, before decoding. */
+    public interface AccessUnitObserver { void onAccessUnit(); }
+
     private final AtomicBoolean stopped = new AtomicBoolean();
     private final String localAddress;
     private final Discovery.NetworkRoute selectedRoute;
@@ -28,30 +31,37 @@ public final class DiagnosticPeer implements ViewerSession.Peer {
     private final String profile;
     private final LanOfferClient transport;
     private final DecoderFactory decoders;
+    private final AccessUnitObserver accessUnits;
     private Thread worker;
 
     public DiagnosticPeer(String localAddress, String endpoint, String bearer,
                           KeyStore enrolledTrust, String feed, DecoderFactory decoders) throws Exception {
-        this(localAddress, null, endpoint, bearer, enrolledTrust, feed, "primary", decoders);
+        this(localAddress, null, endpoint, bearer, enrolledTrust, feed, "primary", decoders, null);
     }
 
     static DiagnosticPeer routed(String endpoint, String bearer, KeyStore enrolledTrust,
                                  String routeInterface, String feed, DecoderFactory decoders) throws Exception {
-        return routed(endpoint, bearer, enrolledTrust, routeInterface, feed, "primary", decoders);
+        return routed(endpoint, bearer, enrolledTrust, routeInterface, feed, "primary", decoders, null);
     }
 
     static DiagnosticPeer routed(String endpoint, String bearer, KeyStore enrolledTrust,
                                  String routeInterface, String feed, String profile, DecoderFactory decoders) throws Exception {
+        return routed(endpoint, bearer, enrolledTrust, routeInterface, feed, profile, decoders, null);
+    }
+
+    static DiagnosticPeer routed(String endpoint, String bearer, KeyStore enrolledTrust,
+                                 String routeInterface, String feed, String profile,
+                                 DecoderFactory decoders, AccessUnitObserver accessUnits) throws Exception {
         URL target = new URL(endpoint);
         Discovery.NetworkRoute route = Discovery.routeForHost(target.getHost(),
                 routeInterface == null || routeInterface.isEmpty() ? null : routeInterface);
         return new DiagnosticPeer(route.localAddress(), route, endpoint, bearer, enrolledTrust,
-                feed, profile, decoders);
+                feed, profile, decoders, accessUnits);
     }
 
     private DiagnosticPeer(String localAddress, Discovery.NetworkRoute selectedRoute, String endpoint, String bearer,
                           KeyStore enrolledTrust, String feed, String profile,
-                          DecoderFactory decoders) throws Exception {
+                          DecoderFactory decoders, AccessUnitObserver accessUnits) throws Exception {
         URL target = new URL(endpoint);
         senderAddress = target.getHost();
         if (!privateAddress(localAddress) || !privateAddress(senderAddress)) {
@@ -69,6 +79,7 @@ public final class DiagnosticPeer implements ViewerSession.Peer {
         this.profile = profile;
         this.transport = new LanOfferClient(endpoint, bearer, enrolledTrust, localAddress, selectedRoute);
         this.decoders = decoders;
+        this.accessUnits = accessUnits;
     }
 
     @Override public synchronized void start(ViewerSession.Callback callback) {
@@ -101,6 +112,7 @@ public final class DiagnosticPeer implements ViewerSession.Peer {
                     while (!stopped.get()) {
                         byte[] accessUnit = peer.nextAccessUnit();
                         if (accessUnit == null || stopped.get()) continue;
+                        if (accessUnits != null) accessUnits.onAccessUnit();
                         byte[] frame = decoder.decode(accessUnit);
                         if (frame != null && !stopped.get()) callback.onFrame(frame);
                     }

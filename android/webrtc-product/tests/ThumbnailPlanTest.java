@@ -29,6 +29,7 @@ public final class ThumbnailPlanTest {
         testDefaultSingleViewAndExplicitPublicPlan();
         testMultiLeaseCapAndDuplicates();
         testStartupPacesOnlyNewThumbnails();
+        testSurfaceRecoveryBackoff();
         check(ThumbnailPlan.subscriptions("wide", true).equals(Arrays.asList("wide", "ui", "narrow")),
                 "moving Wide to primary preserves canonical thumbnail order");
         check(Arrays.equals(ProductConnection.fit(120, 64, 536, 240), new int[]{120, 53}),
@@ -101,6 +102,23 @@ public final class ThumbnailPlanTest {
         startup.primaryStarted(1_500);
         check(startup.admitsThumbnails() && startup.delay(1_500) == 2_500,
                 "a replacement primary starts with its own bounded head start");
+    }
+
+    private static void testSurfaceRecoveryBackoff() {
+        ThumbnailPlan.FreshnessRecovery recovery = new ThumbnailPlan.FreshnessRecovery();
+        long now = 1_000;
+        long expected = 250;
+        for (int i = 0; i < 10; i++) {
+            long delay = recovery.failed(now);
+            check(delay == expected, "surface retry delay is bounded and exponential");
+            check(recovery.delay(now) == delay, "retry gate retains its deadline");
+            now += delay;
+            check(recovery.delay(now) == 0, "retry gate opens at its deadline");
+            expected = Math.min(expected * 2, 32_000);
+        }
+        recovery.recovered();
+        check(recovery.delay(now) == 0 && recovery.failed(now) == 250,
+                "a fresh texture update resets recovery backoff");
     }
 
     private static void check(boolean condition, String message) {
