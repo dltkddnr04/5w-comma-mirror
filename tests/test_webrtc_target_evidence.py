@@ -121,6 +121,8 @@ class ReadOnlyTargetEvidenceTests(unittest.TestCase):
             self.assertEqual(fields["python_version"]["status"], "unknown")
             self.assertEqual(fields["python_imports"]["status"], "unknown")
             self.assertEqual(fields["systemctl_sha256"]["value"], hashlib.sha256(systemctl.read_bytes()).hexdigest())
+            self.assertEqual(fields["systemctl_path"]["details"]["uid"], systemctl.stat().st_uid)
+            self.assertEqual(fields["systemctl_path"]["details"]["gid"], systemctl.stat().st_gid)
             self.assertEqual(fields["data_mount"]["status"], "unknown")
             self.assertEqual(fields["data_mount"]["value"]["writable"], "unknown")
             self.assertEqual(fields["data_mount"]["value"]["atomic_rename"], "unknown")
@@ -255,6 +257,25 @@ class ReadOnlyTargetEvidenceTests(unittest.TestCase):
             with patch.object(collector, "_safe_lstat", side_effect=zero_lstat_size), \
                     patch.object(collector.os, "fstat", side_effect=zero_size):
                 self.assertIsNone(collector.read_pid1_comm(root))
+
+    def test_activation_probe_uses_root_owned_stage_and_comma_owned_private_path(self):
+        data = Path("/data")
+        stage = data / "5w-comma-mirror-webrtc"
+        private = stage / "private"
+        rows = {
+            data: SimpleNamespace(st_mode=0o40755, st_uid=0, st_gid=0, st_dev=42),
+            stage: SimpleNamespace(st_mode=0o40755, st_uid=0, st_gid=0, st_dev=42),
+            private: SimpleNamespace(st_mode=0o40700, st_uid=1000, st_gid=1000, st_dev=42),
+        }
+        with patch.object(Path, "lstat", autospec=True, side_effect=lambda path: rows[path]):
+            self.assertEqual(collector._staged_probe_base(data, stage, 1000, 1000), private)
+            rows[private].st_dev = 43
+            with self.assertRaisesRegex(ValueError, "safely staged"):
+                collector._staged_probe_base(data, stage, 1000, 1000)
+            rows[private].st_dev = 42
+            rows[stage].st_uid = 1000
+            with self.assertRaisesRegex(ValueError, "safely staged"):
+                collector._staged_probe_base(data, stage, 1000, 1000)
 
     def test_private_data_probe_renames_and_removes_only_its_temporary_child(self):
         with tempfile.TemporaryDirectory(prefix="data-rename-probe-") as temp:

@@ -289,8 +289,8 @@ sha256sum target-activation-evidence.json
 
 Run this command as the `comma` account, without `sudo`. It performs bounded
 local checks of the service Python version and required imports, creates and
-removes one private temporary directory under `/data` to verify same-directory
-rename, and opens only the pinned V4L2 node read-only for QUERYCAP and bounded
+removes one temporary directory inside the staged sender’s private directory on
+`/data` to verify same-directory rename, and opens only the pinned V4L2 node read-only for QUERYCAP and bounded
 NV12/H264 format enumeration. It does not start ZoomPilot, systemd, the sender,
 or a camera stream. The inactive payload must already be staged so the exact
 service working directory and `zoompilot.feed_dispatcher` import are checked.

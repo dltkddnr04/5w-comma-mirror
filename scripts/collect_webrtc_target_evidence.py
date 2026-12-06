@@ -339,18 +339,19 @@ def probe_service_python() -> dict:
         f"os.write({write_fd}, json.dumps({{'version': '.'.join(map(str, sys.version_info[:3])), 'imports': names}}).encode('ascii'))"
     )
     try:
-        result = subprocess.run(
-            [SERVICE_PYTHON, "-E", "-s", "-B", "-c", code], cwd=SENDER_INSTALL_ROOT,
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=15, check=False, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
-            pass_fds=(write_fd,),
-        )
+        try:
+            result = subprocess.run(
+                [SERVICE_PYTHON, "-E", "-s", "-B", "-c", code], cwd=SENDER_INSTALL_ROOT,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=15, check=False, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+                pass_fds=(write_fd,),
+            )
+        finally:
+            os.close(write_fd)
+        os.set_blocking(read_fd, False)
+        output = os.read(read_fd, 4097)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ValueError("service Python probe failed or exceeded its fixed deadline") from exc
-    finally:
-        os.close(write_fd)
-    try:
-        output = os.read(read_fd, 4097)
     finally:
         os.close(read_fd)
     if result.returncode != 0 or not output or len(output) > 4096:
@@ -546,17 +547,28 @@ def prepare_activation_evidence(report: dict, reviewed_agnos_release: str, obser
     }
 
 
+def _staged_probe_base(data: Path, sender_root: Path, uid: int, gid: int) -> Path:
+    """Use the installer-owned root tree and its service-owned private directory."""
+    private = sender_root / "private"
+    expected = ((data, 0, 0, None), (sender_root, 0, 0, 0o755),
+                (private, uid, gid, 0o700))
+    device = data.lstat().st_dev
+    for path, owner, group, mode in expected:
+        info = path.lstat()
+        actual_mode = stat.S_IMODE(info.st_mode)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_dev != device
+                or (info.st_uid, info.st_gid) != (owner, group)
+                or (actual_mode & 0o022 if mode is None else actual_mode != mode)):
+            raise ValueError("inactive sender payload must be safely staged on /data before activation evidence preparation")
+    return private
+
+
 def _live_activation_probes(report: dict) -> dict:
     fields = report["installer_fields"]
     uid, gid = fields["service_uid"].get("value"), fields["service_gid"].get("value")
     if os.geteuid() != uid or os.getegid() != gid:
         raise ValueError("run activation evidence preparation as the comma service account")
-    sender_root = Path(SENDER_INSTALL_ROOT)
-    sender_info = sender_root.lstat()
-    if (not stat.S_ISDIR(sender_info.st_mode) or sender_root.is_symlink()
-            or (sender_info.st_uid, sender_info.st_gid) != (uid, gid)
-            or stat.S_IMODE(sender_info.st_mode) != 0o755):
-        raise ValueError("inactive sender payload must be safely staged before activation evidence preparation")
+    private = _staged_probe_base(Path("/data"), Path(SENDER_INSTALL_ROOT), uid, gid)
     try:
         groups = sorted({grp.getgrgid(value).gr_name for value in {*os.getgroups(), gid}})
     except KeyError as exc:
@@ -564,7 +576,7 @@ def _live_activation_probes(report: dict) -> dict:
     if fields["primary_group"].get("value") not in groups:
         raise ValueError("effective supplementary group probe omitted the primary service group")
     python = probe_service_python()
-    data_ok = probe_data_write_rename()
+    data_ok = probe_data_write_rename(private)
     v4l2 = _probe_v4l2_bounded()
     return {"effective_uid": os.geteuid(), "effective_gid": os.getegid(),
             "service_groups": groups, "python_version": python["version"],
@@ -823,7 +835,7 @@ def collect(root: Path = Path("/"), mountinfo_path: Path = Path("/proc/self/moun
                 systemctl = (candidate, digest, entry)
                 break
     if systemctl:
-        fields["systemctl_path"] = _entry("measured", "fixed path metadata observed; binary was not executed", systemctl[0])
+        fields["systemctl_path"] = systemctl[2]
         fields["systemctl_sha256"] = _entry("measured", "bounded SHA-256 of fixed systemctl candidate", systemctl[1])
     else:
         fields["systemctl_path"] = _entry("missing", "neither fixed systemctl candidate was readable")
