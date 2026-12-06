@@ -140,19 +140,38 @@ public final class ProductUiInstrumentation extends Instrumentation {
                 });
                 await(this::simultaneousRgb, 20000);
 
+                phase = "cancel pending promotion without blanking the primary";
+                onMain(() -> {
+                    Object sessionBefore = field("session");
+                    Object surfaceBefore = field("texture");
+                    require(feedTile("wide").performClick());
+                    require("wide".equals(field("pendingPrimaryFeed")) && "ui".equals(field("selected")));
+                    require(field("texture") == surfaceBefore && !covered()
+                            && textureColor((TextureView) field("textureView"), 0));
+                    require(feedTile("ui").performClick());
+                    require(field("pendingPrimaryFeed") == null && "ui".equals(field("selected")));
+                    require(field("session") == sessionBefore && field("texture") == surfaceBefore);
+                    return null;
+                });
+                await(this::simultaneousRgb, 20000);
+
                 phase = "primary switch with unaffected thumbnail";
                 TextureView narrowBefore = onMain(() -> thumbnailView("narrow"));
+                Object previousPrimarySurface = onMain(() -> field("texture"));
                 SurfaceTexture narrowThumbnailSurface = onMain(() -> {
                     require(narrowBefore != null && narrowBefore.isAvailable());
                     SurfaceTexture retained = narrowBefore.getSurfaceTexture();
                     require(retained != null);
                     dumpDiagnostics("before-multiview-wide-switch");
-                    require(((View) activityLabel("Wide Road").getParent()).performClick());
-                    require("wide".equals(field("selected")));
+                    require(feedTile("wide").performClick());
+                    require("wide".equals(field("pendingPrimaryFeed")) && "ui".equals(field("selected")));
+                    require(field("texture") == previousPrimarySurface && !covered());
                     dumpDiagnostics("after-multiview-wide-switch");
                     return retained;
                 });
-                await(() -> simultaneousRgb()
+                await(() -> "wide".equals(selected()) && simultaneousRgb()
+                        && field("pendingPrimaryFeed") == null
+                        && field("texture") != previousPrimarySurface
                         && thumbnailView("narrow") == narrowBefore
                         && narrowBefore.getSurfaceTexture() == narrowThumbnailSurface, 20000);
                 dumpAfterUiThread("multiview-wide-restored");
@@ -291,6 +310,13 @@ public final class ProductUiInstrumentation extends Instrumentation {
         Field view = thumbnail.getClass().getDeclaredField("view");
         view.setAccessible(true);
         return (TextureView) view.get(thumbnail);
+    }
+
+    @SuppressWarnings("unchecked")
+    private View feedTile(String feed) throws Exception {
+        View tile = ((Map<String, View>) field("feedTiles")).get(feed);
+        require(tile != null);
+        return tile;
     }
 
     private boolean textureColor(TextureView view, int channel) {

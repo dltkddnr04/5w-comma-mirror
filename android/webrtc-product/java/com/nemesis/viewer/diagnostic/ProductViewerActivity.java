@@ -100,6 +100,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
     private final Runnable playbackFreshness = this::checkPlaybackFreshness;
     private boolean liveThumbnails;
     private boolean multiviewSupported;
+    private String pendingPrimaryFeed;
     private ProductPaneGeometry.Layout paneLayout;
     private View multiviewButton;
     private boolean destroyed;
@@ -482,8 +483,12 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
             if (snapshot.status == FeedPlaybackState.Status.STALE) {
                 status.setText("Frame stale · reconnecting");
                 recoveryFor(activePrimaryFeed).failed(SystemClock.uptimeMillis());
-                detachPrimary();
-                restartPrimary = true;
+                if (pendingPrimaryFeed != null) {
+                    showPrimary(pendingPrimaryFeed);
+                } else {
+                    detachPrimary();
+                    restartPrimary = true;
+                }
             }
         }
         for (String feed : FeedSelectorModel.FEEDS) {
@@ -528,7 +533,8 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         if (textureView.isAvailable()) startPrimary(textureView.getSurfaceTexture());
         if (target == null || !liveThumbnails || !multiviewSupported || !thumbnailStartup.admitsThumbnails()) return;
         for (String feed : ThumbnailPlan.subscriptions(selected, true)) {
-            if (feed.equals(selected) || thumbnails.containsKey(feed)) continue;
+            if (feed.equals(selected) || feed.equals(pendingPrimaryFeed)
+                    || thumbnails.containsKey(feed)) continue;
             long now = SystemClock.uptimeMillis();
             long delay = Math.max(thumbnailStartup.delay(now), recoveryFor(feed).delay(now));
             if (delay > 0) {
@@ -560,7 +566,12 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         // Release can arrive on the decoder worker or during a GL detach.
         main.post(() -> {
             DECODER_LEASES.release(feed);
-            if (!destroyed) reconcile();
+            if (destroyed) return;
+            if (feed.equals(pendingPrimaryFeed) && videoVisible()) {
+                showPrimary(feed);
+            } else {
+                reconcile();
+            }
         });
     }
 
@@ -587,6 +598,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
     }
 
     private void stopAttempt() {
+        pendingPrimaryFeed = null;
         endpointRecovery.cancel();
         ViewerSession old = session;
         session = null;
@@ -603,10 +615,44 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
     }
 
     private void select(String feed) {
-        if (!FeedSelectorModel.supports(feed)) return;
-        if (feed.equals(selected)) return;
+        if (!FeedSelectorModel.supports(feed) || feed.equals(pendingPrimaryFeed)) return;
+        if (feed.equals(selected)) {
+            if (pendingPrimaryFeed != null) {
+                pendingPrimaryFeed = null;
+                if ("receiving".equals(primaryState) && feedPlayback.get(selected).snapshot(
+                        SystemClock.elapsedRealtime(), FeedPlaybackState.DEFAULT_STALE_AFTER_MS)
+                        .status == FeedPlaybackState.Status.RECEIVING) {
+                    status.setText(primaryReceivingStatus());
+                }
+                reconcile();
+            }
+            return;
+        }
+        pendingPrimaryFeed = null;
         Thumbnail promoted = thumbnails.remove(feed);
+        if (promoted != null && selected.equals(activePrimaryFeed)
+                && videoVisible() && target != null && session != null
+                && feedPlayback.get(selected).snapshot(SystemClock.elapsedRealtime(),
+                        FeedPlaybackState.DEFAULT_STALE_AFTER_MS).status == FeedPlaybackState.Status.RECEIVING) {
+            // Keep the old feed visibly selected until the target thumbnail's
+            // decoder has returned its lease. Never reuse its or our old pixel queue.
+            pendingPrimaryFeed = feed;
+            status.setText(primaryReceivingStatus());
+            promoted.detach();
+            return;
+        }
         if (promoted != null) promoted.detach();
+        showPrimary(feed);
+    }
+
+    private String primaryReceivingStatus() {
+        return pendingPrimaryFeed == null ? "Connected"
+                : "Preparing " + FeedSelectorModel.title(pendingPrimaryFeed)
+                  + " · showing " + FeedSelectorModel.title(selected);
+    }
+
+    private void showPrimary(String feed) {
+        pendingPrimaryFeed = null;
         selected = feed;
         recoveryFor(feed).recovered();
         refreshFeedTiles();
@@ -696,7 +742,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
                             ? View.INVISIBLE : View.VISIBLE);
                     switch (state) {
                         case "receiving":
-                            status.setText(textureUpdated ? "Connected" : "Waiting for texture update");
+                            status.setText(textureUpdated ? primaryReceivingStatus() : "Waiting for texture update");
                             if (liveThumbnails && textureUpdated) {
                                 thumbnailStartup.primaryReady();
                                 reconcile();
@@ -1032,7 +1078,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         recoveryFor(feed).recovered();
         if (cover != null) cover.setVisibility(View.INVISIBLE);
         primaryState = "receiving";
-        status.setText("Connected");
+        status.setText(primaryReceivingStatus());
         if (liveThumbnails) {
             thumbnailStartup.primaryReady();
             reconcile();

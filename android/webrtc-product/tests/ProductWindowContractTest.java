@@ -34,8 +34,9 @@ public final class ProductWindowContractTest {
                 "primary texture update callback must exist");
         String renderCallback = activity.substring(surfaceUpdate, nextMethod);
         int rendered = renderCallback.indexOf("textureUpdated(generation");
-        int connected = renderCallback.indexOf("status.setText(\"Connected\")");
-        require(rendered >= 0 && connected > rendered,
+        int uncovered = renderCallback.indexOf("cover.setVisibility(View.INVISIBLE)");
+        int connected = renderCallback.indexOf("status.setText(primaryReceivingStatus())");
+        require(rendered >= 0 && uncovered > rendered && connected > uncovered,
                 "primary status must wait for a fresh TextureView update");
         require(activity.contains("primaryState = textureUpdated ? \"receiving\" : \"waiting_texture\""),
                 "decoder output alone must not make thumbnails eligible");
