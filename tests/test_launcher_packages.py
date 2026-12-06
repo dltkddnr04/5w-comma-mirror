@@ -1,5 +1,6 @@
 import hashlib
 import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,8 +9,9 @@ import zipfile
 
 from launcher.package import (
     MOD_DIR, MOD_FILES, PACKAGE_FILES, SDK_MEMBERS, SIGNATURE_FILES, extract_sdk,
-    package, signed_entries, verify_wrappers,
+    package, signed_entries, validate_mod_manifest, verify_wrappers,
 )
+from scripts.package import launcher_artifacts
 
 
 def zipped(files):
@@ -37,6 +39,62 @@ def wrappers(signed):
 
 
 class LauncherPackageTest(unittest.TestCase):
+    def test_mod_build_rejects_unreviewed_api_firmware_and_component_claims(self):
+        base = json.loads((MOD_DIR / "mod.json").read_text(encoding="utf-8"))
+        validate_mod_manifest(json.dumps(base).encode())
+        invalid = []
+        changed = dict(base, hmgapi=">=1.0.2")
+        invalid.append(changed)
+        changed = dict(base, firmware="NEEV.KOR.260902")
+        invalid.append(changed)
+        changed = json.loads(json.dumps(base))
+        changed["provides"]["launcher"][0]["class"] = "com.example.OtherActivity"
+        invalid.append(changed)
+        changed = json.loads(json.dumps(base))
+        changed["provides"]["launcher"][0]["package"] = "io.example.other"
+        invalid.append(changed)
+        for mod in invalid:
+            with self.subTest(mod=mod), self.assertRaises(ValueError):
+                validate_mod_manifest(json.dumps(mod).encode())
+
+    def test_product_package_launcher_attachment_inputs_are_all_or_none(self):
+        self.assertEqual(launcher_artifacts(None, None, None), {})
+        for args in ((Path("signed.zip"), None, None),
+                     (None, Path("sdk.zip"), None),
+                     (None, None, "11111111-1111-8111-8111-111111111111")):
+            with self.subTest(args=args), self.assertRaisesRegex(ValueError, "requires signed mod"):
+                launcher_artifacts(*args)
+
+    def test_product_package_reuses_verified_signed_launcher_wrapper_outputs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            signed_path, sdk_path = root / "signed.zip", root / "hmgapi-sdk.zip"
+            signed_path.write_bytes(synthetic_signed())
+            sdk_path.write_bytes(b"fixture-only-sdk-argument")
+            expected_signed = signed_path.read_bytes()
+            expected_manager, expected_usb = wrappers(expected_signed)
+
+            def build_fixture(sdk, source, out, author_uuid):
+                self.assertEqual(sdk, sdk_path)
+                self.assertEqual(source, signed_path)
+                self.assertEqual(author_uuid, "11111111-1111-8111-8111-111111111111")
+                out.mkdir()
+                version = json.loads((MOD_DIR / "mod.json").read_text())["version"]
+                (out / f"comma-mirror-{version}.zip").write_bytes(expected_signed)
+                (out / f"comma-mirror-{version}-nemesis-package.zip").write_bytes(expected_manager)
+                (out / f"comma-mirror-{version}-nemesis.zip").write_bytes(expected_usb)
+
+            with patch("scripts.package.build_launcher_package", side_effect=build_fixture):
+                result = launcher_artifacts(signed_path, sdk_path,
+                                            "11111111-1111-8111-8111-111111111111")
+            self.assertEqual(set(result), {
+                "hmgapi-comma-mirror-0.1.1.zip",
+                "hmgapi-comma-mirror-0.1.1-nemesis-package.zip",
+                "hmgapi-comma-mirror-0.1.1-nemesis.zip",
+            })
+            self.assertEqual(result["hmgapi-comma-mirror-0.1.1-nemesis-package.zip"], expected_manager)
+            self.assertEqual(result["hmgapi-comma-mirror-0.1.1-nemesis.zip"], expected_usb)
+
     def test_source_comparison_and_no_apk_or_policy_files(self):
         self.assertEqual(set(signed_entries(synthetic_signed())), MOD_FILES | SIGNATURE_FILES)
         with self.assertRaisesRegex(ValueError, "differs"):

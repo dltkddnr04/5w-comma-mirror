@@ -125,6 +125,10 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
                 reconcile();
             }
         };
+        // Keep the owned content rectangle flush to the Activity's content
+        // bounds. Android/OEM system bars remain outside this view hierarchy.
+        screen.setFitsSystemWindows(false);
+        screen.setPadding(0, 0, 0, 0);
         screen.setBackgroundColor(Color.BLACK);
         rail = new LinearLayout(this);
         rail.setOrientation(LinearLayout.VERTICAL);

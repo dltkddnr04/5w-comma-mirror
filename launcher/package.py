@@ -31,6 +31,34 @@ MOD_FILES = {"mod.json", "icon.png", "icon_night.png"}
 SIGNATURE_FILES = {"META-HMGAPI/manifest.json", "META-HMGAPI/signature"}
 PACKAGE_FILES = {"NEMESIS.data", "mod/id", "mod/package.zip", "bin/open.sh",
                  "scripts/preinstall.sh", "scripts/postinstall.sh", "scripts/preuninstall.sh"}
+VIEWER_PACKAGE = "io.github.dltkddnr04.commamirror"
+VIEWER_ACTIVITY = "com.nemesis.viewer.MainActivity"
+MOD_KEYS = {"id", "name", "version", "hmgapi", "description", "provides"}
+
+
+def validate_mod_manifest(blob):
+    """Reject compatibility claims or component identities outside this reviewed tile."""
+    try:
+        mod = json.loads(blob.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("Invalid HMG-API mod metadata") from exc
+    if not isinstance(mod, dict) or set(mod) != MOD_KEYS:
+        raise ValueError("Unsupported HMG-API or firmware declaration in mod metadata")
+    if (mod.get("id") != MOD_ID or mod.get("hmgapi") != ">=1.1.0"
+            or not isinstance(mod.get("version"), str)
+            or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", mod["version"])):
+        raise ValueError("Unsupported HMG-API compatibility or mod version")
+    provides = mod.get("provides")
+    tiles = provides.get("launcher") if isinstance(provides, dict) else None
+    if (not isinstance(provides, dict) or set(provides) != {"launcher"}
+            or not isinstance(tiles, list) or len(tiles) != 1 or not isinstance(tiles[0], dict)
+            or set(tiles[0]) != {"id", "package", "class", "icon", "icon_night"}
+            or (tiles[0].get("id"), tiles[0].get("package"), tiles[0].get("class"))
+            != (MOD_ID, VIEWER_PACKAGE, VIEWER_ACTIVITY)
+            or tiles[0].get("icon") != "icon.png"
+            or tiles[0].get("icon_night") != "icon_night.png"):
+        raise ValueError("HMG-API launcher package/class differs from the installed viewer")
+    return mod
 
 
 def inventory(blob, expected):
@@ -52,6 +80,7 @@ def signed_entries(signed, directory=MOD_DIR):
     entries = inventory(signed, MOD_FILES | SIGNATURE_FILES)
     if any(entries[name] != (directory / name).read_bytes() for name in MOD_FILES):
         raise ValueError("Signed launcher mod differs from the checked-in sources")
+    validate_mod_manifest(entries["mod.json"])
     return entries
 
 

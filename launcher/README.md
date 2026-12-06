@@ -72,3 +72,16 @@ NEMESIS archives embed the same checked tile bits, leaving the Viewer Manager
 and USB ZIP formats intact. Do not sign an update with a throwaway key.
 A separate signed launcher artifact has not yet been produced or tested on a
 head unit by this change.
+
+The APK release packager can include these three verified HMG-API ZIPs in the
+same output directory when given the already signed mod, the pinned SDK ZIP,
+and the existing author's public UUID. This never signs the mod. The same
+options can be passed to `scripts/sign_webrtc_release.sh` through its child
+packager using `COMMA_MIRROR_SIGNED_HMGAPI_MOD`,
+`COMMA_MIRROR_HMGAPI_SDK_ARCHIVE`, and `COMMA_MIRROR_HMGAPI_AUTHOR_UUID`.
+All three must be present; otherwise packaging fails before creating its
+output directory when launcher packaging is requested. If all three are
+omitted, the APK/NEMESIS output remains APK-only and does not provide an
+HMG-API launcher tile. A tile still requires a
+head unit with the supported HMG-API hook/map, and the `NEEV.KOR.260902` map
+has not been vehicle-verified by this project.

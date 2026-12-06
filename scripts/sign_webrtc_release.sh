@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Sign a separately built production WebRTC APK with the existing key,
-# then package only the verified APK. No install, push, tag or release.
+# then package the verified APK and any explicitly supplied signed HMG-API tile.
+# No install, push, tag or release.
 set -euo pipefail
 [[ $# == 5 ]] || { echo "usage: $0 PRODUCT_UNSIGNED.apk OUTDIR VERSION VERSION_CODE ABI" >&2; exit 2; }
 input=$1
@@ -43,4 +44,4 @@ python3 scripts/package.py "$stage/signed.apk" --out "$stage/verified" --package
 (cd "$stage/verified"; if command -v sha256sum >/dev/null; then sha256sum -c SHA256SUMS; else shasum -a 256 -c SHA256SUMS; fi)
 [[ ! -e "$out" && ! -L "$out" ]] || { echo 'Output appeared during build; refusing to overwrite' >&2; exit 2; }
 mv "$stage/verified" "$out"
-printf 'Verified signed APK and Manager/USB archives: %s\n' "$out"
+printf 'Verified signed APK, Manager/USB archives, and any supplied HMG-API tile archives: %s\n' "$out"
