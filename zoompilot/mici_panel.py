@@ -33,7 +33,7 @@ class CommaMirrorLayout(NavScroller):
     self._selected_device: str | None = None
     self._enabled = BigButton("mirroring", "Sender unavailable")
     self._enabled.set_click_callback(self._request_toggle)
-    self._connection = BigButton("connection", "--")
+    self._connection = BigButton("sender bridge / frames", "--")
     self._network = BigButton("network", "--")
     self._viewers = BigButton("viewers", "--")
     self._performance = BigButton("performance", "--")
@@ -197,17 +197,28 @@ class CommaMirrorLayout(NavScroller):
       self._enabled.set_enabled(ready and applied is not None and not self._client.busy)
 
     connected = state.get("publisher_connected")
-    self._connection.set_value("Publisher connected" if connected is True else
-                               "Publisher waiting" if ready else "Service unavailable")
+    frame_age = state.get("last_frame_age_ms")
+    if not ready:
+      connection_text = "Service unavailable"
+    elif connected is not True:
+      connection_text = "Bridge waiting"
+    elif applied is False:
+      connection_text = "Bridge ready · mirroring off"
+    elif frame_age is None:
+      connection_text = "Bridge ready · no frames yet"
+    elif frame_age > 2000:
+      connection_text = "Bridge ready · no fresh frame ({} ms)".format(frame_age)
+    else:
+      connection_text = "Bridge ready · fresh sender frames"
+    self._connection.set_value(connection_text)
     interface = state.get("interface") or "--"
     address = state.get("bind_address") or "--"
     self._network.set_value("{}  {}".format(interface, address))
     viewers = state.get("active_viewers")
     self._viewers.set_value(str(viewers) if isinstance(viewers, int) else "--")
     fps = state.get("receive_fps")
-    age = state.get("last_frame_age_ms")
     fps_text = "--" if fps is None else "{:.1f} fps".format(fps)
-    age_text = "--" if age is None else "{} ms".format(age)
+    age_text = "--" if frame_age is None else "{} ms".format(frame_age)
     self._performance.set_value("{} total ingress / {} since ingress".format(fps_text, age_text))
     devices = state.get("devices", [])
     identifiers = [item["id"] for item in devices]
