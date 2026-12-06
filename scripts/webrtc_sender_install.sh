@@ -11,6 +11,7 @@ usage:
   ./install.sh verify <bundle-manifest-sha256>
   ./install.sh collect-target <bundle-manifest-sha256>
   ./install.sh prepare-target-evidence <bundle-manifest-sha256> --reviewed-agnos-release 20.6
+  ./install.sh probe-encoder-once <bundle-manifest-sha256> --reviewed-agnos-release 20.6 --confirm-parked-synthetic-session --confirm-no-other-encoder-session
   ./install.sh prepare-activation-evidence <bundle-manifest-sha256> --reviewed-agnos-release 20.6 --encoder-observation FILE
   ./install.sh plan-install <bundle-manifest-sha256> --target-evidence FILE --target-evidence-sha256 SHA --version-code N
   ./install.sh install <bundle-manifest-sha256> --target-evidence FILE --target-evidence-sha256 SHA --version-code N --approve-plan-sha256 SHA
@@ -63,6 +64,9 @@ case "$COMMAND" in
   prepare-target-evidence)
     exec python3 -I -B "$ROOT/scripts/collect_webrtc_target_evidence.py" \
       --prepare-inactive-placement "$@" ;;
+  probe-encoder-once)
+    exec python3 -I -B "$ROOT/scripts/collect_webrtc_target_evidence.py" \
+      --probe-encoder-once --expected-bundle-manifest-sha256 "$EXPECTED_BUNDLE_SHA" "$@" ;;
   prepare-activation-evidence)
     exec python3 -I -B "$ROOT/scripts/collect_webrtc_target_evidence.py" \
       --prepare-activation-evidence "$@" ;;

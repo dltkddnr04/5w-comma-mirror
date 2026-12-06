@@ -14,6 +14,7 @@ import datetime
 import errno
 import fcntl
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
+import uuid
 
 
 REPORT_SCHEMA = "com.dltkddnr04.webrtc-target-readonly/v1"
@@ -593,6 +596,148 @@ def _internal_v4l2_probe_main(probe=None) -> int:
         return 1
 
 
+def run_single_synthetic_encoder_session(bundle_manifest_sha256: str, *,
+                                         reviewed_agnos_release: str,
+                                         confirm_parked: bool,
+                                         confirm_no_other_encoder_session: bool) -> dict:
+    """Run a bounded synthetic UI sequence through one native helper session.
+
+    This function never starts the sender, ZoomPilot, systemd, a camera source,
+    or a network listener. The caller must explicitly attest the parked state
+    and absence of another encoder session. Its returned observation is always
+    unreviewed and cannot authorize installation until a human reviews it.
+    """
+    if not confirm_parked or not confirm_no_other_encoder_session:
+        raise ValueError("explicit parked and single-encoder-session confirmations are required")
+    if reviewed_agnos_release != SUPPORTED_AGNOS_RELEASE:
+        raise ValueError("operator-reviewed AGNOS release must be exactly 20.6")
+    if platform.system() != "Linux" or platform.machine().lower() not in {"aarch64", "arm64"}:
+        raise ValueError("one-session target probe requires Linux/aarch64")
+    report = collect()
+    fields = report["installer_fields"]
+    def measured(name):
+        item = fields.get(name, {})
+        if item.get("status") != "measured" or "value" not in item:
+            raise ValueError(f"target identity is not measured for one-session observation: {name}")
+        return item["value"]
+    if (measured("architecture") not in {"aarch64", "arm64"}
+            or measured("init_system") != "systemd"
+            or measured("openpilot_root") != PINNED_ZOOMPILOT_ROOT
+            or measured("zoompilot_commit") != OPENPILOT_COMMIT
+            or measured("service_account") != "comma"
+            or measured("unit_directory") != "/run/systemd/system"):
+        raise ValueError("target is not the pinned comma/AGNOS sender environment")
+    if os.geteuid() != measured("service_uid") or os.getegid() != measured("service_gid"):
+        raise ValueError("one-session probe must run as the measured comma service account")
+    probes = _live_activation_probes(report)
+    if (probes["v4l2"].get("driver") != EXPECTED_ENCODER["driver"]
+            or probes["v4l2"].get("card") != EXPECTED_ENCODER["card"]
+            or probes["v4l2"].get("input_format") != "NV12"
+            or probes["v4l2"].get("output_format") != "H264"):
+        raise ValueError("read-only V4L2 preflight does not match the pinned encoder")
+    repository = Path(__file__).resolve().parents[1]
+    if str(repository) not in sys.path:
+        sys.path.insert(0, str(repository))
+    from scripts import stage_webrtc_sender as stager
+    from scripts import verify_webrtc_sender_bundle as verifier
+    from zoompilot.native_v4l2_backend import (
+        NativeV4L2Error, _InputFrame, _decode_output, _encode_input,
+        target_bitrate_bps, validate_helper_runtime,
+    )
+    from comma.media_contract import PRIMARY
+
+    verifier.verify(repository, bundle_manifest_sha256)
+    stage_helper = repository / "payload" / stager.NAME / stager.ENCODER_PATH
+    installed_helper = Path(SENDER_INSTALL_ROOT) / stager.ENCODER_PATH
+    stager.validate_encoder_binary(stage_helper)
+    helper = validate_helper_runtime(installed_helper)
+    if _sha256_file(Path("/"), str(installed_helper)) != _sha256_file(Path("/"), str(stage_helper)):
+        raise ValueError("installed native helper differs from the verified package")
+
+    # A compact color-bar frame has no camera, DM, or vehicle data. It uses the
+    # real UI resolution and the fixed primary profile expected by the receiver.
+    width, height = 536, 240
+    rgba = bytearray(width * height * 4)
+    colors = ((220, 32, 32, 255), (32, 180, 64, 255), (32, 64, 220, 255),
+              (220, 180, 32, 255))
+    band = width // len(colors)
+    for y in range(height):
+        for x in range(width):
+            offset = (y * width + x) * 4
+            rgba[offset:offset + 4] = bytes(colors[min(x // band, len(colors) - 1)])
+    epoch = "probe-" + uuid.uuid4().hex
+    captured_by_sequence = {}
+    cmri_records = []
+    # Qualcomm may deliver CODECCONFIG on one input and the first IDR on the
+    # next. A tiny 20 Hz sequence lets the persistent session reach that IDR
+    # without falsely treating a config-only output as a completed proof.
+    for sequence in range(1, 4):
+        captured_at_ns = time.monotonic_ns()
+        captured_by_sequence[sequence] = captured_at_ns
+        frame = _InputFrame(bytes(rgba), "rgba", width, height, width * 4, 0,
+                            sequence, captured_at_ns, epoch)
+        cmri_records.append(_encode_input(frame, PRIMARY))
+        if sequence != 3:
+            time.sleep(0.05)
+    cmri = b"".join(cmri_records)
+    command = [
+        str(helper), "--device", V4L2_DEVICE, "--feed", "ui", "--profile", "primary",
+        "--fps", "20", "--format", "rgba", "--width", str(width), "--height", str(height),
+        "--stride", str(width * 4), "--uv-offset", "0", "--output-width", str(width),
+        "--output-height", str(height), "--bitrate", str(target_bitrate_bps(width, height, 20)),
+    ]
+    try:
+        result = subprocess.run(command, input=cmri, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=8, check=False,
+                                env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("one-session synthetic encode exceeded its eight-second deadline") from exc
+    except OSError as exc:
+        raise ValueError("verified native helper could not be started") from exc
+    if result.returncode != 0:
+        raise ValueError("native encoder rejected the synthetic one-session probe")
+    if len(result.stdout) > 3_600_000:
+        raise ValueError("native one-session output exceeded its fixed byte bound")
+    events = []
+    stream = io.BytesIO(result.stdout)
+    try:
+        while stream.tell() < len(result.stdout):
+            events.append(_decode_output(stream, (width, height)))
+            if len(events) > 3:
+                raise ValueError("native helper emitted more records than the three-frame probe permits")
+    except (EOFError, NativeV4L2Error) as exc:
+        raise ValueError("native helper output failed CMRO/SPS/access-unit validation") from exc
+    kinds = [event.kind for event in events]
+    configs = [index for index, event in enumerate(events) if event.kind == "config"]
+    idrs = [index for index, event in enumerate(events) if event.kind == "idr"]
+    if (not events or len(configs) != 1 or not idrs or configs[0] > idrs[0]
+            or any(kind == "p" for kind in kinds[:idrs[0]])):
+        raise ValueError("native helper did not return SPS/PPS followed by a complete IDR")
+    for event in events:
+        if (event.epoch != epoch or event.sequence not in captured_by_sequence
+                or event.captured_at_ns != captured_by_sequence[event.sequence]):
+            raise ValueError("native helper output metadata does not match the synthetic input sequence")
+
+    observation = {
+        "schema": ENCODER_OBSERVATION_SCHEMA,
+        "operator_reviewed": False,
+        "observed_at_utc": datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "method": "parked-synthetic-frame-one-session",
+        "target": {"agnos_release": reviewed_agnos_release,
+                   "architecture": "aarch64",
+                   "openpilot_root": PINNED_ZOOMPILOT_ROOT,
+                   "zoompilot_commit": measured("zoompilot_commit"),
+                   "service_uid": measured("service_uid"),
+                   "service_gid": measured("service_gid")},
+        "encoder": {"driver": EXPECTED_ENCODER["driver"],
+                    "card": EXPECTED_ENCODER["card"],
+                    "input_format": "NV12", "output_format": "H264",
+                    "sps_profile": "ConstrainedBaseline", "entropy": "CAVLC",
+                    "one_session_output_verified": True},
+    }
+    return observation
+
+
 def _field_path(root: Path, absolute: str, label: str, *, expect_directory=False) -> dict:
     info = _safe_lstat(root, absolute)
     if info is None:
@@ -885,10 +1030,9 @@ def collect(root: Path = Path("/"), mountinfo_path: Path = Path("/proc/self/moun
             "atomic_rename_tested": False,
         },
         "next_approved_checks": [
-            "While parked, separately collect V4L QUERYCAP, accepted NV12/H264 formats, constrained-baseline/CAVLC output SPS and one-session access under the comma service account.",
-            "Have the operator separately verify /data write access and same-filesystem atomic rename with an approved reversible procedure.",
-            "Measure required Python imports in the service venv without starting the ZoomPilot process.",
-            "Review the real target report and bundle externally; this diagnostic report is never accepted by the installer.",
+            "After inactive placement and independent bundle review, the bundled one-session probe can check a synthetic UI frame while explicitly parked.",
+            "The probe requires the operator to attest no other encoder session is active; successful open does not prove recorder coexistence.",
+            "Review the unreviewed one-session observation before using prepare-activation-evidence; this diagnostic report is never accepted by the installer.",
         ],
     }
 
@@ -971,10 +1115,18 @@ def main(argv=None) -> int:
                              help="emit narrow schema-v2 evidence for inactive file placement only")
     preparation.add_argument("--prepare-activation-evidence", action="store_true",
                              help="emit the strict v1 activation evidence after bounded local probes")
+    preparation.add_argument("--probe-encoder-once", action="store_true",
+                             help="encode up to three synthetic UI frames in one installed-helper session")
     parser.add_argument("--reviewed-agnos-release",
                         help="operator-reviewed AGNOS release; only 20.6 is supported")
     parser.add_argument("--encoder-observation", type=Path,
                         help="owner-only observation from the reviewed parked synthetic one-session check")
+    parser.add_argument("--expected-bundle-manifest-sha256",
+                        help="independently reviewed bundle digest; required by the one-session probe")
+    parser.add_argument("--confirm-parked-synthetic-session", action="store_true",
+                        help="operator attests parked state before one explicit encoder session")
+    parser.add_argument("--confirm-no-other-encoder-session", action="store_true",
+                        help="operator attests no other process is using the encoder")
     args = parser.parse_args(argv)
     try:
         report = collect(args.root, args.mountinfo)
@@ -983,10 +1135,27 @@ def main(argv=None) -> int:
                 raise ValueError("placement evidence can only be prepared from the live target root")
             if not args.reviewed_agnos_release:
                 raise ValueError("--reviewed-agnos-release 20.6 is required")
-            if args.encoder_observation:
-                raise ValueError("--encoder-observation applies only to activation evidence")
+            if (args.encoder_observation or args.expected_bundle_manifest_sha256
+                    or args.confirm_parked_synthetic_session or args.confirm_no_other_encoder_session):
+                raise ValueError("encoder probe inputs are not valid for inactive placement evidence")
             evidence = prepare_inactive_placement_evidence(report, args.reviewed_agnos_release)
             sys.stdout.write(json.dumps(evidence, sort_keys=True, separators=(",", ":")) + "\n")
+        elif args.probe_encoder_once:
+            if args.root.resolve() != Path("/"):
+                raise ValueError("one-session encoder probing can only run on the live target root")
+            if args.encoder_observation:
+                raise ValueError("--encoder-observation is an input to evidence preparation, not the probe")
+            if not args.reviewed_agnos_release:
+                raise ValueError("--reviewed-agnos-release 20.6 is required")
+            if not args.expected_bundle_manifest_sha256:
+                raise ValueError("independently reviewed bundle manifest SHA-256 is required")
+            observation = run_single_synthetic_encoder_session(
+                args.expected_bundle_manifest_sha256,
+                reviewed_agnos_release=args.reviewed_agnos_release,
+                confirm_parked=args.confirm_parked_synthetic_session,
+                confirm_no_other_encoder_session=args.confirm_no_other_encoder_session,
+            )
+            sys.stdout.write(json.dumps(observation, sort_keys=True, separators=(",", ":")) + "\n")
         elif args.prepare_activation_evidence:
             if args.root.resolve() != Path("/"):
                 raise ValueError("activation evidence can only be prepared from the live target root")
@@ -994,6 +1163,9 @@ def main(argv=None) -> int:
                 raise ValueError("--reviewed-agnos-release 20.6 is required")
             if args.encoder_observation is None:
                 raise ValueError("a reviewed one-session encoder observation is required")
+            if (args.expected_bundle_manifest_sha256 or args.confirm_parked_synthetic_session
+                    or args.confirm_no_other_encoder_session):
+                raise ValueError("one-session probe flags cannot be used while compiling activation evidence")
             probes = _live_activation_probes(report)
             observation = read_encoder_observation(args.encoder_observation)
             evidence = prepare_activation_evidence(
@@ -1001,10 +1173,12 @@ def main(argv=None) -> int:
                 data_write_rename=probes["data_write_rename"], v4l2=probes["v4l2"])
             sys.stdout.write(json.dumps(evidence, sort_keys=True, separators=(",", ":")) + "\n")
         else:
-            if args.reviewed_agnos_release or args.encoder_observation:
-                raise ValueError("reviewed activation inputs require an explicit evidence preparation mode")
+            if (args.reviewed_agnos_release or args.encoder_observation
+                    or args.expected_bundle_manifest_sha256
+                    or args.confirm_parked_synthetic_session or args.confirm_no_other_encoder_session):
+                raise ValueError("reviewed inputs and confirmations require an explicit evidence action")
             sys.stdout.write(json.dumps(report, sort_keys=True, indent=2) + "\n")
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         print(f"target diagnostic refused: {exc}", file=sys.stderr)
         return 1
     return 0

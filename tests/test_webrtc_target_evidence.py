@@ -13,6 +13,8 @@ from unittest.mock import patch
 
 from scripts import collect_webrtc_target_evidence as collector
 from scripts import install_webrtc_sender as installer
+from zoompilot import native_v4l2_backend
+from zoompilot.native_v4l2_backend import _INPUT_HEADER, _OUTPUT_HEADER
 
 
 INSTALL_FIELDS = {
@@ -24,6 +26,170 @@ INSTALL_FIELDS = {
 
 
 class ReadOnlyTargetEvidenceTests(unittest.TestCase):
+    @staticmethod
+    def _cmro(kind, *, captured, epoch, sequence=1, config=b"", payload=b""):
+        width, height = 536, 240
+        epoch_bytes = epoch.encode("ascii")
+        header = _OUTPUT_HEADER.pack(b"CMRO", 1, kind, 0, 0, width, height, sequence,
+                                     captured, len(epoch_bytes), len(config), len(payload))
+        body = header + epoch_bytes + config + payload
+        return len(body).to_bytes(4, "big") + body
+
+    @staticmethod
+    def _target_report():
+        commit = collector.OPENPILOT_COMMIT
+        values = {
+            "architecture": "aarch64", "init_system": "systemd",
+            "openpilot_root": "/data/openpilot", "zoompilot_commit": commit,
+            "service_account": "comma", "service_uid": 1000, "service_gid": 44,
+            "unit_directory": "/run/systemd/system",
+        }
+        return {"installer_fields": {
+            name: {"status": "measured", "value": value} for name, value in values.items()
+        }}
+
+    def test_supervised_probe_uses_one_three_frame_session_and_waits_for_idr(self):
+        from scripts import stage_webrtc_sender as stager
+        from scripts import verify_webrtc_sender_bundle as verifier
+
+        captured = (1_234_567_890_000, 1_234_617_890_000, 1_234_667_890_000)
+        epoch = "probe-0123456789abcdef"
+        config = b"\x00\x00\x00\x01\x67\x42\xe0\x1f\x01\x00\x00\x00\x01\x68\xce"
+        idr = b"\x00\x00\x00\x01\x65\x88\x84"
+        pframe = b"\x00\x00\x00\x01\x41\x9a"
+        stdout = self._cmro(0, captured=captured[0], epoch=epoch, config=config)
+        stdout += self._cmro(1, captured=captured[1], epoch=epoch, sequence=2, payload=idr)
+        stdout += self._cmro(2, captured=captured[2], epoch=epoch, sequence=3, payload=pframe)
+        calls = []
+
+        def fake_run(command, **kwargs):
+            calls.append((command, kwargs))
+            data = kwargs["input"]
+            headers = []
+            offset = 0
+            while offset < len(data):
+                header = _INPUT_HEADER.unpack(data[offset:offset + _INPUT_HEADER.size])
+                headers.append(header)
+                record_length = (_INPUT_HEADER.size + header[11] + header[12])
+                offset += record_length
+            self.assertEqual(offset, len(data))
+            self.assertEqual(len(headers), 3)
+            self.assertEqual(headers[0][:8], (b"CMRI", 1, 1, 0, 0, 536, 240, 536 * 4))
+            self.assertEqual(headers[0][8], 0)
+            self.assertEqual([header[9] for header in headers], [1, 2, 3])
+            self.assertEqual([header[10] for header in headers], list(captured))
+            self.assertEqual(len({header[11] for header in headers}), 1)
+            self.assertEqual(command[command.index("--device") + 1], collector.V4L2_DEVICE)
+            self.assertEqual(command[command.index("--feed") + 1], "ui")
+            self.assertEqual(command[command.index("--profile") + 1], "primary")
+            self.assertEqual(command[command.index("--fps") + 1], "20")
+            self.assertEqual(command[command.index("--format") + 1], "rgba")
+            self.assertEqual(command[command.index("--output-width") + 1], "536")
+            self.assertEqual(command[command.index("--output-height") + 1], "240")
+            self.assertEqual(kwargs["timeout"], 8)
+            self.assertEqual(kwargs["env"], {"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+            self.assertNotIn("--lan-config", command)
+            self.assertNotIn("--approval-marker", command)
+            return SimpleNamespace(returncode=0, stdout=stdout)
+
+        with patch.object(collector, "collect", return_value=self._target_report()), \
+                patch.object(collector, "_live_activation_probes", return_value={
+                    "v4l2": {"driver": "msm_vidc_driver", "card": "msm_vidc_venc",
+                             "input_format": "NV12", "output_format": "H264"}}), \
+                patch.object(collector.platform, "system", return_value="Linux"), \
+                patch.object(collector.platform, "machine", return_value="aarch64"), \
+                patch.object(collector.os, "geteuid", return_value=1000), \
+                patch.object(collector.os, "getegid", return_value=44), \
+                patch.object(collector.time, "monotonic_ns", side_effect=captured), \
+                patch.object(collector.time, "sleep") as sleep, \
+                patch.object(collector.uuid, "uuid4", return_value=SimpleNamespace(hex="0123456789abcdef")), \
+                patch.object(verifier, "verify", return_value={}), \
+                patch.object(stager, "validate_encoder_binary"), \
+                patch.object(native_v4l2_backend, "validate_helper_runtime", return_value=Path("/data/5w-comma-mirror-webrtc/bin/msm-v4l2-encoder-helper")), \
+                patch.object(collector, "_sha256_file", return_value="a" * 64), \
+                patch.object(collector.subprocess, "run", side_effect=fake_run):
+            observation = collector.run_single_synthetic_encoder_session(
+                "b" * 64, reviewed_agnos_release="20.6", confirm_parked=True,
+                confirm_no_other_encoder_session=True)
+
+        self.assertEqual(len(calls), 1)
+        sleep.assert_any_call(0.05)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(observation["encoder"]["sps_profile"], "ConstrainedBaseline")
+        self.assertEqual(observation["encoder"]["entropy"], "CAVLC")
+        self.assertTrue(observation["encoder"]["one_session_output_verified"])
+        self.assertFalse(observation["operator_reviewed"])
+        with self.assertRaisesRegex(ValueError, "operator-reviewed"):
+            collector._validate_encoder_observation(observation, observation["target"])
+
+    def test_supervised_probe_fails_closed_without_consents_busy_or_completed_h264(self):
+        from scripts import stage_webrtc_sender as stager
+        from scripts import verify_webrtc_sender_bundle as verifier
+        common = (patch.object(collector, "collect", return_value=self._target_report()),
+                  patch.object(collector, "_live_activation_probes", return_value={
+                      "v4l2": {"driver": "msm_vidc_driver", "card": "msm_vidc_venc",
+                               "input_format": "NV12", "output_format": "H264"}}),
+                  patch.object(collector.platform, "system", return_value="Linux"),
+                  patch.object(collector.platform, "machine", return_value="aarch64"),
+                  patch.object(collector.os, "geteuid", return_value=1000),
+                  patch.object(collector.os, "getegid", return_value=44),
+                  patch.object(verifier, "verify", return_value={}),
+                  patch.object(stager, "validate_encoder_binary"),
+                  patch.object(native_v4l2_backend, "validate_helper_runtime", return_value=Path("/data/5w-comma-mirror-webrtc/bin/msm-v4l2-encoder-helper")),
+                  patch.object(collector, "_sha256_file", return_value="a" * 64))
+        with patch.object(collector.subprocess, "run") as run:
+            with self.assertRaisesRegex(ValueError, "confirmations"):
+                collector.run_single_synthetic_encoder_session(
+                    "b" * 64, reviewed_agnos_release="20.6", confirm_parked=True,
+                    confirm_no_other_encoder_session=False)
+            run.assert_not_called()
+
+        with patch.object(collector, "collect", return_value=self._target_report()), \
+                patch.object(collector, "_live_activation_probes", return_value={
+                    "v4l2": {"driver": "unexpected-driver", "card": "msm_vidc_venc",
+                             "input_format": "NV12", "output_format": "H264"}}), \
+                patch.object(collector.platform, "system", return_value="Linux"), \
+                patch.object(collector.platform, "machine", return_value="aarch64"), \
+                patch.object(collector.os, "geteuid", return_value=1000), \
+                patch.object(collector.os, "getegid", return_value=44), \
+                patch.object(collector.subprocess, "run") as run:
+            with self.assertRaisesRegex(ValueError, "does not match the pinned encoder"):
+                collector.run_single_synthetic_encoder_session(
+                    "b" * 64, reviewed_agnos_release="20.6", confirm_parked=True,
+                    confirm_no_other_encoder_session=True)
+            run.assert_not_called()
+
+        with common[0], common[1], common[2], common[3], common[4], common[5], common[6], common[7], common[8], common[9], \
+                patch.object(collector.subprocess, "run", return_value=SimpleNamespace(returncode=2, stdout=b"")):
+            with self.assertRaisesRegex(ValueError, "rejected"):
+                collector.run_single_synthetic_encoder_session(
+                    "b" * 64, reviewed_agnos_release="20.6", confirm_parked=True,
+                    confirm_no_other_encoder_session=True)
+
+        with common[0], common[1], common[2], common[3], common[4], common[5], common[6], common[7], common[8], common[9], \
+                patch.object(collector.subprocess, "run", side_effect=subprocess.TimeoutExpired("helper", 8)):
+            with self.assertRaisesRegex(ValueError, "eight-second deadline"):
+                collector.run_single_synthetic_encoder_session(
+                    "b" * 64, reviewed_agnos_release="20.6", confirm_parked=True,
+                    confirm_no_other_encoder_session=True)
+
+        # A real device may emit a valid config packet before its first IDR.
+        # That is an incomplete observation, not successful activation evidence.
+        config_only = self._cmro(
+            0, captured=1_234_567_890_000,
+            epoch="probe-0123456789abcdef",
+            config=b"\x00\x00\x00\x01\x67\x42\xe0\x1f\x01\x00\x00\x00\x01\x68\xce")
+        captured_values = (1_234_567_890_000, 1_234_617_890_000, 1_234_667_890_000)
+        with common[0], common[1], common[2], common[3], common[4], common[5], common[6], common[7], common[8], common[9], \
+                patch.object(collector.time, "monotonic_ns", side_effect=captured_values), \
+                patch.object(collector.time, "sleep"), \
+                patch.object(collector.uuid, "uuid4", return_value=SimpleNamespace(hex="0123456789abcdef")), \
+                patch.object(collector.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=config_only)):
+            with self.assertRaisesRegex(ValueError, "complete IDR"):
+                collector.run_single_synthetic_encoder_session(
+                    "b" * 64, reviewed_agnos_release="20.6", confirm_parked=True,
+                    confirm_no_other_encoder_session=True)
+
     def _fixture(self, base):
         root = Path(base)
         def write(relative, data):

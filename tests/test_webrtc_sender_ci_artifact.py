@@ -82,6 +82,7 @@ class WebRTCSenderCIArtifactTests(unittest.TestCase):
         install_entrypoint = (ROOT / "scripts/webrtc_sender_install.sh").read_text(encoding="utf-8")
         self.assertIn("prepare-target-evidence", install_entrypoint)
         self.assertIn("prepare-activation-evidence", install_entrypoint)
+        self.assertIn("probe-encoder-once", install_entrypoint)
         self.assertIn("collect-target", install_entrypoint)
         self.assertIn("plan-parked-run", install_entrypoint)
         self.assertIn("parked-run", install_entrypoint)

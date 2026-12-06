@@ -274,15 +274,54 @@ fails closed.
 
 ### Prepare complete activation evidence
 
-After a separately approved parked acceptance has observed one bounded
-synthetic-frame encode on this exact target, the same bundled entry point can
-assemble the existing strict schema-v1 evidence used by `plan-parked-run`:
+After the v2 inactive placement above, a separately approved parked run can
+use the existing native helper for a short synthetic UI sequence. This is a separate
+explicit action; it does not start the service or ZoomPilot. Run as `comma`:
+
+```sh
+umask 077
+./install.sh probe-encoder-once '<bundle manifest SHA-256>' \
+  --reviewed-agnos-release 20.6 \
+  --confirm-parked-synthetic-session \
+  --confirm-no-other-encoder-session > encoder-observation.json
+```
+
+The command re-verifies the bundle, the installed helper digest, the target
+Python imports, `/data` same-directory rename, and read-only V4L2 capabilities
+before it starts one helper process. The helper receives at most three generated
+536×240 RGBA color-bar frames at 50 ms intervals in the primary 20 FPS profile.
+This allows hardware that emits CODECCONFIG separately from the first IDR to
+complete initialization in the same session. It opens the pinned V4L2 encoder,
+requests Constrained Baseline/CAVLC, and stops after that bounded sequence. There is no
+camera/DM source, sender service, HTTP/WebRTC listener, systemd call, or stock
+configuration change. The process has an eight-second deadline; open/busy,
+unsupported controls, timeout, or invalid output returns failure and no JSON.
+The output must contain one validated SPS/PPS config followed by a matching
+complete IDR access unit; any additional output must correspond to one of the
+submitted frames. The helper verifies the requested CAVLC control by readback;
+this probe does not independently decode the IDR or prove recorder coexistence.
+
+The `--confirm-no-other-encoder-session` flag is an operator attestation, not
+a kernel lock. The current MSM VIDC interface has no verified exclusive-open
+contract, and a read-only capability query cannot reveal other sessions. Only
+run this action when the operator can establish that no other process is using
+the encoder; if that cannot be established, stop here. An `EBUSY` response is
+fail-closed, but successful open does not prove recorder coexistence.
+
+The emitted JSON deliberately contains `"operator_reviewed": false`. Inspect
+the returned target identity and one-session result, then change that single
+field to `true` only after review. Keep the file owner-only. The collector
+rejects it until that explicit review is recorded; tests and synthetic
+fixtures can never satisfy production validation.
+
+The same bundled command then assembles the existing strict schema-v1 evidence
+used by `plan-parked-run`:
 
 ```sh
 umask 077
 ./install.sh prepare-activation-evidence '<bundle manifest SHA-256>' \
   --reviewed-agnos-release 20.6 \
-  --encoder-observation /path/to/reviewed-one-session-observation.json \
+  --encoder-observation encoder-observation.json \
   > target-activation-evidence.json
 sha256sum target-activation-evidence.json
 ```
@@ -299,12 +338,13 @@ The AGNOS release remains an explicitly reviewed operator input because the
 generic Ubuntu release file does not identify the AGNOS build.
 
 The owner-only observation JSON is a distinct prior hardware observation, not a
-value inferred by the collector. Its exact schema is:
+value inferred from QUERYCAP. The `probe-encoder-once` command emits this exact
+schema with `operator_reviewed` false; review the result before setting it true:
 
 ```json
 {
   "schema": "com.dltkddnr04.webrtc-encoder-observation/v1",
-  "operator_reviewed": true,
+  "operator_reviewed": false,
   "observed_at_utc": "2026-12-06T00:00:00Z",
   "method": "parked-synthetic-frame-one-session",
   "target": {
@@ -327,17 +367,18 @@ value inferred by the collector. Its exact schema is:
 }
 ```
 
-The observation must come from a separately approved parked procedure using
-synthetic pixels only, with the emitted SPS and one complete output session
-reviewed. Do not create or accept it from QUERYCAP alone, CI, or a fixture. The
+The observation must come from the bundled probe on the exact target, using
+synthetic pixels only, with emitted SPS/PPS and a complete IDR from the same
+bounded helper session reviewed. Do not create or accept it from QUERYCAP alone,
+CI, or a fixture. The
 installer schema has a `max_sessions` field; this path sets it to **one** only
 after that one-session output was observed, and the product remains capped at
 one hardware encode session. It does not claim the driver maximum or prove
-recorder coexistence. The observation does not authorize an installation by
+recorder coexistence. The observation does not authorize installation by
 itself: independently review the generated evidence and digest, and retain the
 observation file alongside that review. The normal exact bundle/evidence/plan
-approval and stock-service guards still apply. The procedure has not been run
-on hardware as part of this change.
+approval and stock-service guards still apply. This probe was not run on
+hardware as part of this change.
 
 The read-only report mode is also available through the same bundled entry
 point with `./install.sh collect-target` only if explicitly requested; no

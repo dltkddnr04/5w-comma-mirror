@@ -119,6 +119,25 @@ class WebRTCSenderBundleTests(unittest.TestCase):
                                 "the shipped activation command must require its separate reviewed observation")
             self.assertEqual(activation.stdout, "")
             self.assertIn("reviewed one-session encoder observation is required", activation.stderr)
+            probe = subprocess.run(
+                [str(bundle / "install.sh"), "probe-encoder-once", manifest_sha,
+                 "--reviewed-agnos-release", "20.6"],
+                cwd=bundle, capture_output=True, text=True, timeout=20,
+            )
+            self.assertNotEqual(probe.returncode, 0,
+                                "the shipped probe command must refuse without explicit parked/session consent")
+            self.assertEqual(probe.stdout, "")
+            self.assertIn("explicit parked and single-encoder-session confirmations are required", probe.stderr)
+            unsupported_probe = subprocess.run(
+                [str(bundle / "install.sh"), "probe-encoder-once", manifest_sha,
+                 "--reviewed-agnos-release", "20.6", "--confirm-parked-synthetic-session",
+                 "--confirm-no-other-encoder-session"],
+                cwd=bundle, capture_output=True, text=True, timeout=20,
+            )
+            self.assertNotEqual(unsupported_probe.returncode, 0,
+                                "the shipped probe command must reject a non-AGNOS host ABI")
+            self.assertEqual(unsupported_probe.stdout, "")
+            self.assertIn("one-session target probe requires Linux/aarch64", unsupported_probe.stderr)
 
             # Run the exact collector shipped in the extracted archive through
             # its activation CLI. Local probes and operator observation are
