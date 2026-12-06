@@ -3,6 +3,7 @@
 Read-only, WebRTC-only mirroring for parked evaluation on Hyundai Gen5W and comma four. The current product path uses a maintained native WebRTC receiver and a separately installed comma sender. The former JPEG/HTTP polling implementation has been removed; there is no JPEG fallback or migration mode.
 
 - [Architecture and acceptance status](docs/architecture.md)
+- [Development roadmap](docs/roadmap.md)
 - [Installation and update](docs/webrtc-sender-installation.md)
 - [Validation gates](docs/validation.md)
 - [Android WebRTC build and compatibility](docs/android-webrtc.md)
