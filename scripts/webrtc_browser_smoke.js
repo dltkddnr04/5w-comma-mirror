@@ -105,6 +105,20 @@ async function evaluate(expression) {
 
 async function lanPlaybackSnapshot() {
   return evaluate(`(async () => {
+    const pairStatuses = window.__lanPairs || [];
+    const lastPairStatus = pairStatuses[pairStatuses.length - 1];
+    const statusText = document.querySelector('#status')?.textContent || '';
+    const pairingState = new Map([
+      ["Enter the sender's pairing PIN", 'idle'],
+      ['Pairing over verified HTTPS…', 'pending'],
+      ['PIN expired, already used, or rejected', 'rejected'],
+      ['Sender pairing is unavailable', 'unavailable'],
+      ['Pairing failed; verify sender trust and try again', 'failed'],
+      ['Not connected', 'not_connected'],
+      ['Connecting…', 'connecting'],
+      ['Waiting for video', 'waiting_for_video'],
+      ['Receiving video', 'receiving_video'],
+    ]).get(statusText) || 'other';
     const safeFeed = value => ['ui','wide','narrow'].includes(value) ? value : 'other';
     const safeState = value => ['new','connecting','connected','disconnected','failed','closed','complete','checking','gathering','completed','stable','have-local-offer','have-remote-offer','have-local-pranswer','have-remote-pranswer'].includes(value) || value === null ? value : 'other';
     const safeMid = value => /^[0-9]{1,3}$/.test(value || '') ? value : 'other';
@@ -160,6 +174,14 @@ async function lanPlaybackSnapshot() {
       };
     }));
     return {
+      // Pairing status codes and UI control state distinguish a rejected
+      // valid-PIN request from a browser that accepted pairing but never
+      // began negotiation. Never include the PIN or pairing response body.
+      pairRequests: Number.isSafeInteger(pairStatuses.length) ? pairStatuses.length : 0,
+      lastPairStatus: [200, 401, 403, 429, 500, 503].includes(lastPairStatus) ? lastPairStatus : 0,
+      pairingState,
+      connectEnabled: document.querySelector('#connect')?.disabled === false,
+      pinCleared: document.querySelector('#access-code')?.value === '',
       offers: (window.__lanOffers || []).map(item => ({
         status: Number.isInteger(item.status) ? item.status : 0, sameOrigin: item.sameOrigin === true,
         feed: safeFeed(item.feeds?.[0]?.id),
@@ -231,6 +253,12 @@ async function testLANViewer() {
   console.log('LAN_BROWSER_PHASE pair with valid PIN and receive primary pixels');
   await connect(pin);
   try {
+    await until('window.__lanPairs.length >= 2', 'valid PIN request was not sent');
+    if (!await evaluate('window.__lanPairs[1] === 200')) {
+      const snapshot = await lanPlaybackSnapshot();
+      console.log(`LAN_BROWSER_DIAGNOSTIC ui_playback ${JSON.stringify(snapshot)}`);
+      throw new Error('valid PIN was rejected before media negotiation');
+    }
     await until(`window.__lanOffers.some(item => item.status === 200 && item.sameOrigin
         && item.feeds?.[0]?.id === 'ui' && item.feeds?.[0]?.profile === 'primary')`,
       'authenticated UI offer was not accepted');

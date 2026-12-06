@@ -141,8 +141,14 @@ class WebRtcCiRepairTests(unittest.TestCase):
             "direction", "msid", "trackEvents", "expectedTransceiver", "expectedReceiver",
             "receiverTrack", "trackIdMatchesFeed", "inboundVideo", "packetsReceived",
             "framesReceived", "framesDecoded", "videoWidth", "totalVideoFrames",
+            "pairRequests", "lastPairStatus", "pairingState", "connectEnabled", "pinCleared",
         ):
             self.assertIn(field, playback_diagnostic)
+        self.assertIn("await until('window.__lanPairs.length >= 2'", browser)
+        self.assertIn("window.__lanPairs[1] === 200", browser)
+        self.assertIn("valid PIN was rejected before media negotiation", browser)
+        self.assertNotIn("pair_pin", playback_diagnostic)
+        self.assertNotIn("credential", playback_diagnostic)
         self.assertNotIn("Authorization", playback_diagnostic)
         self.assertNotIn("localDescription", playback_diagnostic)
         self.assertNotIn("192.168.", playback_diagnostic)
