@@ -437,8 +437,15 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --settle --name-match=kvm
           command -v sg >/dev/null
-          # sg resets PATH on the hosted runner; retain setup-action tool paths.
-          export COMMA_API19_WORKFLOW_PATH="$PATH"
+          # SDK installation does not publish the emulator directory on PATH.
+          # Supply the pinned SDK tools explicitly when sg starts its shell.
+          for tool in emulator/emulator platform-tools/adb cmdline-tools/22.0/bin/avdmanager; do
+            if [[ ! -x "$ANDROID_SDK_ROOT/$tool" ]]; then
+              printf 'API19_X86_SMOKE_BLOCKED: missing SDK executable %s\n' "$tool" >&2
+              exit 2
+            fi
+          done
+          export COMMA_API19_WORKFLOW_PATH="$ANDROID_SDK_ROOT/emulator:$ANDROID_SDK_ROOT/platform-tools:$ANDROID_SDK_ROOT/cmdline-tools/22.0/bin:$PATH"
           sg kvm -c 'PATH="${COMMA_API19_WORKFLOW_PATH:?}" exec /usr/bin/bash -s' <<'API19_KVM_SMOKE'
           set -euo pipefail
           if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
