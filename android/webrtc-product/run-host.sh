@@ -9,12 +9,12 @@ trap 'rm -rf "$stage"' EXIT
 command -v openssl >/dev/null
 openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 2 \
     -subj /CN=viewer-enrollment-fixture \
-    -addext subjectAltName=IP:192.168.25.43 \
+    -addext subjectAltName=IP:192.168.25.43,IP:192.168.25.44 \
     -keyout "$stage/viewer-fixture.key" -out "$stage/viewer-cert.pem" \
     >/dev/null 2>&1
 openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 2 \
     -subj /CN=wrong-viewer-enrollment-fixture \
-    -addext subjectAltName=IP:192.168.25.44 \
+    -addext subjectAltName=IP:192.168.25.45 \
     -keyout "$stage/wrong-san-fixture.key" -out "$stage/wrong-san-cert.pem" \
     >/dev/null 2>&1
 chmod 600 "$stage"/viewer-fixture.key "$stage"/wrong-san-fixture.key
@@ -33,12 +33,15 @@ surface="$repo/android/receiver-surface/java/com/nemesis/viewer/diagnostic"
     "$product/tests/ViewerEnrollmentFileTest.java" \
     "$product/tests/FeedSelectorModelTest.java" \
     "$product/tests/DiscoveryLifecycleTest.java" \
+    "$product/tests/EndpointRecoveryTest.java" \
     "$product/tests/ThumbnailPlanTest.java" \
     "$repo/android/host-tests/com/nemesis/viewer/ViewerSessionTest.java"
 "${java_bin}java" -cp "$stage:$platform" com.nemesis.viewer.diagnostic.FeedSelectorModelTest
 "${java_bin}java" -cp "$stage:$platform" com.nemesis.viewer.diagnostic.ProductPaneGeometryTest
 "${java_bin}java" -cp "$stage:$platform" com.nemesis.viewer.diagnostic.DiscoveryLifecycleTest
-"${java_bin}java" -cp "$stage:$platform" com.nemesis.viewer.diagnostic.ProductConnectionTest
+"${java_bin}java" -cp "$stage:$platform" com.nemesis.viewer.diagnostic.EndpointRecoveryTest
+"${java_bin}java" -cp "$stage:$platform" com.nemesis.viewer.diagnostic.ProductConnectionTest \
+    "$stage/viewer-cert.pem" "$stage/wrong-san-cert.pem"
 "${java_bin}java" -cp "$stage:$platform" com.nemesis.viewer.diagnostic.ViewerEnrollmentFileTest \
     "$stage/viewer-cert.pem" "$stage/wrong-san-cert.pem"
 "${java_bin}java" -cp "$stage:$platform" com.nemesis.viewer.diagnostic.ThumbnailPlanTest

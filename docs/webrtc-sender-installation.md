@@ -32,7 +32,11 @@ exact pinned capture hook, manual registration/start, and bounded local
 readiness. On first use, the plan creates its private enrollment files from
 the operator-selected LAN interface, bind address, and subnet. It uses the
 target's fixed system OpenSSL to create a self-signed RSA-2048 certificate
-whose IP SAN is exactly the selected address. The owner-local MICI panel issues
+whose IP SANs cover every usable host in the selected, bounded `/20`–`/30`
+private subnet. The same enrolled key and certificate therefore remain the TLS
+identity if DHCP assigns another host address inside that exact subnet. The
+listener still binds to one address on the exact enrolled interface and
+subnet. The owner-local MICI panel issues
 short-lived one-time 8-digit PINs; the LAN pairing endpoint exchanges a valid
 PIN for an independent random 256-bit viewer credential. The sender stores
 only a hash for each enrolled viewer. The server configuration and key remain
@@ -45,12 +49,24 @@ printed or logged.
 
 First setup is generated once at `/data/5w-comma-mirror-webrtc-enrollment`.
 The directory must not already exist. Existing enrollment is read and checked
-but never replaced or rotated; a different interface/address/subnet is refused.
+but never replaced or rotated; changed setup arguments for interface, initial
+bind, or subnet are refused. Runtime DHCP movement inside the enrolled subnet
+does not edit those files. An enrollment created by an older build with only
+one IP SAN remains valid
+only at that original address. DHCP movement of such a registration fails
+closed until a separately reviewed re-enrollment; the sender never expands or
+replaces an existing TLS identity automatically.
 If a different enrollment location is needed, pass the same
 `--enrollment-dir` path to both commands. The setup validates private IPv4
 scope and address membership before creating files. It does not probe or
-change network interfaces; the sender rechecks the selected interface/address
-before binding and fails closed if they do not match.
+change network interfaces; the sender rechecks the exact interface and
+subnet, binds only its single eligible current address, and verifies that the
+existing certificate covers that address before offering HTTPS. On DHCP/Wi-Fi
+loss it closes the previous listener and peer generation before retrying. It
+does not enroll new addresses, select another interface, or trust a changed
+certificate automatically. Android discovery only proposes a new address;
+the user must accept it, and the app continues to verify its existing pinned
+certificate and device credential.
 
 For a clean target, the bundled `install-and-start` command presents and
 approves the complete plan in one interactive invocation. It requires a real

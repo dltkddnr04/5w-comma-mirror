@@ -55,26 +55,35 @@ upstream streaming configuration intact. Driver remains unavailable.
 
 ## DHCP and readiness
 
-The approved service waits up to 45 seconds for the exact IPv4 address and
-enrolled subnet on the configured interface. It uses read-only `ip -j -4`
+The approved service waits up to 45 seconds for one eligible IPv4 address in
+the enrolled subnet on the configured interface. It uses read-only `ip -j -4`
 metadata and requires a child-owned listening socket in Linux `/proc`, in
 addition to loopback readiness, before logging `feed dispatcher ready`. The
 service passes the approved config in a sealed Linux memory descriptor. The
 enrollment JSON rejects duplicate, unknown and case-aliased field names.
 The configured certificate and key must be present, and Go verifies the
-certificate/key pair and address before offering HTTPS.
+certificate/key pair and address before offering HTTPS. A first-use
+certificate contains IP SANs for the bounded `/20`–`/30` subnet selected at
+enrollment, so the same pinned certificate identity can cover a DHCP address
+change inside that exact subnet. The interface, subnet and certificate pin do
+not change.
 
 While running, the supervisor checks the assignment about once per second.
-Loss of that assignment closes the Go process and associated peers before
-releasing media. The same enrolled address can return within a new 45-second
-window. Management interventions such as replacing the approval, configuration
-or certificate should be made with the sender stopped and reviewed before
-restart. A different DHCP address is reported as a mismatch. Restore the
-reservation or explicitly enroll that address and a matching certificate.
-Systemd does not loop restarts. In one supervised invocation, up to three
-recoveries are allowed after the initial run, and a timeout or exhausted budget
-exits with status 75. Configuration and listener errors stop the invocation
-with a diagnostic instead of being retried as DHCP failures.
+Loss of the selected address or a change to another certificate-covered
+address closes the Go process and its peers before releasing media. The
+supervisor then waits up to 45 seconds for one eligible address on the same
+interface and inside the same enrolled subnet, and starts a new sealed-config
+generation on that address. It allows at most three recoveries in one service
+invocation; timeout or exhausted recovery budget exits with status 75. Each
+systemd process restart is also bounded to five starts in five minutes. These
+are current-boot runtime limits, not boot persistence.
+
+An address outside the subnet, a changed interface/subnet, an ambiguous set
+of assigned addresses, or an address missing from the enrolled certificate
+SAN set fails closed. No certificate is reissued and no interface is selected
+automatically. Restore the approved network assignment or perform a separately
+reviewed enrollment change while stopped. Configuration, listener, trust and
+approval errors are terminal rather than retried as transient Wi-Fi loss.
 
 Run the fake address/child and offline stage/rollback tests locally:
 

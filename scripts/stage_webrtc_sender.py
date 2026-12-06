@@ -27,6 +27,7 @@ SOURCES = (
     "zoompilot/feed_dispatcher.py", "zoompilot/ffmpeg_backend.py", "zoompilot/h264_profile.py",
     "zoompilot/native_v4l2_backend.py",
     "zoompilot/lan_supervisor.py",
+    "zoompilot/tls_identity.py",
     "zoompilot/feed_coordinator.py", "zoompilot/passive_encoded.py",
     "zoompilot/road_source.py", "zoompilot/ui_source.py", "zoompilot/driver_source.py",
     "zoompilot/mici_control.py", "zoompilot/mici_panel.py",

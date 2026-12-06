@@ -161,9 +161,32 @@ class LANEnrollment:
         return raw
 
     @contextmanager
-    def startup_config(self):
-        """Pass the reviewed config through a sealed anonymous descriptor."""
+    def startup_config(self, bind_address=None):
+        """Seal the reviewed config, optionally rebinding within its TLS scope.
+
+        The persistent enrollment is never edited. A changed bind is accepted
+        only when it belongs to the exact approved interface/subnet and the
+        already-enrolled certificate is valid for that IP.
+        """
         raw = self._verified_files()
+        if bind_address is not None:
+            try:
+                address = ipaddress.IPv4Address(bind_address)
+            except (TypeError, ValueError):
+                raise LANConfigurationError("runtime LAN bind address is invalid") from None
+            if (address not in self.scope
+                    or address in (self.scope.network_address, self.scope.broadcast_address)
+                    or not address.is_private or address.is_loopback or address.is_link_local):
+                raise LANConfigurationError("runtime LAN bind is outside the approved private subnet")
+            if address != self.address and address not in _certificate_ip_addresses(self.certificate):
+                raise LANConfigurationError("runtime LAN bind is not covered by the enrolled TLS identity")
+            if address != self.address:
+                try:
+                    fields = json.loads(raw.decode("utf-8"), object_pairs_hook=_enrollment_object)
+                    fields["bind"] = f"{address}:{self.port}"
+                    raw = (json.dumps(fields, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+                except (UnicodeError, ValueError, TypeError):
+                    raise LANConfigurationError("LAN enrollment cannot be safely rebound") from None
         if not all(hasattr(module, name) for module, name in (
             (os, "memfd_create"), (os, "MFD_ALLOW_SEALING"), (os, "MFD_CLOEXEC"),
             (fcntl, "F_ADD_SEALS"),
@@ -194,8 +217,13 @@ class LANEnrollment:
             if observed != self.approval_digest:
                 raise LANConfigurationError("local sender approval changed; deactivate and review the plan")
 
-    def address_status(self, run=subprocess.run):
-        """Query only the enrolled Linux interface and require exact assignment."""
+    def _assigned_address(self, run=subprocess.run):
+        """Return one eligible address on the exact interface, or None.
+
+        Multiple eligible addresses are ambiguous and rejected. Addresses on
+        other interfaces, in other subnets, tentative, or duplicate metadata
+        are never used as a fallback.
+        """
         self._verified_files()
         try:
             result = run(["ip", "-j", "-4", "address", "show", "dev", self.interface],
@@ -203,11 +231,11 @@ class LANEnrollment:
         except FileNotFoundError:
             raise LANConfigurationError("ip address preflight is unavailable") from None
         except subprocess.TimeoutExpired:
-            return "interface address lookup timed out"
+            return None
         except OSError:
             raise LANConfigurationError("ip address preflight could not run") from None
         if result.returncode:
-            return "enrolled interface is unavailable"
+            return None
         try:
             if len(result.stdout) > 64 * 1024:
                 raise ValueError
@@ -217,7 +245,7 @@ class LANEnrollment:
             link = links[0]
             flags = link.get("flags", [])
             if "UP" not in flags or "LOOPBACK" in flags:
-                return "enrolled interface is not up"
+                return None
             candidates = [
                 ipaddress.IPv4Interface(f'{item["local"]}/{item["prefixlen"]}')
                 for item in link.get("addr_info", [])
@@ -225,12 +253,43 @@ class LANEnrollment:
             ]
         except (ValueError, KeyError, TypeError, AttributeError):
             raise LANConfigurationError("ip address preflight returned unsupported metadata") from None
-        for candidate in candidates:
-            if candidate.ip == self.address and self.scope.subnet_of(candidate.network):
-                return None
-        if candidates:
-            return "registered IPv4 or subnet differs; restore the DHCP assignment or re-enroll address and certificate"
-        return "waiting for the registered IPv4 on the enrolled interface"
+        eligible = [candidate.ip for candidate in candidates
+                    if candidate.ip in self.scope
+                    and candidate.ip not in (self.scope.network_address, self.scope.broadcast_address)
+                    and self.scope.subnet_of(candidate.network)]
+        if len(eligible) > 1:
+            raise LANConfigurationError("multiple IPv4 addresses match the approved LAN scope")
+        return eligible[0] if eligible else None
+
+    def current_address(self, run=subprocess.run):
+        """Return the one currently assigned, approved and TLS-covered host IP."""
+        address = self._assigned_address(run)
+        if address is None:
+            return None
+        if address == self.address:
+            return str(address)
+        if address not in _certificate_ip_addresses(self.certificate):
+            return None
+        return str(address)
+
+    def address_status(self, run=subprocess.run, expected_address=None):
+        """Read-only readiness for the enrolled interface and certificate.
+
+        A different, certificate-covered IP in the same approved subnet is a
+        recoverable network-generation change. A legacy certificate that only
+        covers the original IP is not silently re-enrolled or trusted.
+        """
+        self._verified_files()
+        address = self._assigned_address(run)
+        if address is None:
+            return "waiting for an IPv4 address in the approved subnet on the enrolled interface"
+        if address != self.address and address not in _certificate_ip_addresses(self.certificate):
+            raise LANConfigurationError(
+                "DHCP address is in scope but not covered by the enrolled TLS identity; "
+                "restore the address or re-enroll explicitly")
+        if expected_address is not None and str(address) != str(expected_address):
+            return "enrolled interface address changed; restarting the network generation with the same TLS identity"
+        return None
 
 
 
@@ -244,7 +303,17 @@ def _read_bounded(path, limit):
     return data
 
 
-def owns_lan_listener(pid, enrollment, proc=Path("/proc")):
+def _certificate_ip_addresses(path):
+    """Read the enrolled leaf certificate's bounded private IPv4 SAN set."""
+    try:
+        from zoompilot.tls_identity import certified_ipv4_addresses
+        return frozenset(ipaddress.IPv4Address(value)
+                         for value in certified_ipv4_addresses(Path(path)))
+    except (ImportError, OSError, ValueError, TypeError):
+        raise LANConfigurationError("cannot validate the enrolled TLS identity's IP SANs") from None
+
+
+def owns_lan_listener(pid, enrollment, proc=Path("/proc"), bind_address=None):
     """Prove readiness using the child's socket inode, without a TLS bypass."""
     process = proc / str(pid)
     try:
@@ -256,7 +325,8 @@ def owns_lan_listener(pid, enrollment, proc=Path("/proc")):
                 continue
             if match:
                 inodes.add(match[1])
-        local = f"{int.from_bytes(enrollment.address.packed, 'little'):08X}:{enrollment.port:04X}"
+        address = ipaddress.IPv4Address(bind_address) if bind_address is not None else enrollment.address
+        local = f"{int.from_bytes(address.packed, 'little'):08X}:{enrollment.port:04X}"
         with (process / "net" / "tcp").open() as table:
             for line in table:
                 parts = line.split()

@@ -31,6 +31,7 @@ SUPPORT_FILES = (
     "zoompilot/capture_hook.py",
     "zoompilot/install_capture.py",
     "zoompilot/lan_supervisor.py",
+    "zoompilot/tls_identity.py",
     "zoompilot/ui_source.py",
     "zoompilot/mici_control.py",
     "zoompilot/mici_panel.py",

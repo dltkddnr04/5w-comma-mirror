@@ -100,6 +100,10 @@ class WebRTCSenderBundleTests(unittest.TestCase):
             self.assertEqual(interactive_help.returncode, 0, interactive_help.stderr)
             self.assertIn("install-and-start", interactive_help.stdout)
             self.assertTrue((bundle / "scripts/collect_webrtc_target_evidence.py").is_file())
+            self.assertTrue((bundle / "zoompilot/tls_identity.py").is_file(),
+                            "the shipped runtime needs the TLS SAN verifier for DHCP rebinding")
+            self.assertIn("zoompilot/tls_identity.py", stager.SOURCES)
+            self.assertIn("zoompilot/tls_identity.py", verifier.SUPPORT_FILES)
             self.assertFalse((bundle / "scripts/rehearse_webrtc_sender_bundle.py").exists())
             collected = subprocess.run(
                 [str(bundle / "install.sh"), "collect-target", manifest_sha],

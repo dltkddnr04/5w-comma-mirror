@@ -68,10 +68,10 @@ def _validate_requested_network(interface: str, bind: str, scope: str) -> tuple[
         raise sender.InstallError("LAN setup requires a canonical IPv4 address and subnet") from exc
     if (not isinstance(interface, str) or INTERFACE.fullmatch(interface) is None
             or not address.is_private or address.is_loopback or address.is_link_local
-            or not network.is_private or network.prefixlen < 16 or network.prefixlen > 30
+            or not network.is_private or network.prefixlen < 20 or network.prefixlen > 30
             or not any(network.subnet_of(private) for private in PRIVATE_NETWORKS)
             or address not in network or address in (network.network_address, network.broadcast_address)):
-        raise sender.InstallError("LAN setup requires the selected private interface and an address inside its /16–/30 subnet")
+        raise sender.InstallError("LAN setup requires the selected private interface and a bounded /20–/30 private subnet")
     return interface, str(address), str(network)
 
 
@@ -177,9 +177,15 @@ def create_initial_enrollment(directory: Path, interface: str, bind: str, scope:
         cert_path, key_path = private / "cert.pem", private / "key.pem"
         old_umask = os.umask(0o077)
         try:
+            network = ipaddress.IPv4Network(scope, strict=True)
+            # Bind the TLS identity to the explicitly enrolled subnet while
+            # allowing the DHCP address to move within that same subnet. The
+            # sender still binds only the selected interface and one assigned
+            # address; the same certificate key is pinned by every viewer.
+            san = ",".join(f"IP:{host}" for host in network.hosts())
             _openssl(openssl, "req", "-x509", "-newkey", "rsa:2048", "-sha256",
                      "-nodes", "-days", "825", "-subj", "/CN=5W-Comma-Mirror",
-                     "-addext", f"subjectAltName=IP:{bind}",
+                     "-addext", f"subjectAltName={san}",
                      "-keyout", str(key_path), "-out", str(cert_path))
         finally:
             os.umask(old_umask)
@@ -191,8 +197,9 @@ def create_initial_enrollment(directory: Path, interface: str, bind: str, scope:
             raise sender.InstallError("generated LAN certificate has an unsupported encoding")
         sans = _openssl(openssl, "x509", "-in", str(cert_path), "-noout", "-text")
         san_entries = re.findall(r"IP Address:([0-9.]+)", sans.decode("ascii", "strict"))
-        if san_entries != [bind]:
-            raise sender.InstallError("generated LAN certificate does not contain the exact selected IP SAN")
+        expected_sans = [str(host) for host in ipaddress.IPv4Network(scope, strict=True).hosts()]
+        if san_entries != expected_sans or bind not in san_entries:
+            raise sender.InstallError("generated LAN certificate does not match the exact approved private subnet")
         cert_pub = _openssl(openssl, "x509", "-in", str(cert_path), "-pubkey", "-noout")
         key_pub = _openssl(openssl, "pkey", "-in", str(key_path), "-pubout")
         if cert_pub != key_pub:

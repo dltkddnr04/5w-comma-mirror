@@ -11,22 +11,44 @@ final class ProductConnection {
     final String bearer;
     final KeyStore trust;
     final String certificatePem;
+    final String host;
+    final String port;
+    final String deviceId;
+    final String routeInterface;
 
     ProductConnection(String host, String port, String bearer, String certificatePem) throws Exception {
+        this(host, port, bearer, certificatePem, "", "");
+    }
+
+    ProductConnection(String host, String port, String bearer, String certificatePem,
+                      String deviceId, String routeInterface) throws Exception {
         this.endpoint = endpoint(host, port);
         if (!LanOfferClient.isCanonicalBearer(bearer)) {
             throw new IllegalArgumentException("Enter the LAN sender credential");
         }
-        trust = trustStore(certificatePem);
+        trust = trustStore(certificatePem, host);
         this.certificatePem = certificatePem;
         this.bearer = bearer;
+        this.host = host;
+        this.port = port;
+        this.deviceId = deviceId == null ? "" : deviceId;
+        if (routeInterface != null && !routeInterface.isEmpty() &&
+                !routeInterface.matches("[A-Za-z0-9_.:-]{1,64}")) {
+            throw new IllegalArgumentException("Invalid enrolled network interface");
+        }
+        this.routeInterface = routeInterface == null ? "" : routeInterface;
     }
 
-    static KeyStore trustStore(String certificatePem) throws Exception {
-        if (certificatePem == null || certificatePem.length() > 16384 ||
+    ProductConnection atEndpoint(String nextHost, String nextPort, String selectedInterface) throws Exception {
+        return new ProductConnection(nextHost, nextPort, bearer, certificatePem, deviceId, selectedInterface);
+    }
+
+    static KeyStore trustStore(String certificatePem, String expectedHost) throws Exception {
+        if (certificatePem == null || certificatePem.length() > ViewerEnrollmentFile.MAX_PEM_CHARS ||
                 !certificatePem.matches("-----BEGIN CERTIFICATE-----[\\sA-Za-z0-9+/=]+-----END CERTIFICATE-----")) {
             throw new IllegalArgumentException("Enter the sender's PEM certificate");
         }
+        ViewerEnrollmentFile.verifyCertificate(certificatePem, expectedHost);
         X509Certificate certificate = (X509Certificate) CertificateFactory.getInstance("X.509")
                 .generateCertificate(new ByteArrayInputStream(certificatePem.getBytes("US-ASCII")));
         certificate.checkValidity();

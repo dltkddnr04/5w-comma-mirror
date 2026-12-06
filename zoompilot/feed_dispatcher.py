@@ -308,13 +308,14 @@ class MirrorIntegrationProcess:
             *(["--lan-config", str(self.lan_config)] if self.lan_config is not None else []),
         ]
 
-    def start(self, stop=None, lan_health=None, enrollment=None) -> tuple[str, int]:
+    def start(self, stop=None, lan_health=None, enrollment=None, lan_bind_address=None) -> tuple[str, int]:
         if self.process is not None:
             raise DispatchError("integration server already started")
         if stop is not None and stop.is_set():
             raise DispatchError("sender start cancelled")
         try:
-            config = enrollment.startup_config() if enrollment is not None else nullcontext(None)
+            config = (enrollment.startup_config(lan_bind_address) if enrollment is not None
+                      else nullcontext(None))
             with config as fd:
                 command = self.command()
                 launch = {}
@@ -357,7 +358,8 @@ class MirrorIntegrationProcess:
                            if response.get("ready") is True else None)
             except (OSError, ValueError, KeyError):
                 address = None
-            if address is not None and (enrollment is None or owns_lan_listener(self.process.pid, enrollment)):
+            if address is not None and (enrollment is None or owns_lan_listener(
+                    self.process.pid, enrollment, bind_address=lan_bind_address)):
                 self.publisher_address = address
                 return self.publisher_address
             if stop is None:
@@ -1128,9 +1130,14 @@ def _run_generation(args, stop, enrollment, performance=None):
     )
     publisher = None
     dispatcher = None
-    lan_health = enrollment.address_status if enrollment is not None else None
+    bind_address = enrollment.current_address() if enrollment is not None else None
+    if enrollment is not None and bind_address is None:
+        raise LANAddressLost(enrollment.address_status() or
+                             "approved interface address disappeared before sender generation start")
+    lan_health = (lambda: enrollment.address_status(expected_address=bind_address)) \
+        if enrollment is not None else None
     try:
-        publisher_address = integration.start(stop, lan_health, enrollment)
+        publisher_address = integration.start(stop, lan_health, enrollment, bind_address)
         ui_reader = (SyntheticUiReader(args.synthetic_width, args.synthetic_height, args.synthetic_fps)
                      if args.synthetic else UnixFrameReceiver(args.ui_socket))
         road_encoded = args.road_source == "passive-h264"
@@ -1167,7 +1174,7 @@ def _run_generation(args, stop, enrollment, performance=None):
                 issue = lan_health()
                 if issue is not None:
                     raise LANAddressLost(issue)
-                if not owns_lan_listener(integration.process.pid, enrollment):
+                if not owns_lan_listener(integration.process.pid, enrollment, bind_address=bind_address):
                     raise DispatchError("enrolled LAN listener stopped; check sender logs before restarting")
                 next_network_check = now + ADDRESS_POLL_SECONDS
             if now >= next_demand_poll:

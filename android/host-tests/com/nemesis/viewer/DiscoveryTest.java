@@ -26,7 +26,32 @@ public final class DiscoveryTest {
         cancellationClosesTheSocketAndStopsRetries();
         retriesSocketSetupFailuresWithinTheSameRoute();
         doesNotSuggestSenderIfRouteChangedDuringProbe();
+        selectsCurrentRecoveryRouteOnlyOnPreviouslySelectedInterface();
         System.out.println("DiscoveryTest: PASS");
+    }
+
+    private static void selectsCurrentRecoveryRouteOnlyOnPreviouslySelectedInterface() throws Exception {
+        Discovery.NetworkRoute selected = route("wlan0", "192.168.25.10", "192.168.25.255", 24);
+        Discovery.NetworkRoute other = route("eth0", "192.168.25.11", "192.168.25.255", 24);
+        Discovery.NetworkRoute disjoint = route("wlan1", "10.2.0.10", "10.2.0.255", 24);
+        check(Discovery.matchingRouteForHost(Arrays.asList(selected, other, disjoint),
+                "192.168.25.43", "wlan0") == selected,
+                "recovery binds to the selected interface even when another route overlaps");
+        expectIo(() -> Discovery.matchingRouteForHost(Arrays.asList(selected, disjoint),
+                "192.168.25.43", "eth0"));
+        expectIo(() -> Discovery.matchingRouteForHost(Arrays.asList(selected, disjoint),
+                "10.2.0.43", "wlan0"));
+        expectIo(() -> Discovery.matchingRouteForHost(Arrays.asList(selected, selected),
+                "192.168.25.43", null));
+        check(selected.containsHost("192.168.25.44"), "same-subnet suggestion accepted");
+        check(!selected.containsHost("192.168.26.44"), "different-subnet suggestion rejected");
+    }
+
+    private interface IoAction { void run() throws Exception; }
+
+    private static void expectIo(IoAction action) throws Exception {
+        try { action.run(); } catch (IOException expected) { return; }
+        throw new AssertionError("Ambiguous or out-of-route discovery was accepted");
     }
 
     private static void rejectsLegacyDiscoveryAndNoncanonicalPortHints() throws Exception {

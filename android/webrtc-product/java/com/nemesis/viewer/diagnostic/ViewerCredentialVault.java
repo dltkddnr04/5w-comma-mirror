@@ -28,9 +28,13 @@ final class ViewerCredentialVault {
     }
 
     synchronized void save(String host, String port, String certificatePem, String deviceId,
-                           String credential) throws Exception {
+                           String credential, String routeInterface) throws Exception {
         ProductConnection.endpoint(host, port);
-        ProductConnection.trustStore(certificatePem);
+        ProductConnection.trustStore(certificatePem, host);
+        if (routeInterface == null || routeInterface.isEmpty() ||
+                !routeInterface.matches("[A-Za-z0-9_.:-]{1,64}")) {
+            throw new IllegalArgumentException("Pairing route is invalid");
+        }
         if (deviceId == null || !deviceId.matches("[A-Za-z0-9_-]{21}[AQgw]") ||
                 !LanOfferClient.isCanonicalBearer(credential)) {
             throw new IllegalArgumentException("Pairing result is invalid");
@@ -41,6 +45,7 @@ final class ViewerCredentialVault {
         String encrypted = Base64.encodeToString(cipher.doFinal(clear), Base64.NO_WRAP);
         if (!preferences.edit().putString("host", host).putString("port", port)
                 .putString("certificate_pem", certificatePem).putString("device_id", deviceId)
+                .putString("route_interface", routeInterface)
                 .putString(CREDENTIAL, encrypted).commit()) {
             throw new IllegalStateException("Pairing could not be saved securely");
         }
@@ -58,13 +63,14 @@ final class ViewerCredentialVault {
         String port = preferences.getString("port", "");
         String certificate = preferences.getString("certificate_pem", "");
         String deviceId = preferences.getString("device_id", "");
+        String routeInterface = preferences.getString("route_interface", "");
         ProductConnection.endpoint(host, port);
-        ProductConnection.trustStore(certificate);
+        ProductConnection.trustStore(certificate, host);
         if (!LanOfferClient.isCanonicalBearer(credential) ||
                 !deviceId.matches("[A-Za-z0-9_-]{21}[AQgw]")) {
             throw new IllegalStateException("Saved pairing is invalid");
         }
-        return new Record(host, port, certificate, deviceId, credential);
+        return new Record(host, port, certificate, deviceId, credential, routeInterface);
     }
 
     synchronized void forget() {
@@ -92,10 +98,11 @@ final class ViewerCredentialVault {
     }
 
     static final class Record {
-        final String host, port, certificatePem, deviceId, credential;
-        Record(String host, String port, String certificatePem, String deviceId, String credential) {
+        final String host, port, certificatePem, deviceId, credential, routeInterface;
+        Record(String host, String port, String certificatePem, String deviceId, String credential,
+               String routeInterface) {
             this.host = host; this.port = port; this.certificatePem = certificatePem;
-            this.deviceId = deviceId; this.credential = credential;
+            this.deviceId = deviceId; this.credential = credential; this.routeInterface = routeInterface;
         }
     }
 }

@@ -24,7 +24,7 @@ mkdir -p "$bundle/comma" "$bundle/zoompilot"
 for file in media_contract.py media_ipc_v3.py; do
   cp "$repo/comma/$file" "$bundle/comma/"
 done
-for file in feed_dispatcher.py lan_supervisor.py ffmpeg_backend.py h264_profile.py native_v4l2_backend.py feed_coordinator.py passive_encoded.py road_source.py ui_source.py driver_source.py mici_control.py mici_panel.py; do
+for file in feed_dispatcher.py lan_supervisor.py tls_identity.py ffmpeg_backend.py h264_profile.py native_v4l2_backend.py feed_coordinator.py passive_encoded.py road_source.py ui_source.py driver_source.py mici_control.py mici_panel.py; do
   cp "$repo/zoompilot/$file" "$bundle/zoompilot/"
 done
 cp "$repo/webrtc/README.md" "$bundle/README.md"

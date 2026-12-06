@@ -17,7 +17,9 @@ import java.util.Set;
 
 /** Strict parser for the installer's local, public viewer-enrollment.json export. */
 final class ViewerEnrollmentFile {
-    static final int MAX_BYTES = 32 * 1024;
+    static final int MAX_BYTES = 72 * 1024;
+    static final int MAX_PEM_CHARS = 64 * 1024;
+    static final int MAX_IP_SAN_COUNT = 4094;
     private static final Set<String> FIELDS = new HashSet<String>();
     static {
         FIELDS.add("schema"); FIELDS.add("host"); FIELDS.add("port");
@@ -54,7 +56,7 @@ final class ViewerEnrollmentFile {
         String endpoint = string(values.get("endpoint"));
         String pem = string(values.get("certificate_pem")).trim();
         if (!privateIPv4(host) || !endpoint.equals("https://" + host + ":" + port + "/v1/pair") ||
-                pem.length() > 16 * 1024 ||
+                pem.length() > MAX_PEM_CHARS ||
                 !pem.matches("-----BEGIN CERTIFICATE-----[\\sA-Za-z0-9+/=]+-----END CERTIFICATE-----")) throw invalid();
         verifyCertificate(pem, host);
         return new Imported(host, port, pem);
@@ -73,17 +75,28 @@ final class ViewerEnrollmentFile {
                 part[0] == 192 && part[1] == 168;
     }
 
-    private static void verifyCertificate(String pem, String host) {
+    static void verifyCertificate(String pem, String host) {
         try {
             X509Certificate certificate = (X509Certificate) CertificateFactory.getInstance("X.509")
                     .generateCertificate(new ByteArrayInputStream(pem.getBytes("US-ASCII")));
             certificate.checkValidity();
             Collection<List<?>> names = certificate.getSubjectAlternativeNames();
-            if (names == null || names.size() != 1) throw invalid();
-            List<?> name = names.iterator().next();
-            if (name.size() < 2 || !(name.get(0) instanceof Integer) || ((Integer) name.get(0)).intValue() != 7 ||
-                    !(name.get(1) instanceof String) || !host.equals(name.get(1))) throw invalid();
+            verifyIpSubjectAlternativeNames(names, host);
         } catch (Exception e) { throw invalid(); }
+    }
+
+    static void verifyIpSubjectAlternativeNames(Collection<List<?>> names, String host) {
+        if (names == null || names.isEmpty() || names.size() > MAX_IP_SAN_COUNT || !privateIPv4(host)) throw invalid();
+        Set<String> unique = new HashSet<String>();
+        boolean includesHost = false;
+        for (List<?> name : names) {
+            if (name == null || name.size() != 2 || !(name.get(0) instanceof Integer) ||
+                    ((Integer) name.get(0)).intValue() != 7 || !(name.get(1) instanceof String)) throw invalid();
+            String address = (String) name.get(1);
+            if (!privateIPv4(address) || !unique.add(address)) throw invalid();
+            includesHost |= host.equals(address);
+        }
+        if (!includesHost) throw invalid();
     }
 
     private static IllegalArgumentException invalid() {

@@ -71,6 +71,13 @@ public final class Discovery {
                     && prefixLength == other.prefixLength && broadcast.equals(other.broadcast);
         }
 
+        public String interfaceName() { return interfaceName; }
+
+        public boolean containsHost(String host) {
+            try { return contains(InetAddress.getByName(host)); }
+            catch (IOException invalid) { return false; }
+        }
+
         @Override public String toString() {
             return interfaceName + " · " + local.getHostAddress() + "/" + prefixLength;
         }
@@ -251,6 +258,34 @@ public final class Discovery {
 
     public static List<NetworkRoute> eligibleRoutes() throws IOException {
         return usableRoutes(enumerateRoutes());
+    }
+
+    /** Resolve one current route for an enrolled numeric endpoint. Ambiguity fails closed. */
+    public static NetworkRoute routeForHost(String host) throws IOException {
+        return routeForHost(host, null);
+    }
+
+    /** Resolve only on the previously selected interface; never fall back to another route. */
+    public static NetworkRoute routeForHost(String host, String selectedInterface) throws IOException {
+        return matchingRouteForHost(eligibleRoutes(), host, selectedInterface);
+    }
+
+    static NetworkRoute matchingRouteForHost(List<NetworkRoute> routes, String host,
+                                             String selectedInterface) throws IOException {
+        if (host == null || !host.matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}")) {
+            throw new IOException("Enrolled endpoint is not a numeric IPv4 address");
+        }
+        InetAddress endpoint = InetAddress.getByName(host);
+        NetworkRoute found = null;
+        for (NetworkRoute route : routes) {
+            if ((selectedInterface == null || selectedInterface.equals(route.interfaceName)) &&
+                    route.contains(endpoint)) {
+                if (found != null) throw new IOException("Enrolled endpoint matches multiple local routes");
+                found = route;
+            }
+        }
+        if (found == null) throw new IOException("No eligible selected route for enrolled endpoint");
+        return found;
     }
 
     private static List<NetworkRoute> enumerateRoutes() throws IOException {

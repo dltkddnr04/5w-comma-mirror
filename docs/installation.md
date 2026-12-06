@@ -28,13 +28,37 @@ preserved, but the volatile unit is absent. The supported recovery command
 re-registers the already-approved unit for the current boot. This is a
 reviewed manual recovery path; automatic restoration at boot is not currently
 supported because the target's persistent system-unit path is read-only and
-the project does not install or modify a stock boot hook.
+the project does not install or modify a stock boot hook. This is also
+consistent with the pinned ZoomPilot boot flow: `launch_chffrplus.sh` performs
+AGNOS initialization and directly starts `openpilot/system/manager/manager.py`;
+`process_config.py` owns a fixed internal process list and exposes no external
+third-party service registration hook. Patching either stock path would be an
+unsupported change to ZoomPilot. Systemd's documented system-unit search path
+includes `/etc`, `/run`, and `/usr` unit directories, not `/data`; the observed
+target has `/etc` on read-only ext4 and `/run` is volatile. The product
+therefore keeps reviewed manual `plan-restore` / `restore` recovery and does
+not invent a persistent launcher or boot hook.
+
+Evidence: [pinned ZoomPilot launcher](https://github.com/zoompilot/zoompilot/blob/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0/launch_chffrplus.sh),
+[pinned manager process registry](https://github.com/zoompilot/zoompilot/blob/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0/openpilot/system/manager/process_config.py),
+and the [systemd unit search path](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#System%20Unit%20Search%20Path).
 
 The capture hook targets only the exact pinned ZoomPilot renderer and emits
 owned RGBA data over a private Unix socket. UI process restart, actual
 capture/encoding, recorder coexistence, and recovery require parked hardware
 acceptance. The stock ZoomPilot recording pipeline and vehicle behavior are
 outside this installer.
+
+For new private LAN enrollment, the sender certificate carries bounded IP SANs
+for every usable address in the explicitly selected `/20`–`/30` subnet. The
+private key and pinned certificate stay the device identity when DHCP assigns
+another address on that same enrolled interface/subnet. Discovery only
+suggests the current address; the Android viewer requires user acceptance and
+continues to verify the same enrolled certificate. Different interfaces,
+subnets, uncertified addresses, and unregistered certificates fail closed.
+This applies to new enrollments. An existing single-IP enrollment is not
+rewritten; it continues only at its original address and requires a separately
+reviewed re-enrollment before DHCP movement.
 
 ## Gen5W Android viewer
 
