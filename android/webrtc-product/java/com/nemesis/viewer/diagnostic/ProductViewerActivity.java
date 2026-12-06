@@ -82,6 +82,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
     private EditText enrollmentPortField;
     private EditText enrollmentCertificateField;
     private TextView enrollmentImportStatus;
+    private TextView enrollmentCertificateStatus;
     private boolean awaitingEnrollmentFile;
     private final WeakHashMap<SurfaceTexture, Boolean> ownedTextures = new WeakHashMap<>();
     private final Map<String, TextView> tileStatus = new HashMap<>();
@@ -1102,13 +1103,24 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         pin.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(9)});
         EditText certificate = field(fields, "Sender certificate (PEM)",
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        certificate.setVisibility(View.GONE);
         enrollmentHostField = host;
         enrollmentPortField = port;
         enrollmentCertificateField = certificate;
-        if (config != null) certificate.setText(config.certificatePem);
+        if (config != null) {
+            certificate.setText(config.certificatePem);
+        }
+        enrollmentCertificateStatus = new TextView(this);
+        enrollmentCertificateStatus.setText(config == null
+                ? "No trusted sender selected. Choose the local enrollment file."
+                : "Saved sender certificate is ready for verified reconnection.");
+        fields.addView(enrollmentCertificateStatus, new LinearLayout.LayoutParams(-1, -2));
         Button importEnrollment = new Button(this);
-        importEnrollment.setText("Import local enrollment file");
+        importEnrollment.setText("Choose local enrollment file");
         fields.addView(importEnrollment, new LinearLayout.LayoutParams(-1, -2));
+        Button manualCertificate = new Button(this);
+        manualCertificate.setText("Enter certificate manually");
+        fields.addView(manualCertificate, new LinearLayout.LayoutParams(-1, -2));
         enrollmentImportStatus = new TextView(this);
         enrollmentImportStatus.setText("Select viewer-enrollment.json from this device. It contains no PIN or viewer credential.");
         fields.addView(enrollmentImportStatus, new LinearLayout.LayoutParams(-1, -2));
@@ -1132,6 +1144,11 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         });
         dialog.show();
         importEnrollment.setOnClickListener(view -> openEnrollmentFilePicker());
+        manualCertificate.setOnClickListener(view -> {
+            certificate.setVisibility(View.VISIBLE);
+            manualCertificate.setVisibility(View.GONE);
+            enrollmentCertificateStatus.setText("Manual certificate entry is shown. The sender identity is still verified before pairing.");
+        });
         discover.setOnClickListener(view -> {
             useSuggestion.setVisibility(View.GONE);
             runDiscovery(dialog, discover, discoveryStatus, "Listing eligible local IPv4 routes…",
@@ -1267,15 +1284,19 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         enrollmentPortField = null;
         enrollmentCertificateField = null;
         enrollmentImportStatus = null;
+        enrollmentCertificateStatus = null;
     }
 
     private void openEnrollmentFilePicker() {
         Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         picker.addCategory(Intent.CATEGORY_OPENABLE);
-        picker.setType("application/json");
+        // SAF providers disagree on JSON MIME types (some expose the export as
+        // application/octet-stream). The bounded parser below still accepts
+        // only the exact enrollment schema and verifies its certificate/SAN.
+        picker.setType("*/*");
         picker.putExtra(Intent.EXTRA_LOCAL_ONLY, true);
         if (picker.resolveActivity(getPackageManager()) == null) {
-            if (enrollmentImportStatus != null) enrollmentImportStatus.setText("File picker unavailable; enter the enrolled address and certificate manually.");
+            if (enrollmentImportStatus != null) enrollmentImportStatus.setText("Local file picker unavailable. Use a supported local document provider or enter the certificate manually.");
             return;
         }
         awaitingEnrollmentFile = true;
@@ -1283,7 +1304,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
             startActivityForResult(picker, REQUEST_ENROLLMENT_FILE);
         } catch (ActivityNotFoundException unavailable) {
             awaitingEnrollmentFile = false;
-            if (enrollmentImportStatus != null) enrollmentImportStatus.setText("File picker unavailable; enter the enrolled address and certificate manually.");
+            if (enrollmentImportStatus != null) enrollmentImportStatus.setText("Local file picker unavailable. Use a supported local document provider or enter the certificate manually.");
         }
     }
 
@@ -1321,6 +1342,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
                     enrollmentHostField.setText(result.host);
                     enrollmentPortField.setText(Integer.toString(result.port));
                     enrollmentCertificateField.setText(result.certificatePem);
+                    enrollmentCertificateStatus.setText("Enrollment certificate loaded for " + result.host + ". Review the address, enter the current MICI PIN, then pair.");
                     enrollmentImportStatus.setText("Loaded for review. Enter the current MICI PIN and tap Pair and connect.");
                 });
             });

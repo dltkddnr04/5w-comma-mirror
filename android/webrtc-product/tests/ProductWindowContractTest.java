@@ -46,6 +46,14 @@ public final class ProductWindowContractTest {
                         && activity.contains("recoveryFor(selected).delay")
                         && activity.contains("recoveryFor(feed).delay"),
                 "decoded-but-unpresented or stalled frames must be covered and restarted");
+        require(activity.contains("certificate.setVisibility(View.GONE)")
+                        && activity.contains("Enter certificate manually"),
+                "first-use pairing must keep the large PEM editor out of the way while preserving an explicit fallback");
+        require(activity.contains("picker.setType(\"*/*\")")
+                        && activity.contains("picker.putExtra(Intent.EXTRA_LOCAL_ONLY, true)")
+                        && activity.contains("isLocalEnrollmentDocument(uri)")
+                        && activity.contains("ViewerEnrollmentFile.parse(content)"),
+                "enrollment import must not depend on a provider's JSON MIME label and must remain local and schema-validated");
         System.out.println("PRODUCT_WINDOW_CONTRACT_PASS");
     }
 

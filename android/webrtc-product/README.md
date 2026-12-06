@@ -41,7 +41,12 @@ or block sibling feeds.
 
 The connection dialog preloads the last private IP and port. Import the local
 `viewer-enrollment.json` export to fill the address and public certificate, or
-enter them manually. The user then types the current eight-digit one-time PIN
+enter them manually. The certificate text area stays hidden unless the user
+explicitly chooses manual entry; importing the export displays a short loaded
+state instead of a screen-filling PEM block. The local document chooser does
+not filter by MIME label because Android storage providers may mislabel JSON;
+the bounded parser still requires the exact schema, private endpoint, matching
+certificate SAN, and explicit user confirmation. The user then types the current eight-digit one-time PIN
 issued by the sender's **Gen5W enrollment** control in the local MICI panel and
 clicks **Pair and connect**. Browser enrollment PINs are separate and rejected
 by the Android client. The app submits the PIN and its fixed `gen5w` client
@@ -58,7 +63,10 @@ address; it does not authenticate, enroll, broadcast credentials or set the
 endpoint automatically. The expected HTTPS port is fixed at 8769. The user
 must review the suggested address and still import/verify the sender
 certificate and enter an active PIN. Android TLS verifies the enrolled trust
-and endpoint address. A browser page needs a separately issued **Browser
+and endpoint address. The initial public certificate still has to reach the
+head unit through a protected local transfer and be selected once; removing
+that out-of-band trust step would require a separate, reviewed trust-bootstrap
+protocol. A browser page needs a separately issued **Browser
 enrollment** PIN and gets a distinct sender-side device ID and credential; the
 browser credential remains in page memory until disconnect or page close.
 Both enrollments start with UI-only permission and can be revoked independently

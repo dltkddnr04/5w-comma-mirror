@@ -501,6 +501,12 @@ public final class ProductUiInstrumentation extends Instrumentation {
             return null;
         });
         await(() -> dialogLabel("Pair and connect") != null, 3000);
+        onMain(() -> {
+            require(input("Sender certificate (PEM)").getVisibility() == View.GONE);
+            require(dialogLabel("Choose local enrollment file") != null);
+            require(dialogLabel("Enter certificate manually") != null);
+            return null;
+        });
     }
 
     private void closeEnrollment() throws Exception {
@@ -520,10 +526,14 @@ public final class ProductUiInstrumentation extends Instrumentation {
         URI endpoint = new URI(fixture.getString("endpoint"));
         String pem = "-----BEGIN CERTIFICATE-----\n" + certificate + "\n-----END CERTIFICATE-----";
         onMain(() -> {
+            EditText certificateField = input("Sender certificate (PEM)");
+            if (certificateField.getVisibility() != View.VISIBLE) {
+                require(dialogLabel("Enter certificate manually").performClick());
+            }
             input("Sender IPv4").setText(endpoint.getHost());
             input("HTTPS port").setText(Integer.toString(endpoint.getPort()));
             input("One-time PIN (XXXX-XXXX)").setText(pin);
-            input("Sender certificate (PEM)").setText(pem);
+            certificateField.setText(pem);
             require(dialogLabel("Pair and connect").performClick());
             return null;
         });
