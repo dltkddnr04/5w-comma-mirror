@@ -42,8 +42,10 @@ or block sibling feeds.
 The connection dialog preloads the last private IP and port. Import the local
 `viewer-enrollment.json` export to fill the address and public certificate, or
 enter them manually. The user then types the current eight-digit one-time PIN
-shown by the sender's MICI panel and taps **Pair and connect**. The app submits
-that PIN over TLS 1.2+ to the exact `/v1/pair` endpoint using enrolled
+issued by the sender's **Gen5W enrollment** control in the local MICI panel and
+clicks **Pair and connect**. Browser enrollment PINs are separate and rejected
+by the Android client. The app submits the PIN and its fixed `gen5w` client
+class over TLS 1.2+ to the exact `/v1/pair` endpoint using enrolled
 certificate trust, then stores the returned per-device credential encrypted
 with an Android Keystore RSA key. It never displays, logs, or copies that
 credential; Android backup is disabled. **Discover on local network** probes the sole eligible private
@@ -56,8 +58,13 @@ address; it does not authenticate, enroll, broadcast credentials or set the
 endpoint automatically. The expected HTTPS port is fixed at 8769. The user
 must review the suggested address and still import/verify the sender
 certificate and enter an active PIN. Android TLS verifies the enrolled trust
-and endpoint address. A new browser page needs another MICI-issued PIN; its
-credential remains in page memory until disconnect or page close.
+and endpoint address. A browser page needs a separately issued **Browser
+enrollment** PIN and gets a distinct sender-side device ID and credential; the
+browser credential remains in page memory until disconnect or page close.
+Both enrollments start with UI-only permission and can be revoked independently
+in MICI. The sender binds each PIN to the locally selected client class; this
+is an owner-approved enrollment purpose, not hardware attestation of the
+client model.
 ICE binds to the route-selected private local interface and accepts the
 enrolled sender's UDP host address. The previous preview's IP and port are
 never used to open cleartext or JPEG connections.

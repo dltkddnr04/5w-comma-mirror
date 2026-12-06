@@ -157,10 +157,10 @@
         json += decoder.decode(value, {stream: true});
       }
       const value = JSON.parse(json + decoder.decode());
-      if (!value || Object.keys(value).sort().join(',') !== 'credential,device_id,schema' ||
+      if (!value || Object.keys(value).sort().join(',') !== 'client_type,credential,device_id,schema' ||
           value.schema !== 1 || typeof value.device_id !== 'string' ||
           !/^[A-Za-z0-9_-]{21}[AQgw]$/.test(value.device_id) || typeof value.credential !== 'string' ||
-          !/^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(value.credential)) {
+          !/^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(value.credential) || value.client_type !== 'browser') {
         throw new Error('Invalid pairing response');
       }
       return value;
@@ -309,7 +309,7 @@
           method: 'POST', mode: 'same-origin', credentials: 'omit', redirect: 'error',
           cache: 'no-store', referrerPolicy: 'no-referrer', signal: abort.signal,
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({schema: 1, pin})
+          body: JSON.stringify({schema: 1, pin, client_type: 'browser'})
         });
         if (response.status === 401 || response.status === 403) {
           $('status').textContent = 'PIN expired, already used, or rejected';

@@ -18,7 +18,7 @@ def response(**overrides):
         "publisher_connected": False, "active_viewers": 0,
         "interface": None, "bind_address": None, "receive_fps": None,
         "last_frame_age_ms": None, "last_error": None,
-        "pairing_active": False, "devices": [], "pair_code": "",
+        "pairing_active": False, "pairing_target": "", "devices": [], "pair_code": "",
         "pair_expires_seconds": 0,
     }
     value.update(overrides)
@@ -32,9 +32,11 @@ class MiciControlTests(unittest.TestCase):
                       response(active_viewers=-1), response(last_frame_age_ms=True),
                       response(interface="bad\nvalue"),
                       response(pair_code="12-345678", pair_expires_seconds=60),
-                      response(devices=[{"id": "x" * 22, "created_at": True, "label": "bad", "scope": "ui"}]),
-                      response(devices=[{"id": "A" * 22, "created_at": 1, "label": "bad\nname", "scope": "ui"}]),
-                      response(devices=[{"id": "A" * 22, "created_at": 1, "label": "Viewer", "scope": "driver"}])):
+                      response(devices=[{"id": "x" * 22, "created_at": True, "label": "bad", "scope": "ui", "policy_revision": 0, "client_type": "browser"}]),
+                      response(devices=[{"id": "A" * 22, "created_at": 1, "label": "bad\nname", "scope": "ui", "policy_revision": 0, "client_type": "browser"}]),
+                      response(devices=[{"id": "A" * 22, "created_at": 1, "label": "Viewer", "scope": "driver", "policy_revision": 0, "client_type": "browser"}]),
+                      response(pairing_active=False, pairing_target="browser"),
+                      response(pairing_target="gen5w")):
             with self.subTest(value=value), self.assertRaises(mici_control.ControlError):
                 mici_control._validate_response(value)
 
@@ -42,7 +44,7 @@ class MiciControlTests(unittest.TestCase):
         toggle_started = threading.Event()
         release_toggle = threading.Event()
 
-        def exchange(action, enabled=None, device_id=None, *, path):
+        def exchange(action, enabled=None, device_id=None, target=None, *, path):
             if action == "status":
                 return response()
             toggle_started.set()
@@ -81,13 +83,13 @@ class MiciControlTests(unittest.TestCase):
         release_pair = threading.Event()
         actions = []
 
-        def exchange(action, enabled=None, device_id=None, *, path):
-            actions.append((action, enabled, device_id))
+        def exchange(action, enabled=None, device_id=None, target=None, *, path):
+            actions.append((action, enabled, device_id, target))
             if action == "issue_pairing":
                 block_pair.set()
                 if not release_pair.wait(1.0):
                     raise TimeoutError("test pairing response timed out")
-                return response(pairing_active=True, pair_code="48279163",
+                return response(pairing_active=True, pairing_target=target, pair_code="48279163",
                                 pair_expires_seconds=120)
             return response()
 
@@ -100,7 +102,7 @@ class MiciControlTests(unittest.TestCase):
                     client.poll()
                     time.sleep(0.005)
                 started = time.monotonic()
-                self.assertTrue(client.issue_pairing())
+                self.assertTrue(client.issue_pairing("gen5w"))
                 self.assertLess(time.monotonic() - started, 0.1)
                 self.assertTrue(block_pair.wait(1.0))
                 release_pair.set()
@@ -114,7 +116,7 @@ class MiciControlTests(unittest.TestCase):
                 # The code is intentionally exposed only via the MICI UI property;
                 # no logger or diagnostic string is produced by the client.
                 self.assertIsNone(client.error)
-                self.assertEqual(actions[-1][0], "issue_pairing")
+                self.assertEqual(actions[-1], ("issue_pairing", None, None, "gen5w"))
                 now[0] = 120.0
                 self.assertIsNone(client.pair_code)
                 self.assertEqual(client.pair_expires_seconds, 0)
@@ -125,7 +127,7 @@ class MiciControlTests(unittest.TestCase):
     def test_revoke_device_sends_only_selected_identifier(self):
         captured = []
 
-        def exchange(action, enabled=None, device_id=None, *, path):
+        def exchange(action, enabled=None, device_id=None, target=None, *, path):
             captured.append((action, device_id))
             if action == "status":
                 return response()
@@ -154,7 +156,7 @@ class MiciControlTests(unittest.TestCase):
         captured = []
 
         def exchange(action, enabled=None, device_id=None, label=None, scope=None, expected_scope=None,
-                     expected_revision=None, *, path):
+                     expected_revision=None, target=None, *, path):
             captured.append((action, device_id, label, scope, expected_scope, expected_revision))
             return response()
 
@@ -186,7 +188,7 @@ class MiciControlTests(unittest.TestCase):
         block = threading.Event()
         calls = []
 
-        def exchange(action, enabled=None, device_id=None, *, path):
+        def exchange(action, enabled=None, device_id=None, target=None, *, path):
             calls.append(action)
             if action == "status":
                 block.wait(1.0)
@@ -269,16 +271,17 @@ class MiciControlTests(unittest.TestCase):
                 self.pending = True
                 return True
 
-            def issue_pairing(self):
+            def issue_pairing(self, target):
                 self.pair_code_value = "48279163"
                 self.pair_ttl = 120
                 self.applied.update(pairing_active=True, devices=self.devices,
+                                    pairing_target=target,
                                     pair_code=self.pair_code_value,
                                     pair_expires_seconds=self.pair_ttl)
                 return True
             def revoke_pairing(self):
                 self.pair_code_value = None
-                self.applied.update(pairing_active=False, pair_code="", pair_expires_seconds=0)
+                self.applied.update(pairing_active=False, pairing_target="", pair_code="", pair_expires_seconds=0)
                 return True
             def revoke_device(self, device_id):
                 self.revoked.append(device_id)
@@ -365,16 +368,17 @@ class MiciControlTests(unittest.TestCase):
             panel._client.applied = response(enabled=True, receive_fps=7.5, last_frame_age_ms=18)
             panel._update_state()
             self.assertEqual(panel._performance.value, "7.5 fps total ingress / 18 ms since ingress")
-            panel._request_pairing()
+            panel._request_pairing("gen5w")
             panel._update_state()
-            self.assertEqual(panel._pairing.value, "48279163   120s")
+            self.assertEqual(panel._pairing_gen5w.value, "48279163   120s · tap to cancel")
+            self.assertEqual(panel._pairing_browser.value, "Replace with Browser PIN")
             first, second = "A" * 22, "B" * 22
-            panel._client.devices = [{"id": first, "created_at": 1, "label": "Front tablet", "scope": "ui", "policy_revision": 0},
-                                     {"id": second, "created_at": 2, "label": "Phone", "scope": "road", "policy_revision": 0}]
+            panel._client.devices = [{"id": first, "created_at": 1, "label": "Front tablet", "scope": "ui", "policy_revision": 0, "client_type": "gen5w"},
+                                     {"id": second, "created_at": 2, "label": "Phone", "scope": "road", "policy_revision": 0, "client_type": "browser"}]
             panel._client.applied["devices"] = panel._client.devices
             panel._update_state()
             self.assertEqual(panel._devices.value, "2 registered; tap to select")
-            self.assertEqual(panel._device_label.value, "Front tablet")
+            self.assertEqual(panel._device_label.value, "gen5w · Front tablet")
             self.assertEqual(panel._permission.value, "UI only; viewing")
             self.assertTrue(panel._revoke.enabled)
             self.assertEqual(panel._selected_device, first)
@@ -385,10 +389,10 @@ class MiciControlTests(unittest.TestCase):
             dialogs[0].kwargs["confirm_callback"]("Dash tablet")
             self.assertEqual(panel._client.policies[-1], ("label", first, "Dash tablet"))
             panel._update_state()
-            self.assertEqual(panel._device_label.value, "Phone")
+            self.assertEqual(panel._device_label.value, "browser · Phone")
             panel._select_device()
             panel._update_state()
-            self.assertEqual(panel._device_label.value, "Dash tablet")
+            self.assertEqual(panel._device_label.value, "gen5w · Dash tablet")
             panel._toggle_scope()
             self.assertEqual(len(dialogs), 2)
             self.assertIn("read-only", dialogs[1].title)

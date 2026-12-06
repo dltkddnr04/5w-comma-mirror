@@ -19,6 +19,7 @@ import java.util.Map;
 /** One-time HTTPS PIN exchange. Returned credentials must be stored by the caller in protected storage. */
 public final class LanPairingClient {
     private static final int MAX_RESPONSE = 1024;
+    private static final String CLIENT_TYPE = "gen5w";
     private final URL endpoint;
     private final SSLSocketFactory sockets;
 
@@ -38,8 +39,7 @@ public final class LanPairingClient {
     }
 
     public Result pair(String pin) throws IOException {
-        String digits = normalizePin(pin);
-        byte[] body = ("{\"schema\":1,\"pin\":\"" + digits + "\"}").getBytes("UTF-8");
+        byte[] body = pairingRequest(pin);
         HttpsURLConnection connection = (HttpsURLConnection) endpoint.openConnection(Proxy.NO_PROXY);
         connection.setSSLSocketFactory(sockets);
         connection.setInstanceFollowRedirects(false);
@@ -59,15 +59,32 @@ public final class LanPairingClient {
             if (contentType == null || !"application/json".equalsIgnoreCase(contentType.split(";", 2)[0].trim())) {
                 throw new IOException("pairing response type is invalid");
             }
-            Map<String, String> fields = parseResponse(readBounded(connection.getInputStream()));
-            if (!"1".equals(fields.get("schema")) || !canonicalDeviceId(fields.get("device_id")) ||
-                    !LanOfferClient.isCanonicalBearer(fields.get("credential"))) {
-                throw new IOException("pairing response is invalid");
-            }
-            return new Result(fields.get("device_id"), fields.get("credential"));
+            return parsePairingResponse(readBounded(connection.getInputStream()));
         } finally {
             connection.disconnect();
         }
+    }
+
+    static byte[] pairingRequest(String pin) throws IOException {
+        String digits;
+        try {
+            digits = normalizePin(pin);
+        } catch (IllegalArgumentException invalid) {
+            throw new IOException("pairing PIN is invalid");
+        }
+        return ("{\"schema\":1,\"pin\":\"" + digits + "\",\"client_type\":\"" +
+                CLIENT_TYPE + "\"}").getBytes("UTF-8");
+    }
+
+    static Result parsePairingResponse(byte[] bytes) throws IOException {
+        if (bytes == null || bytes.length > MAX_RESPONSE) throw new IOException("pairing response too large");
+        Map<String, String> fields = parseResponse(bytes);
+        if (!"1".equals(fields.get("schema")) || !CLIENT_TYPE.equals(fields.get("client_type")) ||
+                !canonicalDeviceId(fields.get("device_id")) ||
+                !LanOfferClient.isCanonicalBearer(fields.get("credential"))) {
+            throw new IOException("pairing response is invalid");
+        }
+        return new Result(fields.get("device_id"), fields.get("credential"), CLIENT_TYPE);
     }
 
     public static String normalizePin(String value) {
@@ -101,7 +118,7 @@ public final class LanPairingClient {
         return id != null && id.matches("[A-Za-z0-9_-]{21}[AQgw]");
     }
 
-    // Go's encoder emits a compact object with exactly three ASCII values. Reject
+    // Go's encoder emits a compact object with exactly four ASCII values. Reject
     // escaped/duplicate/unknown fields instead of implementing permissive JSON.
     private static Map<String, String> parseResponse(byte[] bytes) throws IOException {
         String text = new String(bytes, "UTF-8");
@@ -113,14 +130,15 @@ public final class LanPairingClient {
             String value;
             if (cursor.peek() == '"') value = cursor.string();
             else value = cursor.number();
-            if (fields.put(key, value) != null || fields.size() > 3) throw new IOException("pairing response is invalid");
+            if (fields.put(key, value) != null || fields.size() > 4) throw new IOException("pairing response is invalid");
             cursor.space();
             if (cursor.peek() == ',') { cursor.take(','); cursor.space(); continue; }
             break;
         }
         cursor.take('}'); cursor.space();
-        if (!cursor.done() || fields.size() != 3 || !fields.keySet().contains("schema") ||
-                !fields.keySet().contains("device_id") || !fields.keySet().contains("credential")) {
+        if (!cursor.done() || fields.size() != 4 || !fields.keySet().contains("schema") ||
+                !fields.keySet().contains("device_id") || !fields.keySet().contains("credential") ||
+                !fields.keySet().contains("client_type")) {
             throw new IOException("pairing response is invalid");
         }
         return fields;
@@ -165,7 +183,10 @@ public final class LanPairingClient {
     public static final class Result {
         public final String deviceId;
         public final String credential;
-        Result(String deviceId, String credential) { this.deviceId = deviceId; this.credential = credential; }
+        public final String clientType;
+        Result(String deviceId, String credential, String clientType) {
+            this.deviceId = deviceId; this.credential = credential; this.clientType = clientType;
+        }
     }
 
     public static final class PairingRejectedException extends IOException {

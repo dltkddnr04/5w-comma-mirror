@@ -106,7 +106,7 @@ def issue_local_pin(stage):
     response = mici_request(stage, {"schema": 1, "action": "set_enabled", "enabled": True})
     if response.get("ok") is not True or response.get("enabled") is not True:
         raise RuntimeError("synthetic MICI media admission failed")
-    response = mici_request(stage, {"schema": 1, "action": "issue_pairing"})
+    response = mici_request(stage, {"schema": 1, "action": "issue_pairing", "target": "browser"})
     code, ttl = response.get("pair_code"), response.get("pair_expires_seconds")
     if (response.get("ok") is not True or not isinstance(code, str) or
             len(code) != 8 or not code.isdigit() or not isinstance(ttl, int) or ttl <= 0):

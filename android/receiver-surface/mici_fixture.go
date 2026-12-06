@@ -55,7 +55,7 @@ func issue(path string) (string, error) {
 	if err != nil || !enabled.OK || !enabled.Enabled {
 		return "", errors.New("synthetic media admission failed")
 	}
-	issued, err := exchange(clean, `{"schema":1,"action":"issue_pairing"}`)
+	issued, err := exchange(clean, `{"schema":1,"action":"issue_pairing","target":"gen5w"}`)
 	if err != nil || !issued.OK || issued.PairExpiresSeconds <= 0 || len(issued.PairCode) != 8 {
 		return "", errors.New("synthetic pairing PIN was unavailable")
 	}

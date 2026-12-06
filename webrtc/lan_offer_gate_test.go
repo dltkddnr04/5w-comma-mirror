@@ -24,7 +24,7 @@ func testLANDevices(t *testing.T) (*DeviceRegistry, *PairingManager, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, credential, err := registry.Pair()
+	_, credential, err := registry.Pair(PairingBrowser)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +110,7 @@ func TestLANOfferGateBoundaries(t *testing.T) {
 
 func TestLANGateShutdownDrainsAuthorizedSignalingAndRejectsNewPairing(t *testing.T) {
 	registry := newTestDeviceRegistry(t)
-	device, credential, err := registry.Pair()
+	device, credential, err := registry.Pair(PairingBrowser)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +172,7 @@ func TestLANGateShutdownDrainsAuthorizedSignalingAndRejectsNewPairing(t *testing
 func TestLANPairingThenPerDeviceOfferAndRevocation(t *testing.T) {
 	registry := newTestDeviceRegistry(t)
 	pairing := NewPairingManager()
-	code, _, err := pairing.Issue()
+	code, _, err := pairing.Issue(PairingBrowser)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,16 +203,20 @@ func TestLANPairingThenPerDeviceOfferAndRevocation(t *testing.T) {
 		gate.ServeHTTP(w, r)
 		return w
 	}
-	wrong := request("/v1/pair", http.MethodPost, `{"schema":1,"pin":"00000000"}`)
+	wrong := request("/v1/pair", http.MethodPost, `{"schema":1,"pin":"00000000","client_type":"browser"}`)
 	if wrong.Code != http.StatusUnauthorized {
 		t.Fatalf("wrong PIN status %d", wrong.Code)
 	}
-	paired := request("/v1/pair", http.MethodPost, `{"schema":1,"pin":"`+code+`"}`)
+	wrongTarget := request("/v1/pair", http.MethodPost, `{"schema":1,"pin":"`+code+`","client_type":"gen5w"}`)
+	if wrongTarget.Code != http.StatusUnauthorized || !pairing.Active() || pairing.ActiveTarget() != PairingBrowser {
+		t.Fatalf("wrong client type did not remain denied with PIN purpose unchanged: status=%d target=%q", wrongTarget.Code, pairing.ActiveTarget())
+	}
+	paired := request("/v1/pair", http.MethodPost, `{"schema":1,"pin":"`+code+`","client_type":"browser"}`)
 	if paired.Code != http.StatusOK || paired.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("pair response %d: %s", paired.Code, paired.Body.String())
 	}
 	var result pairResponse
-	if err := json.Unmarshal(paired.Body.Bytes(), &result); err != nil || !validDeviceID(result.DeviceID) || !validBearer(result.Credential) {
+	if err := json.Unmarshal(paired.Body.Bytes(), &result); err != nil || !validDeviceID(result.DeviceID) || !validBearer(result.Credential) || result.ClientType != PairingBrowser {
 		t.Fatalf("invalid pairing result: %#v %v", result, err)
 	}
 	offer := `{"offer":{"type":"offer","sdp":"fixture"},"feeds":[{"id":"ui","profile":"primary"}]}`

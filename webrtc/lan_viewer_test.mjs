@@ -99,10 +99,11 @@ const context = createContext({
       assert.equal(options.headers['Content-Type'], 'application/json');
       assert.equal(options.headers.Authorization, undefined);
       const request = JSON.parse(options.body);
-      assert.deepEqual(Object.keys(request).sort(), ['pin', 'schema']);
+      assert.deepEqual(Object.keys(request).sort(), ['client_type', 'pin', 'schema']);
+      assert.equal(request.client_type, 'browser');
       pairings.push(request.pin);
       if (request.pin !== '48279163') return {ok: false, status: 401};
-      return new Response(JSON.stringify({schema: 1, device_id: 'A'.repeat(22), credential: token('a')}),
+      return new Response(JSON.stringify({schema: 1, device_id: 'A'.repeat(22), credential: token('a'), client_type: 'browser'}),
         {headers: {'Content-Type': 'application/json'}});
     }
     assert.equal(url, '/v1/offer');

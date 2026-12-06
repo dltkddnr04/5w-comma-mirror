@@ -30,6 +30,7 @@ surface="$repo/android/receiver-surface/java/com/nemesis/viewer/diagnostic"
     "$surface/AnnexBInput.java" "$surface/SurfaceDecoder.java" \
     "$product/tests/ProductPaneGeometryTest.java" \
     "$product/tests/ProductConnectionTest.java" \
+    "$product/tests/LanPairingContractTest.java" \
     "$product/tests/ViewerEnrollmentFileTest.java" \
     "$product/tests/FeedSelectorModelTest.java" \
     "$product/tests/DiscoveryLifecycleTest.java" \
@@ -44,6 +45,7 @@ surface="$repo/android/receiver-surface/java/com/nemesis/viewer/diagnostic"
 "${java_bin}java" -cp "$stage:$platform" com.nemesis.viewer.diagnostic.EndpointRecoveryTest
 "${java_bin}java" -cp "$stage:$platform" com.nemesis.viewer.diagnostic.ProductConnectionTest \
     "$stage/viewer-cert.pem" "$stage/wrong-san-cert.pem"
+"${java_bin}java" -cp "$stage:$platform" com.nemesis.viewer.LanPairingContractTest
 "${java_bin}java" -cp "$stage:$platform" com.nemesis.viewer.diagnostic.ViewerEnrollmentFileTest \
     "$stage/viewer-cert.pem" "$stage/wrong-san-cert.pem"
 "${java_bin}java" -cp "$stage:$platform" com.nemesis.viewer.diagnostic.ThumbnailPlanTest

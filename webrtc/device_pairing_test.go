@@ -29,15 +29,15 @@ func newTestDeviceRegistry(t *testing.T) *DeviceRegistry {
 func TestPairingIssuesSingleUseShortLivedPINAndHashOnlyCredential(t *testing.T) {
 	registry := newTestDeviceRegistry(t)
 	manager := NewPairingManager()
-	code, ttl, err := manager.Issue()
+	code, ttl, err := manager.Issue(PairingBrowser)
 	if err != nil || !validPIN(code) || ttl != 120 {
 		t.Fatalf("issue code: %q %d %v", code, ttl, err)
 	}
 	peer := netip.MustParseAddr("192.168.1.24")
-	if _, _, err := manager.Pair("00000000", peer, registry); err == nil {
+	if _, _, err := manager.Pair("00000000", peer, registry, PairingBrowser); err == nil {
 		t.Fatal("wrong PIN accepted")
 	}
-	device, credential, err := manager.Pair(code, peer, registry)
+	device, credential, err := manager.Pair(code, peer, registry, PairingBrowser)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +45,7 @@ func TestPairingIssuesSingleUseShortLivedPINAndHashOnlyCredential(t *testing.T) 
 	if err != nil || len(decoded) != 32 || !validDeviceID(device.ID) {
 		t.Fatal("invalid enrolled credential or device id")
 	}
-	if _, _, err := manager.Pair(code, peer, registry); err == nil {
+	if _, _, err := manager.Pair(code, peer, registry, PairingBrowser); err == nil {
 		t.Fatal("PIN was reusable")
 	}
 	if id, ok := registry.Authenticate(credential); !ok || id != device.ID {
@@ -75,42 +75,85 @@ func TestPairingIssuesSingleUseShortLivedPINAndHashOnlyCredential(t *testing.T) 
 func TestPairingBoundsPeerAndGlobalAttemptsAndExpires(t *testing.T) {
 	registry := newTestDeviceRegistry(t)
 	manager := NewPairingManager()
-	code, _, err := manager.Issue()
+	code, _, err := manager.Issue(PairingBrowser)
 	if err != nil {
 		t.Fatal(err)
 	}
 	first := netip.MustParseAddr("192.168.1.20")
 	for i := 0; i < maxPinPeerTries; i++ {
-		if _, _, err := manager.Pair("99999999", first, registry); err == nil {
+		if _, _, err := manager.Pair("99999999", first, registry, PairingBrowser); err == nil {
 			t.Fatal("wrong PIN accepted")
 		}
 	}
-	if _, _, err := manager.Pair(code, first, registry); err == nil {
+	if _, _, err := manager.Pair(code, first, registry, PairingBrowser); err == nil {
 		t.Fatal("peer exceeded attempt limit")
 	}
 	second := netip.MustParseAddr("192.168.1.21")
 	for i := maxPinPeerTries; i < maxPinTries; i++ {
-		if _, _, err := manager.Pair("99999999", second, registry); err == nil {
+		if _, _, err := manager.Pair("99999999", second, registry, PairingBrowser); err == nil {
 			t.Fatal("wrong PIN accepted")
 		}
 	}
-	if _, _, err := manager.Pair(code, second, registry); err == nil {
+	if _, _, err := manager.Pair(code, second, registry, PairingBrowser); err == nil {
 		t.Fatal("global attempt limit not enforced")
 	}
 	manager.Revoke()
-	code, _, err = manager.Issue()
+	code, _, err = manager.Issue(PairingBrowser)
 	if err != nil {
 		t.Fatal(err)
 	}
 	manager.clock = func() time.Time { return time.Now().Add(pinLifetime + time.Second) }
-	if _, _, err := manager.Pair(code, second, registry); err == nil {
+	if _, _, err := manager.Pair(code, second, registry, PairingBrowser); err == nil {
 		t.Fatal("expired PIN accepted")
+	}
+}
+
+func TestMiciPINBindsDistinctGen5WAndBrowserEnrollments(t *testing.T) {
+	registry := newTestDeviceRegistry(t)
+	manager := NewPairingManager()
+	peer := netip.MustParseAddr("192.168.25.43")
+	gen5wPIN, _, err := manager.Issue(PairingGen5W)
+	if err != nil || manager.ActiveTarget() != PairingGen5W {
+		t.Fatalf("issue Gen5W PIN: target=%q err=%v", manager.ActiveTarget(), err)
+	}
+	if _, _, err := manager.Pair(gen5wPIN, peer, registry, PairingBrowser); err == nil {
+		t.Fatal("Gen5W PIN enrolled a browser identity")
+	}
+	if !manager.Active() || manager.ActiveTarget() != PairingGen5W {
+		t.Fatal("wrong-client attempt consumed or retargeted the owner-issued PIN")
+	}
+	gen5w, gen5wCredential, err := manager.Pair(gen5wPIN, peer, registry, PairingGen5W)
+	if err != nil || gen5w.ClientType != PairingGen5W || gen5w.Scope != "ui" {
+		t.Fatalf("Gen5W enrollment did not retain its client type and UI-only default: %+v %v", gen5w, err)
+	}
+	browserPIN, _, err := manager.Issue(PairingBrowser)
+	if err != nil || manager.ActiveTarget() != PairingBrowser {
+		t.Fatalf("issue browser PIN: target=%q err=%v", manager.ActiveTarget(), err)
+	}
+	if _, _, err := manager.Pair(browserPIN, peer, registry, PairingGen5W); err == nil {
+		t.Fatal("browser PIN enrolled a Gen5W identity")
+	}
+	browser, browserCredential, err := manager.Pair(browserPIN, peer, registry, PairingBrowser)
+	if err != nil || browser.ClientType != PairingBrowser || browser.Scope != "ui" {
+		t.Fatalf("browser enrollment did not retain its client type and UI-only default: %+v %v", browser, err)
+	}
+	if browser.ID == gen5w.ID || browserCredential == gen5wCredential {
+		t.Fatal("separate local enrollments reused identity material")
+	}
+	if revoked, err := registry.Revoke(gen5w.ID); err != nil || !revoked {
+		t.Fatalf("Gen5W revoke failed: %v %v", revoked, err)
+	}
+	if _, ok := registry.Authenticate(gen5wCredential); ok {
+		t.Fatal("revoked Gen5W credential still authenticates")
+	}
+	if id, ok := registry.Authenticate(browserCredential); !ok || id != browser.ID {
+		t.Fatal("Gen5W revocation affected the independent browser identity")
 	}
 }
 
 func TestDeviceRevokeFencesAuthenticationAndRejectsUnsafeRegistry(t *testing.T) {
 	registry := newTestDeviceRegistry(t)
-	device, credential, err := registry.Pair()
+	device, credential, err := registry.Pair(PairingBrowser)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,11 +191,11 @@ func TestDeviceRevokeFencesAuthenticationAndRejectsUnsafeRegistry(t *testing.T) 
 
 func TestDeviceSendLockIsPerViewerAndRevokeDrainsOnlyTargetViewer(t *testing.T) {
 	registry := newTestDeviceRegistry(t)
-	first, _, err := registry.Pair()
+	first, _, err := registry.Pair(PairingBrowser)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, _, err := registry.Pair()
+	second, _, err := registry.Pair(PairingBrowser)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,11 +256,11 @@ func TestDeviceSendLockIsPerViewerAndRevokeDrainsOnlyTargetViewer(t *testing.T) 
 
 func TestDevicePolicyDefaultsPairsToUIAndOwnerCanTightenWithoutAffectingOtherViewer(t *testing.T) {
 	registry := newTestDeviceRegistry(t)
-	first, _, err := registry.Pair()
+	first, _, err := registry.Pair(PairingBrowser)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, _, err := registry.Pair()
+	second, _, err := registry.Pair(PairingBrowser)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -30,13 +30,21 @@ const (
 	maxRegistryBytes = 16 * 1024
 )
 
+// A MICI-issued PIN is bound to exactly one client class.
+const (
+	PairingBrowser = "browser"
+	PairingGen5W   = "gen5w"
+	PairingLegacy  = "unclassified"
+)
+
 type pairedDevice struct {
-	ID        string `json:"id"`
-	Hash      string `json:"sha256"`
-	CreatedAt int64  `json:"created_at"`
-	Label     string `json:"label,omitempty"`
-	Scope     string `json:"scope,omitempty"`
-	Revision  uint64 `json:"policy_revision,omitempty"`
+	ID         string `json:"id"`
+	Hash       string `json:"sha256"`
+	CreatedAt  int64  `json:"created_at"`
+	Label      string `json:"label,omitempty"`
+	Scope      string `json:"scope,omitempty"`
+	Revision   uint64 `json:"policy_revision,omitempty"`
+	ClientType string `json:"client_type,omitempty"`
 }
 
 type deviceRegistryDocument struct {
@@ -50,6 +58,7 @@ type DeviceInfo struct {
 	Label          string `json:"label"`
 	Scope          string `json:"scope"`
 	PolicyRevision uint64 `json:"policy_revision"`
+	ClientType     string `json:"client_type"`
 }
 
 // DeviceRegistry stores only SHA-256 hashes of random 256-bit bearer secrets.
@@ -126,6 +135,9 @@ func OpenDeviceRegistry(path string) (*DeviceRegistry, error) {
 		if device.Scope != "" && !validDeviceScope(device.Scope) {
 			return nil, errors.New("device registry scope is invalid")
 		}
+		if device.ClientType != "" && !validPairingTarget(device.ClientType) {
+			return nil, errors.New("device registry client type is invalid")
+		}
 		r.devices[device.ID] = device
 		r.auth[device.ID] = &deviceAuthorization{active: true, scope: effectiveDeviceScope(device.Scope)}
 	}
@@ -164,6 +176,13 @@ func validDeviceLabel(value string) bool {
 
 func validDeviceScope(scope string) bool { return scope == "ui" || scope == "road" }
 
+func validPairingTarget(target string) bool {
+	return target == PairingBrowser || target == PairingGen5W
+}
+
+// ValidPairingTarget accepts only client classes backed by a local MICI PIN.
+func ValidPairingTarget(target string) bool { return validPairingTarget(target) }
+
 // Registrations created before per-device scopes could receive road views.
 // Preserve their effective permission without rewriting the registry.
 func effectiveDeviceScope(scope string) string {
@@ -185,8 +204,12 @@ func deviceInfo(device pairedDevice) DeviceInfo {
 	if label == "" {
 		label = defaultDeviceLabel(device.ID)
 	}
+	clientType := device.ClientType
+	if clientType == "" {
+		clientType = PairingLegacy
+	}
 	return DeviceInfo{ID: device.ID, CreatedAt: device.CreatedAt, Label: label,
-		Scope: effectiveDeviceScope(device.Scope), PolicyRevision: device.Revision}
+		Scope: effectiveDeviceScope(device.Scope), PolicyRevision: device.Revision, ClientType: clientType}
 }
 
 func (r *DeviceRegistry) persistLocked(next map[string]pairedDevice) error {
@@ -237,7 +260,10 @@ func (r *DeviceRegistry) persistLocked(next map[string]pairedDevice) error {
 	return nil
 }
 
-func (r *DeviceRegistry) Pair() (DeviceInfo, string, error) {
+func (r *DeviceRegistry) Pair(clientType string) (DeviceInfo, string, error) {
+	if !validPairingTarget(clientType) {
+		return DeviceInfo{}, "", errors.New("pairing target is invalid")
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if len(r.devices) >= maxPairedDevices {
@@ -253,7 +279,7 @@ func (r *DeviceRegistry) Pair() (DeviceInfo, string, error) {
 	}
 	id := base64.RawURLEncoding.EncodeToString(idBytes)
 	digest := sha256.Sum256(secret)
-	device := pairedDevice{ID: id, Hash: hex.EncodeToString(digest[:]), CreatedAt: time.Now().Unix(), Scope: "ui"}
+	device := pairedDevice{ID: id, Hash: hex.EncodeToString(digest[:]), CreatedAt: time.Now().Unix(), Scope: "ui", ClientType: clientType}
 	next := make(map[string]pairedDevice, len(r.devices)+1)
 	for key, value := range r.devices {
 		next[key] = value
@@ -458,6 +484,7 @@ func (r *DeviceRegistry) Revoke(id string) (bool, error) {
 
 type pinLease struct {
 	code      string
+	target    string
 	expires   time.Time
 	attempts  int
 	peerTries map[string]int
@@ -475,7 +502,10 @@ func NewPairingManager() *PairingManager {
 	return &PairingManager{clock: time.Now, peers: make(map[string]int)}
 }
 
-func (p *PairingManager) Issue() (string, int, error) {
+func (p *PairingManager) Issue(target string) (string, int, error) {
+	if !validPairingTarget(target) {
+		return "", 0, errors.New("pairing target is invalid")
+	}
 	limit := big.NewInt(100000000)
 	n, err := rand.Int(rand.Reader, limit)
 	if err != nil {
@@ -487,7 +517,7 @@ func (p *PairingManager) Issue() (string, int, error) {
 		return "", 0, errors.New("pairing is unavailable")
 	}
 	code := fmt.Sprintf("%08d", n.Int64())
-	p.code = &pinLease{code: code, expires: p.clock().Add(pinLifetime), peerTries: make(map[string]int)}
+	p.code = &pinLease{code: code, target: target, expires: p.clock().Add(pinLifetime), peerTries: make(map[string]int)}
 	p.peers = make(map[string]int)
 	return code, int(pinLifetime / time.Second), nil
 }
@@ -500,13 +530,28 @@ func (p *PairingManager) Revoke() {
 }
 
 func (p *PairingManager) Active() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.code != nil && p.clock().Before(p.code.expires) && p.code.attempts < maxPinTries
+	active, _ := p.Status()
+	return active
 }
 
-func (p *PairingManager) Pair(code string, peer netip.Addr, registry *DeviceRegistry) (DeviceInfo, string, error) {
-	if registry == nil || !peer.IsValid() || !peer.Is4() || !validPIN(code) {
+// Status returns an internally consistent active state and target for MICI.
+func (p *PairingManager) Status() (bool, string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	active := p.code != nil && p.clock().Before(p.code.expires) && p.code.attempts < maxPinTries
+	if !active {
+		return false, ""
+	}
+	return true, p.code.target
+}
+
+func (p *PairingManager) ActiveTarget() string {
+	_, target := p.Status()
+	return target
+}
+
+func (p *PairingManager) Pair(code string, peer netip.Addr, registry *DeviceRegistry, target string) (DeviceInfo, string, error) {
+	if registry == nil || !peer.IsValid() || !peer.Is4() || !validPIN(code) || !validPairingTarget(target) {
 		return DeviceInfo{}, "", errors.New("pairing rejected")
 	}
 	peerKey := peer.String()
@@ -520,13 +565,13 @@ func (p *PairingManager) Pair(code string, peer netip.Addr, registry *DeviceRegi
 	lease.attempts++
 	lease.peerTries[peerKey]++
 	p.peers[peerKey]++
-	if subtle.ConstantTimeCompare([]byte(code), []byte(lease.code)) != 1 {
+	if subtle.ConstantTimeCompare([]byte(code), []byte(lease.code)) != 1 || lease.target != target {
 		p.mu.Unlock()
 		return DeviceInfo{}, "", errors.New("pairing rejected")
 	}
 	p.code = nil // A successful code is consumed before registry work.
 	p.mu.Unlock()
-	device, credential, err := registry.Pair()
+	device, credential, err := registry.Pair(target)
 	if err != nil {
 		return DeviceInfo{}, "", errors.New("pairing rejected")
 	}

@@ -37,6 +37,7 @@ type miciStatus struct {
 	LastFrameAgeMS     *int64                    `json:"last_frame_age_ms"`
 	LastError          string                    `json:"last_error"`
 	PairingActive      bool                      `json:"pairing_active"`
+	PairingTarget      string                    `json:"pairing_target"`
 	Devices            []webrtcmirror.DeviceInfo `json:"devices"`
 	PairCode           string                    `json:"pair_code"`
 	PairExpiresSeconds int                       `json:"pair_expires_seconds"`
@@ -51,6 +52,7 @@ type miciRequest struct {
 	ExpectedScope    string  `json:"expected_scope,omitempty"`
 	ExpectedRevision *uint64 `json:"expected_revision,omitempty"`
 	Scope            string  `json:"scope,omitempty"`
+	Target           string  `json:"target,omitempty"`
 }
 
 type miciEnabledFile struct {
@@ -152,7 +154,7 @@ type miciController interface {
 	Enabled() bool
 	SetEnabled(bool) error
 	Status() miciStatus
-	IssuePairing() (string, int, error)
+	IssuePairing(string) (string, int, error)
 	RevokePairing()
 	RevokeDevice(string) error
 	SetDeviceLabel(string, string) error
@@ -217,7 +219,7 @@ func (m *mediaAdmission) Status() miciStatus {
 		status.Devices = m.devices.List()
 	}
 	if m.pairing != nil {
-		status.PairingActive = m.pairing.Active()
+		status.PairingActive, status.PairingTarget = m.pairing.Status()
 	}
 	if m.state != nil {
 		observed := m.state.miciSnapshot()
@@ -232,11 +234,11 @@ func (m *mediaAdmission) Status() miciStatus {
 	return status
 }
 
-func (m *mediaAdmission) IssuePairing() (string, int, error) {
+func (m *mediaAdmission) IssuePairing(target string) (string, int, error) {
 	if m.pairing == nil || m.devices == nil {
 		return "", 0, errors.New("pairing is not configured")
 	}
-	return m.pairing.Issue()
+	return m.pairing.Issue(target)
 }
 
 func (m *mediaAdmission) RevokePairing() {
@@ -440,11 +442,11 @@ func (s *miciControlServer) handle(conn *net.UnixConn) {
 		}
 		s.writeResponse(conn, s.controller.Status())
 	case "issue_pairing":
-		if request.Enabled != nil || request.DeviceID != "" {
+		if request.Enabled != nil || request.DeviceID != "" || !webrtcmirror.ValidPairingTarget(request.Target) {
 			s.writeResponse(conn, miciStatus{Schema: miciSchema, OK: false, LastError: "request_rejected"})
 			return
 		}
-		code, ttl, err := s.controller.IssuePairing()
+		code, ttl, err := s.controller.IssuePairing(request.Target)
 		status := s.controller.Status()
 		if err != nil {
 			status.OK = false
@@ -452,6 +454,7 @@ func (s *miciControlServer) handle(conn *net.UnixConn) {
 		} else {
 			status.PairCode = code
 			status.PairExpiresSeconds = ttl
+			status.PairingTarget = request.Target
 		}
 		s.writeResponse(conn, status)
 	case "revoke_pairing":
@@ -518,14 +521,16 @@ func readMICIRequest(conn io.Reader) (miciRequest, error) {
 		(request.Action != "status" && request.Action != "set_enabled" && request.Action != "issue_pairing" && request.Action != "revoke_pairing" && request.Action != "revoke_device" && request.Action != "set_device_label" && request.Action != "set_device_scope") {
 		return miciRequest{}, errors.New("invalid Mici request")
 	}
-	if (request.Action == "status" && (request.Enabled != nil || request.DeviceID != "")) ||
+	if (request.Action == "status" && (request.Enabled != nil || request.DeviceID != "" || request.Target != "")) ||
 		(request.Action == "set_enabled" && (request.Enabled == nil || request.DeviceID != "")) ||
 		(request.Action == "revoke_device" && request.DeviceID == "") ||
 		(request.Action != "revoke_device" && request.Action != "set_device_label" && request.Action != "set_device_scope" && request.DeviceID != "") ||
 		(request.Action == "set_device_label" && (len(request.Label) > 24 || request.Scope != "" || request.ExpectedScope != "" || request.ExpectedRevision != nil)) ||
 		(request.Action == "set_device_scope" && (request.Label != "" || (request.Scope != "ui" && request.Scope != "road") || (request.ExpectedScope != "ui" && request.ExpectedScope != "road") || request.ExpectedRevision == nil)) ||
 		(request.Action != "set_device_label" && request.Action != "set_device_scope" && (request.Label != "" || request.Scope != "" || request.ExpectedScope != "" || request.ExpectedRevision != nil)) ||
-		((request.Action == "issue_pairing" || request.Action == "revoke_pairing") && request.Enabled != nil) {
+		(request.Action == "issue_pairing" && (request.Enabled != nil || !webrtcmirror.ValidPairingTarget(request.Target))) ||
+		(request.Action == "revoke_pairing" && (request.Enabled != nil || request.Target != "")) ||
+		(request.Action != "issue_pairing" && request.Action != "revoke_pairing" && request.Target != "") {
 		return miciRequest{}, errors.New("invalid Mici request fields")
 	}
 	var extra any

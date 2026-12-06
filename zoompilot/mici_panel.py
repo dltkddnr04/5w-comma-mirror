@@ -24,7 +24,8 @@ class CommaMirrorLayout(NavScroller):
     self._network: BigButton | None = None
     self._viewers: BigButton | None = None
     self._performance: BigButton | None = None
-    self._pairing: BigButton | None = None
+    self._pairing_gen5w: BigButton | None = None
+    self._pairing_browser: BigButton | None = None
     self._devices: BigButton | None = None
     self._device_label: BigButton | None = None
     self._permission: BigButton | None = None
@@ -36,8 +37,10 @@ class CommaMirrorLayout(NavScroller):
     self._network = BigButton("network", "--")
     self._viewers = BigButton("viewers", "--")
     self._performance = BigButton("performance", "--")
-    self._pairing = BigButton("pairing PIN", "Generate one-time PIN")
-    self._pairing.set_click_callback(self._request_pairing)
+    self._pairing_gen5w = BigButton("Gen5W enrollment PIN", "Generate one-time PIN")
+    self._pairing_gen5w.set_click_callback(lambda: self._request_pairing("gen5w"))
+    self._pairing_browser = BigButton("Browser enrollment PIN", "Generate one-time PIN")
+    self._pairing_browser.set_click_callback(lambda: self._request_pairing("browser"))
     self._devices = BigButton("registered viewers", "0")
     self._devices.set_click_callback(self._select_device)
     self._device_label = BigButton("viewer name", "Select a viewer")
@@ -48,7 +51,8 @@ class CommaMirrorLayout(NavScroller):
     self._revoke.set_click_callback(self._revoke_selected)
     self._revoke.set_enabled(False)
     self._scroller.add_widgets([self._enabled, self._connection, self._network,
-                                self._viewers, self._performance, self._pairing,
+                                self._viewers, self._performance, self._pairing_gen5w,
+                                self._pairing_browser,
                                 self._devices, self._device_label, self._permission, self._revoke])
 
   def _open_client(self):
@@ -70,12 +74,13 @@ class CommaMirrorLayout(NavScroller):
     # The button never mutates its displayed state; only a later Sender response does.
     self._client.set_enabled(target)
 
-  def _request_pairing(self):
+  def _request_pairing(self, target):
     if self._client is not None and not self._client.busy:
-      if self._client.pair_code is not None or (self._client.state and self._client.state.get("pairing_active")):
+      state = self._client.state or {}
+      if (self._client.pair_code is not None or state.get("pairing_active")) and state.get("pairing_target") == target:
         self._client.revoke_pairing()
       else:
-        self._client.issue_pairing()
+        self._client.issue_pairing(target)
 
   def _select_device(self):
     state = self._client.state if self._client is not None else None
@@ -176,6 +181,10 @@ class CommaMirrorLayout(NavScroller):
       self._revoke.set_enabled(False)
       self._device_label.set_enabled(False)
       self._permission.set_enabled(False)
+      self._pairing_gen5w.set_value("Sender unavailable")
+      self._pairing_browser.set_value("Sender unavailable")
+      self._pairing_gen5w.set_enabled(False)
+      self._pairing_browser.set_enabled(False)
       return
 
     applied = state.get("enabled")
@@ -206,7 +215,8 @@ class CommaMirrorLayout(NavScroller):
       self._selected_device = identifiers[0] if identifiers else None
     self._devices.set_value("{} registered; tap to select".format(len(devices)))
     selected = self._selected_record()
-    self._device_label.set_value(selected["label"] if selected else "No registered viewer")
+    self._device_label.set_value("{} · {}".format(selected["client_type"], selected["label"])
+                                 if selected else "No registered viewer")
     scope = selected["scope"] if selected else None
     self._permission.set_value("UI only; viewing" if scope == "ui" else
                                "UI + Wide/Narrow; read-only" if scope == "road" else
@@ -217,12 +227,18 @@ class CommaMirrorLayout(NavScroller):
     self._revoke.set_value("Revoke {}".format(selected["label"])
                            if selected else "No registered viewers")
     self._revoke.set_enabled(editable)
-    if self._client.pair_code:
-      self._pairing.set_value("{}   {}s".format(self._client.pair_code,
-                                                self._client.pair_expires_seconds))
-    else:
-      self._pairing.set_value("Cancel active PIN" if state.get("pairing_active")
-                              else "Generate one-time PIN")
+    active_target = state.get("pairing_target", "")
+    active_code = self._client.pair_code
+    for target, button, label in (("gen5w", self._pairing_gen5w, "Gen5W"),
+                                  ("browser", self._pairing_browser, "Browser")):
+      if active_target == target and active_code:
+        button.set_value("{}   {}s · tap to cancel".format(active_code,
+                                                            self._client.pair_expires_seconds))
+      elif active_target:
+        button.set_value("Replace with {} PIN".format(label))
+      else:
+        button.set_value("Generate one-time PIN")
+      button.set_enabled(not self._client.busy)
 
   def show_event(self):
     super().show_event()

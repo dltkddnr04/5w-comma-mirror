@@ -25,8 +25,9 @@ coexistence, and display remain target-hardware acceptance items.
 
 The same exact-hash transaction adds one Comma Mirror tile to the pinned MICI
 Settings menu. Its optional native panel reads applied sender state, issues or
-revokes short-lived one-time pairing PINs, and selects or revokes enrolled
-viewers through a same-user private Unix socket. The server stores only
+issues short-lived one-time PINs separately for Gen5W or browser enrollment,
+and selects or revokes enrolled viewers through a same-user private Unix
+socket. The server stores only
 per-device credential hashes and closes that viewer's sessions on revoke. A
 missing panel import does not prevent stock Settings from loading. PINs are
 shown only in the local MICI panel; credentials and private keys are never

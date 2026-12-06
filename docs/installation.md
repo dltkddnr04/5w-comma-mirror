@@ -31,16 +31,19 @@ supported because the target's persistent system-unit path is read-only and
 the project does not install or modify a stock boot hook. This is also
 consistent with the pinned ZoomPilot boot flow: `launch_chffrplus.sh` performs
 AGNOS initialization and directly starts `openpilot/system/manager/manager.py`;
-`process_config.py` owns a fixed internal process list and exposes no external
+`process_config.py` owns the managed process list and passes it through
+ZoomPilot's `extend_procs`, whose pinned implementation adds only fixed
+ZoomPilot-owned processes. Neither file exposes a supported external
 third-party service registration hook. Patching either stock path would be an
 unsupported change to ZoomPilot. Systemd's documented system-unit search path
-includes `/etc`, `/run`, and `/usr` unit directories, not `/data`; the observed
-target has `/etc` on read-only ext4 and `/run` is volatile. The product
+includes `/etc`, `/run`, and `/usr` unit directories, not `/data`; the
+owner-reported target has `/etc` on read-only ext4 and `/run` is volatile. The product
 therefore keeps reviewed manual `plan-restore` / `restore` recovery and does
 not invent a persistent launcher or boot hook.
 
 Evidence: [pinned ZoomPilot launcher](https://github.com/zoompilot/zoompilot/blob/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0/launch_chffrplus.sh),
 [pinned manager process registry](https://github.com/zoompilot/zoompilot/blob/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0/openpilot/system/manager/process_config.py),
+[pinned ZoomPilot process-list extension](https://github.com/zoompilot/zoompilot/blob/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0/openpilot/sunnypilot/system/manager/processes.py),
 and the [systemd unit search path](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#System%20Unit%20Search%20Path).
 
 The capture hook targets only the exact pinned ZoomPilot renderer and emits
@@ -77,8 +80,9 @@ still require a parked Gen5W check.
    that app in NEMESIS first; the WebRTC app does not migrate its runtime or
    settings. Then install the NEMESIS USB package through the existing Manager.
 3. Import the local `viewer-enrollment.json` certificate/address in viewer
-   settings, review it, then enter the current eight-digit PIN from the comma
-   MICI panel. Pairing creates an independent revocable viewer credential;
+   settings, review it, then enter the current eight-digit PIN issued by the
+   comma MICI panel's **Gen5W enrollment** control. Do not use a Browser PIN.
+   Pairing creates an independent revocable Gen5W credential;
    discovery only suggests an address and does not enroll trust or access.
 4. Confirm actual video, aspect fit, stale-frame clearing, and OEM warning /
    rear-camera priority while parked.

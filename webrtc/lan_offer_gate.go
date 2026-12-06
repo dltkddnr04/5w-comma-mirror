@@ -92,14 +92,16 @@ func (g *LANOfferGate) authenticate(value string) (string, bool) {
 }
 
 type pairRequest struct {
-	Schema int    `json:"schema"`
-	PIN    string `json:"pin"`
+	Schema     int    `json:"schema"`
+	PIN        string `json:"pin"`
+	ClientType string `json:"client_type"`
 }
 
 type pairResponse struct {
 	Schema     int    `json:"schema"`
 	DeviceID   string `json:"device_id"`
 	Credential string `json:"credential"`
+	ClientType string `json:"client_type"`
 }
 
 func (g *LANOfferGate) handlePair(w http.ResponseWriter, r *http.Request) {
@@ -136,7 +138,8 @@ func (g *LANOfferGate) handlePair(w http.ResponseWriter, r *http.Request) {
 	var request pairRequest
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
-	if decoder.Decode(&request) != nil || decoder.Decode(new(any)) != io.EOF || request.Schema != 1 || !validPIN(request.PIN) {
+	if decoder.Decode(&request) != nil || decoder.Decode(new(any)) != io.EOF || request.Schema != 1 ||
+		!validPIN(request.PIN) || !validPairingTarget(request.ClientType) {
 		http.Error(w, "pairing rejected", http.StatusUnauthorized)
 		return
 	}
@@ -145,7 +148,7 @@ func (g *LANOfferGate) handlePair(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "pairing rejected", http.StatusForbidden)
 		return
 	}
-	device, credential, err := g.pairing.Pair(request.PIN, peer.Addr(), g.devices)
+	device, credential, err := g.pairing.Pair(request.PIN, peer.Addr(), g.devices, request.ClientType)
 	if err != nil {
 		http.Error(w, "pairing rejected", http.StatusUnauthorized)
 		return
@@ -153,7 +156,7 @@ func (g *LANOfferGate) handlePair(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(pairResponse{Schema: 1, DeviceID: device.ID, Credential: credential})
+	_ = json.NewEncoder(w).Encode(pairResponse{Schema: 1, DeviceID: device.ID, Credential: credential, ClientType: device.ClientType})
 }
 
 func (g *LANOfferGate) isRevoked() bool {
