@@ -146,7 +146,10 @@ class WebRTCSenderBundleTests(unittest.TestCase):
             collector_path = bundle / "scripts/collect_webrtc_target_evidence.py"
             spec = importlib.util.spec_from_file_location("bundled_target_collector", collector_path)
             bundled_collector = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(bundled_collector)
+            # Import the packaged file without modifying the manifest-verified tree.
+            with patch.object(sys, "dont_write_bytecode", True):
+                spec.loader.exec_module(bundled_collector)
+            self.assertEqual(verifier.verify(bundle, manifest_sha)["source_sha"], source_sha)
             stage_root = bundle / "payload" / stager.NAME
             imports = subprocess.run(
                 [sys.executable, "-I", "-B", "-c",
