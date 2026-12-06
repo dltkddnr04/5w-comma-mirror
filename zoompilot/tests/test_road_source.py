@@ -58,7 +58,9 @@ class FakeClient:
         self.stream = stream
         self.conflate = conflate
         self.connected = False
+        self.connect_count = 0
         self.closed = False
+        self.disconnect_on_next_recv = False
         self.frames = deque()
         self.frame_id = None
         self.timestamp_sof = None
@@ -66,12 +68,20 @@ class FakeClient:
         type(self).instances.append(self)
 
     def connect(self, blocking=True):
+        self.connect_count += 1
         self.connect_blocking = blocking
         self.connected = type(self).should_connect
         return self.connected
 
+    def is_connected(self):
+        return self.connected
+
     def recv(self, timeout_ms=100):
         self.recv_timeout_ms = timeout_ms
+        if self.disconnect_on_next_recv:
+            self.disconnect_on_next_recv = False
+            self.connected = False
+            return None
         if not self.frames:
             return None
         frame_id, sof, eof, buffer = self.frames.popleft()
@@ -514,6 +524,104 @@ class VisionIpcRoadSourceTests(unittest.TestCase):
         thread.join(2)
         self.assertFalse(thread.is_alive())
         self.assertEqual(wide_result[0].feed_id, "wide")
+
+    def test_wide_receive_failure_reconnects_only_wide_on_next_demand(self):
+        self.source.acquire("wide")
+        self.source.acquire("narrow")
+        wide, narrow = FakeClient.instances
+        wide_recv = wide.recv
+
+        def fail_receive(timeout_ms=0):
+            raise OSError("synthetic VisionIPC disconnect")
+
+        wide.recv = fail_receive
+        with self.assertRaisesRegex(RoadSourceUnavailable, "VisionIPC receive failed"):
+            self.source.read_frame("wide")
+
+        self.assertFalse(self.source._connections["wide"].connected)
+        self.assertTrue(self.source._connections["narrow"].connected)
+        self.assertEqual(self.source.last_error["wide"], "visionipc_receive_failed")
+
+        narrow.frames.append((1, 900_000_000, 950_000_000, FakeBuffer()))
+        self.assertEqual(self.source.read_frame("narrow").feed_id, "narrow")
+        self.assertEqual(self.source._connections["narrow"].references, 1)
+
+        self.source.release("wide")
+        wide.recv = wide_recv
+        wide.frames.append((2, 900_000_000, 950_000_000, FakeBuffer()))
+        self.source.acquire("wide")
+        self.assertEqual(wide.connect_count, 2)
+        self.assertEqual(self.source.read_frame("wide").sequence, 2)
+        self.assertEqual(self.source._connections["narrow"].references, 1)
+
+    def test_server_restart_none_result_reconnects_only_wide(self):
+        self.source.acquire("wide")
+        self.source.acquire("narrow")
+        wide, narrow = FakeClient.instances
+        wide.disconnect_on_next_recv = True
+
+        with self.assertRaisesRegex(RoadSourceUnavailable, "VisionIPC server restarted"):
+            self.source.read_frame("wide")
+
+        self.assertFalse(self.source._connections["wide"].connected)
+        self.assertTrue(self.source._connections["narrow"].connected)
+        self.assertEqual(self.source.last_error["wide"], "visionipc_server_restarted")
+
+        narrow.frames.append((1, 900_000_000, 950_000_000, FakeBuffer()))
+        self.assertEqual(self.source.read_frame("narrow").feed_id, "narrow")
+
+        self.source.release("wide")
+        wide.frames.append((2, 900_000_000, 950_000_000, FakeBuffer()))
+        self.source.acquire("wide")
+        self.assertEqual(wide.connect_count, 2)
+        self.assertEqual(self.source.read_frame("wide").sequence, 2)
+        self.assertEqual(self.source._connections["narrow"].references, 1)
+
+    def test_reconnecting_wide_does_not_hold_shared_source_lock(self):
+        self.source.acquire("wide")
+        self.source.acquire("narrow")
+        wide, narrow = FakeClient.instances
+        self.source.release("wide")
+        with self.source._lock:
+            self.source._connections["wide"].connected = False
+
+        connect_entered = threading.Event()
+        continue_connect = threading.Event()
+        original_connect = wide.connect
+        wide_acquired = []
+        narrow_read = []
+        narrow_done = threading.Event()
+
+        def slow_connect(blocking=False):
+            connect_entered.set()
+            continue_connect.wait(1)
+            return original_connect(blocking)
+
+        wide.connect = slow_connect
+        wide_thread = threading.Thread(target=lambda: wide_acquired.append(self.source.acquire("wide")))
+        wide_thread.start()
+        self.assertTrue(connect_entered.wait(1))
+
+        narrow.frames.append((1, 900_000_000, 950_000_000, FakeBuffer()))
+
+        def read_narrow():
+            narrow_read.append(self.source.read_frame("narrow"))
+            narrow_done.set()
+
+        narrow_thread = threading.Thread(target=read_narrow)
+        narrow_thread.start()
+        narrow_completed_during_reconnect = narrow_done.wait(0.2)
+        continue_connect.set()
+        wide_thread.join(1)
+        narrow_thread.join(1)
+
+        self.assertTrue(narrow_completed_during_reconnect,
+                        "slow Wide reconnect held the shared lock needed by Narrow")
+        self.assertFalse(wide_thread.is_alive())
+        self.assertFalse(narrow_thread.is_alive())
+        self.assertEqual(wide.connect_count, 2)
+        self.assertEqual(narrow_read[0].feed_id, "narrow")
+        self.assertEqual(self.source._connections["wide"].references, 1)
 
     def test_driver_or_ui_feed_is_not_a_road_source(self):
         for feed in ("ui", "driver", "unknown"):

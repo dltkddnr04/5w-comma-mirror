@@ -101,6 +101,7 @@ class _VisionClient(Protocol):
     def available_streams(name: str, block: bool = True) -> set[object]: ...
 
     def connect(self, blocking: bool = True) -> bool: ...
+    def is_connected(self) -> bool: ...
     def recv(self, timeout_ms: int = 100) -> _VisionBuf | None: ...
 
 
@@ -529,23 +530,42 @@ class VisionIpcRoadSource:
         with self._feed_locks[feed_id]:
             with self._lock:
                 connection = self._connections.get(feed_id)
-                if connection is not None:
-                    if connection.references == 0:
-                        connection.epoch = uuid.uuid4().hex
-                        connection.last_source_eof_ns = None
-                        if not connection.connected:
-                            try:
-                                connection.connected = bool(connection.client.connect(False))
-                            except Exception:
-                                connection.connected = False
-                            if not connection.connected:
-                                self._last_error[feed_id] = "camera_stream_connect_failed"
-                                raise RoadSourceUnavailable(
-                                    f"camerad {feed_id} road stream connect failed"
-                                )
+                reconnect = connection is not None and connection.references == 0 and not connection.connected
+                if connection is not None and connection.references == 0:
+                    connection.epoch = uuid.uuid4().hex
+                    connection.last_source_eof_ns = None
+
+            if connection is not None:
+                if reconnect:
+                    # connect() remaps only this feed's retained buffers. Keep
+                    # its feed lock, but never hold the shared source lock
+                    # while a VisionIPC reconnect is in progress.
+                    try:
+                        connected = bool(connection.client.connect(False))
+                    except Exception:
+                        connected = False
+                    with self._lock:
+                        if self._connections.get(feed_id) is not connection:
+                            raise RoadSourceUnavailable(
+                                f"camerad {feed_id} road connection changed during reconnect"
+                            )
+                        connection.connected = connected
+                        if connected:
+                            self._last_error.pop(feed_id, None)
+                        else:
+                            self._last_error[feed_id] = "camera_stream_connect_failed"
+                    if not connected:
+                        raise RoadSourceUnavailable(
+                            f"camerad {feed_id} road stream connect failed"
+                        )
+                with self._lock:
+                    if self._connections.get(feed_id) is not connection:
+                        raise RoadSourceUnavailable(
+                            f"camerad {feed_id} road connection changed during acquire"
+                        )
                     connection.references += 1
                     self._last_error.pop(feed_id, None)
-                    return
+                return
 
             client_factory = self._bindings()
             try:
@@ -619,8 +639,35 @@ class VisionIpcRoadSource:
                 # The pinned binding defaults to a 100ms poll. Explicitly use
                 # zero timeout so latest-frame reads never wait on this worker.
                 buffer = client.recv(timeout_ms=0)
-                if buffer is None:
-                    return None
+            except Exception as exc:
+                # A receive exception means this VisionIPC connection cannot
+                # be trusted to produce another frame. Mark only this feed
+                # disconnected and let the dispatcher retire its lease; the
+                # next demand acquisition reconnects the retained reader slot.
+                self._mark_disconnected(feed_id, connection, "visionipc_receive_failed")
+                raise RoadSourceUnavailable(
+                    f"camerad {feed_id} VisionIPC receive failed"
+                ) from exc
+            if buffer is None:
+                # Pinned recv() uses None both for an ordinary empty poll and
+                # for server restart (bad index/server_id). Its separate
+                # is_connected() API distinguishes those cases.
+                is_connected = getattr(client, "is_connected", None)
+                if callable(is_connected):
+                    try:
+                        connected = bool(is_connected())
+                    except Exception as exc:
+                        self._mark_disconnected(feed_id, connection, "visionipc_state_failed")
+                        raise RoadSourceUnavailable(
+                            f"camerad {feed_id} VisionIPC state check failed"
+                        ) from exc
+                    if not connected:
+                        self._mark_disconnected(feed_id, connection, "visionipc_server_restarted")
+                        raise RoadSourceUnavailable(
+                            f"camerad {feed_id} VisionIPC server restarted"
+                        )
+                return None
+            try:
                 received_ns = self._boottime_ns()
                 sequence = self._nonnegative_int(getattr(client, "frame_id", None), "frame_id")
                 timestamp_sof_ns = self._positive_int(
@@ -692,6 +739,12 @@ class VisionIpcRoadSource:
                 with self._lock:
                     self._last_error[feed_id] = "visionipc_receive_failed"
                 return None
+
+    def _mark_disconnected(self, feed_id: str, connection: _FeedConnection, reason: str) -> None:
+        with self._lock:
+            if self._connections.get(feed_id) is connection:
+                connection.connected = False
+                self._last_error[feed_id] = reason
 
     def _stream_id(self, feed_id: str) -> object:
         if feed_id not in ROAD_FEEDS:
