@@ -634,6 +634,13 @@ class FeedDispatcher:
                     "profile": profile.name,
                     "subscribers": self._profile_subscribers.get(key, 0),
                     "decision": decision,
+                    "admission_status": {
+                        "selected": "admitted",
+                        "capacity_exhausted": "capacity_deferred",
+                        "source_profile_unavailable": "source_profile_unavailable",
+                        "encoder_unavailable": "encoder_unavailable",
+                        "passive_h264": "admitted_without_encoder",
+                    }.get(decision, "unknown"),
                     "target_fps": profile.fps,
                     "fps_status": "target_not_measured",
                     "encoder_state": encoder_state,
@@ -1191,7 +1198,8 @@ def _run_generation(args, stop, enrollment, performance=None):
                 "encoder_processes": snapshot["encoder_processes"],
                 "profiles": [
                     {key: row[key] for key in (
-                        "feed", "profile", "decision", "target_fps", "fps_status", "encoder_state",
+                        "feed", "profile", "decision", "admission_status",
+                        "target_fps", "fps_status", "encoder_state",
                     )}
                     for row in snapshot["profiles"]
                 ],

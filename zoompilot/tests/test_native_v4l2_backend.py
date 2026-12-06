@@ -320,6 +320,12 @@ class NativeProtocolTests(TestCase):
             self.assertEqual(decisions["ui", "primary"], "capacity_exhausted")
             self.assertEqual(decisions["narrow", "primary"], "capacity_exhausted")
             self.assertEqual(decisions["narrow", "secondary"], "capacity_exhausted")
+            statuses = {(row["feed"], row["profile"]): row["admission_status"]
+                        for row in snapshot["profiles"]}
+            self.assertEqual(statuses["wide", "primary"], "admitted")
+            self.assertEqual(statuses["ui", "primary"], "capacity_deferred")
+            self.assertEqual(statuses["narrow", "primary"], "capacity_deferred")
+            self.assertEqual(statuses["narrow", "secondary"], "capacity_deferred")
             dispatcher.dispatch_once()
             self.assertEqual(len(Session.instances), 1)
             self.assertEqual(dispatcher.admission_snapshot()["encoder_processes"], 1)

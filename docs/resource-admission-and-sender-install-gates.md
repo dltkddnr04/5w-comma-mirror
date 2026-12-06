@@ -4,14 +4,19 @@
 
 The dispatcher combines per-client demand by canonical `(feed, profile)` key.
 Identical subscriptions therefore share one capture lease and one encoder
-session. The raw-source path admits at most three persistent encoder processes.
-It ranks all requested primary profiles before any secondary profile, then
-ranks secondaries by subscriber count and breaks ties in canonical
+session. The explicitly synthetic FFmpeg path admits at most three persistent
+encoder processes for host fixtures only. The production native V4L2 path
+admits one encoder session. This is the only session ceiling supported by the
+available target evidence; simultaneous UI/Wide/Narrow hardware encoding
+remains deferred until separately authorized measurements prove additional
+capacity. Admission ranks all requested primary profiles before any secondary
+profile, then ranks secondaries by subscriber count and breaks ties in canonical
 `ui, wide, narrow` order. This makes admission independent of demand row order
 and keeps a newly selected primary from losing a slot to a thumbnail.
 
 A profile rejected by the process budget is reported as
-`capacity_exhausted` in the dispatcher admission snapshot and system journal.
+`capacity_deferred` (with the underlying `capacity_exhausted` decision) in the
+dispatcher admission snapshot and system journal.
 It is excluded before source acquisition, so it has no capture/encode retry
 loop. A selected profile waiting for an older process to exit reports
 `waiting_for_reap`. A selected secondary which would consume a slot reserved
@@ -26,15 +31,22 @@ The authenticated LAN browser always requests Comma UI as its primary. Wide
 and Narrow are optional secondary previews and cannot be promoted in the
 web viewer. This does not change native Gen5W feed selection.
 
-Three unique profiles fit the configured process limit. With two clients whose
+Three unique profiles fit the synthetic host-test limit. With two clients whose
 primary feeds differ, their union can contain five `(feed, profile)` pairs.
-Both primaries are admitted; only one of the three secondary demands can fit.
+On synthetic fixtures, both primaries are admitted; only one of the three
+secondary demands can fit.
 The secondary with the most subscribers wins, then canonical feed order breaks
 a tie. Other thumbnails are unavailable until demand changes. Time-slicing is
 not used because it would violate the requested 5 FPS profile and repeatedly
-restart reference-dependent encoders. This policy bounds process count and
-prevents secondary demand from starving a primary; it does not prove that the
-target encoder can sustain three concurrent sessions or meet 20/5 FPS.
+restart reference-dependent encoders. On the production native path, only one
+requested profile can be admitted and the others are logged as
+`capacity_deferred`; the sender does not open extra V4L2 sessions, time-slice,
+or claim 20/5 FPS.
+
+Each native session has one-slot latest-frame input and output mailboxes. The
+dispatcher reads source adapters nonblocking/conflated and isolates a source or
+encoder fault to that feed. These per-feed queue bounds and failure paths do
+not establish simultaneous hardware throughput.
 
 Implementation and local tests:
 
