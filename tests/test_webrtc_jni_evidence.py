@@ -160,6 +160,18 @@ class JniEvidenceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "acceptance cases"):
                 release.check_receipts(root, beta_binding)
 
+    def test_hardware_provenance_checks_content_before_filename(self):
+        for data in (
+            b'{"kind":"performance-observation-check","status":"passed"}',
+            b'{"hardwareAcceptance":"not-assessed"}',
+            b'{"provenance":"synthetic"}\n{"event":"shown"}\n',
+            b'{"test_fixture":true}',
+        ):
+            with self.subTest(data=data), self.assertRaisesRegex(ValueError, "hardware acceptance"):
+                release.reject_nonhardware_receipt(data, ".txt")
+        release.reject_nonhardware_receipt(
+            b'{"provenance":"parked-operator-observed"}\n{"event":"shown"}\n', ".txt")
+
     def test_clean_install_profile_is_pinned_to_current_preview_artifact_identity(self):
         self.assertIs(release.cases_for_release(release.PREVIEW_VERSION,
                                                 release.PREVIEW_VERSION_CODE),

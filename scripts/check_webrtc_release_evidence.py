@@ -1,6 +1,7 @@
 """Fail-closed release evidence check for a future maintained WebRTC product."""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -82,6 +83,32 @@ def require_digest(value, length=64):
         raise ValueError("Expected a lowercase hexadecimal digest")
 
 
+def reject_nonhardware_receipt(data: bytes, suffix: str) -> None:
+    """Reject identifiable synthetic artifacts even when renamed as text."""
+    if b"COMMA_TEST_FIXTURE" in data:
+        raise ValueError("Synthetic test fixture cannot satisfy a hardware acceptance case")
+    if suffix != ".json" and not data.lstrip().startswith(b"{"):
+        return
+    try:
+        text = data.decode("utf-8")
+        try:
+            record = json.loads(text)
+        except json.JSONDecodeError:
+            if suffix == ".json":
+                raise
+            # .txt may contain the operator trace as JSONL. Its first non-empty
+            # line establishes the declared provenance, not the filename.
+            record = json.loads(next(line for line in text.splitlines() if line.strip()))
+    except (UnicodeError, json.JSONDecodeError, StopIteration) as error:
+        raise ValueError("Hardware JSON or JSONL receipt is invalid") from error
+    if isinstance(record, dict) and (
+            record.get("synthetic_fixture") is True or record.get("test_fixture") is True
+            or record.get("provenance") == "synthetic"
+            or record.get("kind") == "performance-observation-check"
+            or record.get("hardwareAcceptance") in ("not-assessed", "not-run")):
+        raise ValueError("Synthetic or offline assessor output cannot satisfy hardware acceptance")
+
+
 def check_receipts(root, binding):
     cases = cases_for_release(binding.get("version"), binding.get("version_code"))
     for name, expected in cases.items():
@@ -91,6 +118,9 @@ def check_receipts(root, binding):
         reviewer = document.get("reviewer")
         if not isinstance(reviewer, str) or not reviewer.strip():
             raise ValueError(f"No named reviewer in {name}")
+        is_hardware = name == GATE_FILES[2]
+        if is_hardware and (document.get("synthetic_fixture") is True or document.get("test_fixture") is True):
+            raise ValueError("Synthetic evidence is not hardware acceptance")
         results = document.get("results")
         if not isinstance(results, dict) or results.keys() != set(expected):
             raise ValueError(f"Missing or unexpected acceptance cases in {name}")
@@ -104,9 +134,17 @@ def check_receipts(root, binding):
                 raise ValueError(f"Receipt path outside the evidence directory: {case}")
             receipt = root / relative
             if (receipt.parent.is_symlink() or receipt.is_symlink() or not receipt.is_file()
-                    or not 0 < receipt.stat().st_size <= 16 * 1024 * 1024 or sha256(receipt) != digest):
+                    or not 0 < receipt.stat().st_size <= 16 * 1024 * 1024):
                 raise ValueError(f"Missing or altered receipt: {case}")
-        if name == GATE_FILES[2] and document.get("environment") != "parked-gen5w-and-comma-four":
+            if is_hardware:
+                with receipt.open("rb") as stream:
+                    data = stream.read(16 * 1024 * 1024 + 1)
+                if len(data) > 16 * 1024 * 1024 or hashlib.sha256(data).hexdigest() != digest:
+                    raise ValueError(f"Missing or altered receipt: {case}")
+                reject_nonhardware_receipt(data, receipt.suffix)
+            elif sha256(receipt) != digest:
+                raise ValueError(f"Missing or altered receipt: {case}")
+        if is_hardware and document.get("environment") != "parked-gen5w-and-comma-four":
             raise ValueError("Hardware gate requires parked Gen5W and comma four")
 
 

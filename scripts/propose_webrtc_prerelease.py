@@ -242,16 +242,7 @@ def reject_synthetic_hardware_evidence(root: Path) -> None:
         if receipt.parent.is_symlink() or receipt.is_symlink():
             raise ValueError("Hardware receipt path cannot traverse a symlink")
         data = _read_limited(receipt, 16 * 1024 * 1024, "hardware acceptance receipt")
-        if TEST_FIXTURE_SENTINEL in data:
-            raise ValueError("Synthetic test fixture cannot satisfy a hardware acceptance case")
-        if receipt.suffix == ".json":
-            try:
-                parsed = json.loads(data.decode("utf-8"))
-            except (UnicodeError, json.JSONDecodeError) as error:
-                raise ValueError("Hardware JSON receipt is invalid") from error
-            if isinstance(parsed, dict) and (parsed.get("synthetic_fixture") is True
-                                             or parsed.get("test_fixture") is True):
-                raise ValueError("Synthetic hardware evidence cannot satisfy the production proposal gate")
+        release_evidence.reject_nonhardware_receipt(data, receipt.suffix)
 
 
 def _safe_extract_tar(data: bytes, destination: Path, *, expected_root: str | None,
