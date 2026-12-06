@@ -42,9 +42,13 @@ The `webrtc-jni-validation` workflow exposes these modes as an optional manual
 one disposable API 19 x86 emulator lifecycle and uses the same-run x86 receiver
 library. This job does not gate product-candidate artifacts. It requires the
 API 19 x86 system image and an accessible `/dev/kvm`; `emulator -accel-check`
-must pass. If either condition fails, the optional job fails with the emulator
-log and never counts as a smoke pass. ARMv7 is built and audited separately;
-it is not runtime-tested by this x86 smoke.
+must pass. If the KVM device node is absent, the job fails without trying to
+create it. If it exists but the hosted runner lacks access, this disposable
+manual job applies GitHub's documented KVM-group setup with group-only mode
+`0660`, then runs the emulator under that group. It does not grant world access
+or change any user's local machine. If access or `-accel-check` still fails, the
+job fails with device details and never counts as a smoke pass. ARMv7 is built
+and audited separately; it is not runtime-tested by this x86 smoke.
 
 To run the additional, isolated opt-in simultaneous-thumbnail acceptance on a
 disposable API 19 x86 emulator, pass `--simultaneous-thumbnails` to

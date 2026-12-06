@@ -416,8 +416,32 @@ jobs:
             echo 'API19_X86_SMOKE_BLOCKED: android-19;default;x86 system image is not installed' >&2
             exit 2
           fi
-          if [[ ! -c /dev/kvm || ! -r /dev/kvm || ! -w /dev/kvm ]]; then
-            echo 'API19_X86_SMOKE_BLOCKED: ubuntu-24.04 runner has no accessible /dev/kvm' >&2
+          if [[ ! -c /dev/kvm ]]; then
+            echo 'API19_X86_SMOKE_BLOCKED: /dev/kvm device is absent; the job will not create it' >&2
+            exit 2
+          fi
+          if ! getent group kvm >/dev/null; then
+            echo 'API19_X86_SMOKE_BLOCKED: KVM device exists but the kvm group is unavailable' >&2
+            stat -c '/dev/kvm owner=%U group=%G mode=%a type=%F' /dev/kvm >&2
+            exit 2
+          fi
+          echo "Existing KVM device: $(stat -c 'owner=%U group=%G mode=%a' /dev/kvm)"
+          if ! id -nG "$(id -un)" | tr ' ' '\n' | grep -Fxq kvm; then
+            sudo usermod -aG kvm "$(id -un)"
+          fi
+          # GitHub's Android-virtualization guidance uses the kvm group. Limit
+          # access to that group (0660) on this disposable, manual-only runner.
+          # Deliberately omit static_node: a missing KVM device must fail closed.
+          printf '%s\n' 'KERNEL=="kvm", GROUP="kvm", MODE="0660"' |
+            sudo tee /etc/udev/rules.d/99-z-comma-api19-kvm.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --settle --name-match=kvm
+          command -v sg >/dev/null
+          sg kvm -c 'bash -s' <<'API19_KVM_SMOKE'
+          set -euo pipefail
+          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            echo 'API19_X86_SMOKE_BLOCKED: /dev/kvm exists but the runner still lacks read/write access after kvm-group setup' >&2
+            stat -c '/dev/kvm owner=%U group=%G mode=%a type=%F' /dev/kvm >&2
             exit 2
           fi
           emulator -accel-check
@@ -461,6 +485,7 @@ jobs:
             --serial emulator-5554 --sdk "$ANDROID_SDK_ROOT" \
             --apk "$RUNNER_TEMP/comma-product-ui-smoke.apk" --legacy-qemu-eth0 \
             --simultaneous-thumbnails
+          API19_KVM_SMOKE
 
   product-candidate:
     name: API 19 ${{ matrix.abi }} unsigned product candidate
