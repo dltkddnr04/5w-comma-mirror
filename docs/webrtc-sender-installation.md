@@ -92,6 +92,10 @@ image. Boot enablement is always false. A newly installed hook is not applied
 to an already-running renderer process; the installer never restarts that
 process. If needed, use the supported parked UI lifecycle separately.
 
+The unit restarts a failed sender process after three seconds, with at most five
+starts per five-minute window. This is bounded runtime recovery within the
+current boot; it does not restore the volatile unit across a power cycle.
+
 If a phase fails, the flow stops/unregisters the exact project unit, restores
 the renderer hook only when this run installed it, and removes only the fresh
 project payload. It retains the private enrollment for operator recovery. If
@@ -535,6 +539,30 @@ modified. The existing `recover` action is only for interrupted payload
 placement. `plan-remove` and `remove` remove only the owned sender payload;
 they retain `private/` as a mode-0700 tombstone so configuration is not
 silently erased. There is intentionally no private-data purge operation.
+
+After reboot, `status` reports `recovery-required` and
+`recovery_action=plan-restore-service` when the installed tree and persistent
+approval marker remain intact but the `/run` unit is absent. Review and apply
+the restore action with the same evidence and bundle digests:
+
+```sh
+sudo ./install.sh plan-restore '<bundle-manifest SHA-256>' \
+  --target-evidence /path/to/reviewed-target-evidence.json \
+  --target-evidence-sha256 '<reviewed evidence file SHA-256>'
+
+sudo ./install.sh restore '<bundle-manifest SHA-256>' \
+  --target-evidence /path/to/reviewed-target-evidence.json \
+  --target-evidence-sha256 '<reviewed evidence file SHA-256>' \
+  --approve-plan-sha256 '<exact restore plan SHA-256>'
+```
+
+Restore rechecks the installed inventory, exact unit, approval marker, capture
+hook and private enrollment before registering or starting anything. It
+preserves the existing approval marker and TLS enrollment byte-for-byte if
+readiness fails, so the operator can review and retry after fixing the cause.
+This is a manual current-boot recovery command. Automatic boot restoration is
+not supported by this package: `/run` is volatile, `/etc` is read-only on the
+reported target, and this project does not install or alter a stock boot hook.
 
 All real CLI operations require Linux ARM64, a real `/data` directory with safe
 ownership/mode, matching target evidence, a non-symlink bundle, and an

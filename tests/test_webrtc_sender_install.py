@@ -18,6 +18,13 @@ def _canonical(value):
     return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
 
 
+def _synthetic_device_registry():
+    # Canonical schema accepted by the Go registry; no real viewer credential.
+    return (b'{"schema":1,"devices":[{"id":"AAAAAAAAAAAAAAAAAAAAAA",'
+            b'"sha256":"' + b"0" * 64 +
+            b'","created_at":1,"label":"Test Viewer","scope":"ui"}]}\n')
+
+
 def _sha(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -349,6 +356,149 @@ class WebRTCSenderInstallTest(unittest.TestCase):
         app.deactivate_service(self.evidence, self.evidence_sha, recover_sha, recovery=True)
         self.assertFalse(self.boundary.registered)
         self.assertEqual(self.boundary.mutations, 4)
+
+    def test_approved_service_restores_after_reboot_without_replacing_private_state(self):
+        app = self._installed_with_private_lan()
+        private = self.data / stager.NAME / "private"
+        registry = private / "mici.devices"
+        registry.write_bytes(_synthetic_device_registry())
+        registry.chmod(0o600)
+        _, activation_sha = app.plan_activate(self.evidence, self.evidence_sha)
+        self.assertEqual(app.activate_service(self.evidence, self.evidence_sha, activation_sha),
+                         "active-manual-only")
+        root = self.data / stager.NAME
+        retained = {name: (private / name).read_bytes() for name in
+                    ("approved", "lan.json", "cert.pem", "key.pem", "mici.devices")}
+        retained_meta = {name: ((private / name).stat().st_mode & 0o777,
+                                (private / name).stat().st_uid,
+                                (private / name).stat().st_gid) for name in retained}
+
+        # systemd units are registered in volatile /run; a reboot drops the
+        # registration while the approved marker and enrollment under /data
+        # remain. Model only that boundary, without invoking a service manager.
+        self.boundary.active = False
+        self.boundary.registered = False
+        self.boundary.unit_bytes = None
+        status = app.service_status(self.evidence, self.evidence_sha)
+        self.assertEqual(status["service"], "recovery-required")
+        self.assertEqual(status["recovery_action"], "plan-restore-service")
+        self.assertFalse(status["boot_enabled"])
+
+        plan, restore_sha = app.plan_restore_service(self.evidence, self.evidence_sha)
+        self.assertEqual(plan["operation"], "restore")
+        self.assertFalse(plan["boot_enable"])
+        before_mutations = self.boundary.mutations
+        with self.assertRaisesRegex(install.InstallError, "restore plan"):
+            app.restore_service(self.evidence, self.evidence_sha, "0" * 64)
+        self.assertEqual(self.boundary.mutations, before_mutations)
+        self.assertFalse(self.boundary.registered)
+
+        self.assertEqual(app.restore_service(self.evidence, self.evidence_sha, restore_sha),
+                         "restored-current-boot-only")
+        self.assertTrue(self.boundary.registered)
+        self.assertTrue(self.boundary.active)
+        self.assertFalse(self.boundary.boot_enabled)
+        self.assertEqual(app.service_status(self.evidence, self.evidence_sha)["service"], "active")
+        for name, data in retained.items():
+            path = private / name
+            self.assertEqual(path.read_bytes(), data)
+            info = path.stat()
+            self.assertEqual((info.st_mode & 0o777, info.st_uid, info.st_gid), retained_meta[name])
+
+    def test_restore_repairs_exact_partial_unit_and_preserves_approval_for_retry(self):
+        app = self._installed_with_private_lan()
+        _, activation_sha = app.plan_activate(self.evidence, self.evidence_sha)
+        app.activate_service(self.evidence, self.evidence_sha, activation_sha)
+        root = self.data / stager.NAME
+        private = root / "private"
+        marker_before = (private / "approved").read_bytes()
+        config_before = (private / "lan.json").read_bytes()
+
+        # Simulate power loss after unit registration but before it remains
+        # active. Exact bytes are inspected before the recovery removes it.
+        self.boundary.active = False
+        plan, restore_sha = app.plan_restore_service(self.evidence, self.evidence_sha)
+        self.assertEqual(plan["operation"], "restore")
+        self.assertEqual(app.service_status(self.evidence, self.evidence_sha)["recovery_action"],
+                         "plan-restore-service")
+        self.assertEqual(app.restore_service(self.evidence, self.evidence_sha, restore_sha),
+                         "restored-current-boot-only")
+        self.assertTrue(self.boundary.active)
+        self.assertEqual((private / "approved").read_bytes(), marker_before)
+        self.assertEqual((private / "lan.json").read_bytes(), config_before)
+
+    def test_restore_readiness_failure_keeps_approval_and_credentials_retryable(self):
+        app = self._installed_with_private_lan()
+        _, activation_sha = app.plan_activate(self.evidence, self.evidence_sha)
+        app.activate_service(self.evidence, self.evidence_sha, activation_sha)
+        root = self.data / stager.NAME
+        private = root / "private"
+        marker_before = (private / "approved").read_bytes()
+        registry = private / "mici.devices"
+        registry.write_bytes(_synthetic_device_registry())
+        registry.chmod(0o600)
+        private_before = {name: (private / name).read_bytes() for name in
+                          ("lan.json", "cert.pem", "key.pem", "mici.devices")}
+        self.boundary.active = False
+        self.boundary.registered = False
+        self.boundary.unit_bytes = None
+
+        self.boundary.fail_at = "readiness"
+        plan, restore_sha = app.plan_restore_service(self.evidence, self.evidence_sha)
+        with self.assertRaisesRegex(install.InstallError, "readiness timeout"):
+            app.restore_service(self.evidence, self.evidence_sha, restore_sha)
+        self.assertFalse(self.boundary.registered)
+        self.assertFalse(self.boundary.active)
+        self.assertEqual((private / "approved").read_bytes(), marker_before)
+        self.assertEqual({name: (private / name).read_bytes() for name in private_before}, private_before)
+        self.assertEqual(app.service_status(self.evidence, self.evidence_sha)["service"],
+                         "recovery-required")
+
+        self.boundary.fail_at = None
+        # A second exact reviewed attempt can use the same enrollment and marker.
+        plan, restore_sha = app.plan_restore_service(self.evidence, self.evidence_sha)
+        self.assertEqual(app.restore_service(self.evidence, self.evidence_sha, restore_sha),
+                         "restored-current-boot-only")
+        self.assertTrue(self.boundary.active)
+        self.assertEqual((private / "approved").read_bytes(), marker_before)
+
+    def test_restore_fails_closed_on_corrupt_marker_or_foreign_unit(self):
+        app = self._installed_with_private_lan()
+        _, activation_sha = app.plan_activate(self.evidence, self.evidence_sha)
+        app.activate_service(self.evidence, self.evidence_sha, activation_sha)
+        private = self.data / stager.NAME / "private"
+        marker = private / "approved"
+        marker_before = marker.read_bytes()
+        marker.write_bytes(marker_before.replace(b'"boot_enable":false', b'"boot_enable":true'))
+        self.boundary.active = False
+        self.boundary.registered = False
+        self.boundary.unit_bytes = None
+        with self.assertRaisesRegex(install.InstallError, "does not match"):
+            app.plan_restore_service(self.evidence, self.evidence_sha)
+        self.assertFalse(self.boundary.registered)
+
+        # Re-establish valid state and prove an unrecognized registered unit
+        # cannot be stopped/replaced by the restore operation.
+        marker.write_bytes(marker_before)
+        self.boundary.active = False
+        self.boundary.registered = True
+        self.boundary.unit_bytes = b"foreign unit"
+        events = list(self.boundary.events)
+        with self.assertRaisesRegex(install.InstallError, "differs from the exact"):
+            app.plan_restore_service(self.evidence, self.evidence_sha)
+        self.assertEqual(self.boundary.events, events)
+        self.assertTrue(self.boundary.registered)
+        self.assertEqual(self.boundary.unit_bytes, b"foreign unit")
+
+    def test_unit_uses_bounded_runtime_restart_without_boot_enablement(self):
+        unit = stager.UNIT
+        self.assertIn("Restart=on-failure", unit)
+        self.assertIn("RestartSec=3s", unit)
+        self.assertIn("StartLimitIntervalSec=300s", unit)
+        self.assertIn("StartLimitBurst=5", unit)
+        self.assertIn("RequiresMountsFor=/data", unit)
+        self.assertNotIn("WantedBy=", unit)
+        self.assertNotIn("systemctl enable", unit)
 
     def test_activation_rejects_missing_config_marker_conflict_and_target_encoder_capacity(self):
         app = self._app()

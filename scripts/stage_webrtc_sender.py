@@ -34,8 +34,11 @@ SOURCES = (
 UNIT = f"""[Unit]
 Description=Comma Mirror opt-in WebRTC sender
 After=network-online.target
+RequiresMountsFor=/data
 ConditionPathExists={DEVICE_PATH}/private/approved
 ConditionPathExists={DEVICE_PATH}/private/lan.json
+StartLimitIntervalSec=300s
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -44,7 +47,8 @@ WorkingDirectory={DEVICE_PATH}
 UMask=0077
 Environment=PYTHONDONTWRITEBYTECODE=1
 NoNewPrivileges=true
-Restart=no
+Restart=on-failure
+RestartSec=3s
 TimeoutStopSec=15s
 ExecStart=/usr/local/venv/bin/python -m zoompilot.feed_dispatcher --go-binary {DEVICE_PATH}/bin/mirror-integration --go-workdir {DEVICE_PATH} --ui-socket {DEVICE_PATH}/private/ui.sock --mici-socket {DEVICE_PATH}/private/mici.sock --lan-config {DEVICE_PATH}/private/lan.json --approval-marker {DEVICE_PATH}/private/approved --encoder-backend native-v4l2 --encoder-binary {DEVICE_PATH}/{ENCODER_PATH}
 """

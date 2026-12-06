@@ -17,12 +17,14 @@ usage:
   ./install.sh install <bundle-manifest-sha256> --target-evidence FILE --target-evidence-sha256 SHA --version-code N --approve-plan-sha256 SHA
   ./install.sh status <bundle-manifest-sha256> --target-evidence FILE --target-evidence-sha256 SHA
   ./install.sh hook-status|hook-plan-install|hook-install|hook-plan-remove|hook-remove <bundle-manifest-sha256> [target evidence options]
-  ./install.sh plan-start|start|plan-stop|stop|plan-uninstall|uninstall|recover <bundle-manifest-sha256> [target evidence options]
+  ./install.sh plan-start|start|plan-restore|restore|plan-stop|stop|plan-uninstall|uninstall|recover <bundle-manifest-sha256> [target evidence options]
   sudo ./install.sh plan-parked-run <bundle-manifest-sha256> --target-evidence FILE --target-evidence-sha256 SHA --version-code N --interface IFACE --bind IPV4 --scope CIDR [--enrollment-dir DIR]
   sudo ./install.sh parked-run <bundle-manifest-sha256> --target-evidence FILE --target-evidence-sha256 SHA --version-code N --interface IFACE --bind IPV4 --scope CIDR [--enrollment-dir DIR] --approve-plan-sha256 SHA
 
 Install only places the sender inactive. Start is a separate, manually
-approved action and never enables boot startup. The parked plan creates first-use
+approved action and never enables boot startup. After reboot, `plan-restore`
+and `restore` can re-register a still-approved sender unit for the current boot
+without replacing enrollment or the approval marker. The parked plan creates first-use
 TLS enrollment only when its private directory is absent; existing enrollment
 is never rotated. This script never calls sudo.
 EOF
@@ -97,6 +99,10 @@ case "$COMMAND" in
     exec python3 -E -s -B -m scripts.install_webrtc_sender plan-activate "$@" ;;
   start)
     exec python3 -E -s -B -m scripts.install_webrtc_sender activate "$@" ;;
+  plan-restore)
+    exec python3 -E -s -B -m scripts.install_webrtc_sender plan-restore-service "$@" ;;
+  restore)
+    exec python3 -E -s -B -m scripts.install_webrtc_sender restore-service "$@" ;;
   plan-stop)
     exec python3 -E -s -B -m scripts.install_webrtc_sender plan-deactivate "$@" ;;
   stop)

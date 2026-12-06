@@ -57,6 +57,7 @@ APPROVAL_MARKER = "approved"
 LAN_CONFIG = "lan.json"
 SERVICE_UNIT_MODE = 0o644
 MAX_LAN_CONFIG_BYTES = 16 * 1024
+MAX_MARKER_BYTES = 4096
 MIN_TARGET_ENCODER_SESSIONS = 1
 
 
@@ -1609,6 +1610,37 @@ class SenderInstaller:
                                   stager.UNIT.encode("utf-8"), service_state)
         return plan, _sha(_canonical(plan))
 
+    def plan_restore_service(self, evidence: dict,
+                             expected_evidence_sha256: str) -> tuple[dict, str]:
+        """Plan recovery of a previously approved volatile unit.
+
+        A unit under /run disappears on reboot. The persistent approval marker
+        is the authorization to reconstruct that exact unit for the current
+        boot; it is never recreated from an unapproved or partial state.
+        """
+        validate_target_evidence(evidence, allow_synthetic=self.allow_synthetic)
+        evidence_sha = _sha(_canonical(evidence))
+        if evidence_sha != expected_evidence_sha256:
+            raise InstallError("target-evidence digest mismatch")
+        _, current_sha, _ = self._activation_prerequisites(evidence, require_no_marker=False)
+        marker = self._read_marker_or_none(evidence, evidence_sha)
+        if marker is None:
+            raise InstallError("a valid prior sender approval is required to restore the service")
+        service_state = self.service_boundary.inspect(stager.UNIT.encode("utf-8"))
+        if service_state["boot_enabled"]:
+            raise InstallError("unexpected boot-enabled sender state; refusing restoration")
+        operation = "restore" if not service_state["active"] else "already-active"
+        plan = self._service_plan(operation, current_sha, evidence_sha,
+                                  stager.UNIT.encode("utf-8"), service_state)
+        plan["activation_plan_sha256"] = marker["activation_plan_sha256"]
+        marker_data, marker_info = self.fs.read_file(
+            f"{DEST}/{PRIVATE}/{APPROVAL_MARKER}", MAX_MARKER_BYTES)
+        if ((marker_info.st_uid, marker_info.st_gid) !=
+                (evidence["service_uid"], evidence["service_gid"])):
+            raise InstallError("operator admission marker ownership changed")
+        plan["approval_marker_sha256"] = _sha(marker_data)
+        return plan, _sha(_canonical(plan))
+
     def _read_marker_or_none(self, evidence: dict, evidence_sha: str) -> dict | None:
         info = self.fs.stat(f"{DEST}/{PRIVATE}/{APPROVAL_MARKER}")
         if info is None:
@@ -1677,6 +1709,35 @@ class SenderInstaller:
                 raise InstallError("service activation failed and project-only rollback completed") from exc
             return "active-manual-only"
 
+    def restore_service(self, evidence: dict, expected_evidence_sha256: str,
+                        approved_plan_sha256: str) -> str:
+        """Re-register an already-approved unit after volatile /run loss.
+
+        This is an explicit recovery operation, not a boot hook. It preserves
+        the existing approval marker and private TLS enrollment on both success
+        and failure so the operator can safely retry the same recovery.
+        """
+        with self.fs.transaction_lock():
+            plan, plan_sha = self.plan_restore_service(evidence, expected_evidence_sha256)
+            if approved_plan_sha256 != plan_sha:
+                raise InstallError("approval digest does not match the current service restore plan")
+            if plan["operation"] == "already-active":
+                return "already-active-no-op"
+            marker_data, _ = self.fs.read_file(
+                f"{DEST}/{PRIVATE}/{APPROVAL_MARKER}", MAX_MARKER_BYTES)
+            if _sha(marker_data) != plan["approval_marker_sha256"]:
+                raise InstallError("operator approval changed after service restore review")
+            expected_unit = stager.UNIT.encode("utf-8")
+            state = self.service_boundary.inspect(expected_unit)
+            if state["registered"]:
+                # This only removes/reloads the exact project unit. The durable
+                # approval marker and enrollment are deliberately untouched.
+                self.service_boundary.recover(expected_unit)
+            state = self.service_boundary.activate(expected_unit)
+            if not state["registered"] or not state["active"] or state["boot_enabled"]:
+                raise InstallError("approved sender service did not restore as current-boot-only")
+            return "restored-current-boot-only"
+
     def deactivate_service(self, evidence: dict, expected_evidence_sha256: str,
                            approved_plan_sha256: str, *, recovery: bool = False) -> str:
         with self.fs.transaction_lock():
@@ -1698,18 +1759,26 @@ class SenderInstaller:
             return {"installed": False, "service": "absent", "boot_enabled": False}
         marker = self._read_marker_or_none(evidence, evidence_sha)
         state = self.service_boundary.inspect(stager.UNIT.encode("utf-8"))
+        recovery_action = None
         if state["registered"] and marker is None:
             service_state = "recovery-required"
-        elif marker is not None and not state["registered"]:
+            recovery_action = "plan-recover-service"
+        elif marker is not None and (not state["registered"] or not state["active"]):
             service_state = "recovery-required"
+            recovery_action = "plan-restore-service"
         elif state["active"]:
             service_state = "active"
+        elif state.get("state") == "failed":
+            service_state = "failed"
         else:
             service_state = "inactive"
-        return {"installed": True, "service": service_state,
+        result = {"installed": True, "service": service_state,
                 "registered": state["registered"], "active": state["active"],
                 "boot_enabled": state["boot_enabled"], "version_code": current["version_code"],
                 "manifest_sha256": current_sha}
+        if recovery_action is not None:
+            result["recovery_action"] = recovery_action
+        return result
 
 
 def _read_evidence_cli(path: Path, expected_digest: str) -> tuple[dict, str]:
@@ -1788,6 +1857,13 @@ def _cli(argv=None) -> int:
     deactivate.add_argument("--target-evidence", type=Path, required=True)
     deactivate.add_argument("--target-evidence-sha256", required=True)
     deactivate.add_argument("--approve-plan-sha256", required=True)
+    plan_restore_service = sub.add_parser("plan-restore-service", help="plan restoring an intact approved unit lost from volatile /run")
+    plan_restore_service.add_argument("--target-evidence", type=Path, required=True)
+    plan_restore_service.add_argument("--target-evidence-sha256", required=True)
+    restore_service = sub.add_parser("restore-service", help="restore the exact previously approved unit for this boot")
+    restore_service.add_argument("--target-evidence", type=Path, required=True)
+    restore_service.add_argument("--target-evidence-sha256", required=True)
+    restore_service.add_argument("--approve-plan-sha256", required=True)
     plan_recover_service = sub.add_parser("plan-recover-service", help="plan idempotent service interruption recovery")
     plan_recover_service.add_argument("--target-evidence", type=Path, required=True)
     plan_recover_service.add_argument("--target-evidence-sha256", required=True)
@@ -1798,7 +1874,7 @@ def _cli(argv=None) -> int:
     args = parser.parse_args(argv)
     if sys.platform != "linux":
         parser.error("real target operations are supported only on Linux AGNOS")
-    mutating = {"apply", "remove", "recover", "activate", "deactivate", "recover-service"}
+    mutating = {"apply", "remove", "recover", "activate", "restore-service", "deactivate", "recover-service"}
     if args.action in mutating and os.geteuid() != 0:
         parser.error("placement/service changes require root; this command does not use sudo")
     if Path("/data").is_symlink() or not Path("/data").is_dir():
@@ -1839,6 +1915,12 @@ def _cli(argv=None) -> int:
                 print(json.dumps({"plan": plan_value, "approval_sha256": plan_sha}, sort_keys=True))
             elif args.action == "activate":
                 result = installer.activate_service(evidence, evidence_sha, args.approve_plan_sha256)
+                print(json.dumps({"result": result, "boot_enabled": False}, sort_keys=True))
+            elif args.action == "plan-restore-service":
+                plan_value, plan_sha = installer.plan_restore_service(evidence, evidence_sha)
+                print(json.dumps({"plan": plan_value, "approval_sha256": plan_sha}, sort_keys=True))
+            elif args.action == "restore-service":
+                result = installer.restore_service(evidence, evidence_sha, args.approve_plan_sha256)
                 print(json.dumps({"result": result, "boot_enabled": False}, sort_keys=True))
             elif args.action == "status-service":
                 print(json.dumps(installer.service_status(evidence, evidence_sha), sort_keys=True))

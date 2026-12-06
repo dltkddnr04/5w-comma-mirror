@@ -27,11 +27,14 @@ only for synthetic test fixtures. Unavailable or incompatible formats fail
 closed. Network signaling is authenticated HTTPS with enrolled trust and a
 private interface/subnet allowlist. Development listeners remain loopback.
 
-Systemd registration is manual and current-boot only. The installer targets
-`/run/systemd/system`, verifies `/run` is a single tmpfs mount and the unit
-directory shares its filesystem, never remounts `/`, and does not write
-`/etc`. There is no boot-enable operation. A platform that does not satisfy
-the runtime-mount check is rejected.
+Systemd registration is manually approved and current-boot only. The sender
+restarts a failed process within a bounded systemd start budget. The installer
+targets `/run/systemd/system`, verifies `/run` is a single tmpfs mount and the
+unit directory shares its filesystem, never remounts `/`, and does not write
+`/etc`. An intact approved installation can be explicitly restored after a
+reboot while preserving its private enrollment. The package has no persistent
+boot hook, so automatic restoration after power loss remains unsupported. A
+platform that does not satisfy the runtime-mount check is rejected.
 
 ## Verification versus target behavior
 

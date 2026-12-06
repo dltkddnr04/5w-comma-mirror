@@ -48,7 +48,7 @@ class SenderStageTest(unittest.TestCase):
             self.assertIn("--lan-config", unit)
             self.assertIn("--mici-socket /data/5w-comma-mirror-webrtc/private/mici.sock", unit)
             self.assertIn("--approval-marker", unit)
-            self.assertIn("Restart=no", unit)
+            self.assertIn("Restart=on-failure", unit)
             self.assertIn("TimeoutStopSec=15s", unit)
             self.assertFalse(list((root / "private").iterdir()))
             self.assertFalse(any(token in unit for token in ("Bearer ", "token=", "password=")))

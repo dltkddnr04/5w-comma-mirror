@@ -12,7 +12,8 @@ reviewed source, then use the bundled `install.sh` flow documented in
 [WebRTC sender installation](webrtc-sender-installation.md). The ordinary
 placement path is inactive. The combined parked test action requires a
 separate exact plan approval, real target evidence, private TLS enrollment,
-and compatible runtime checks; it does not enable boot startup.
+and compatible runtime checks. A running unit uses systemd's bounded
+failure-restart policy; it does not enable boot startup.
 
 The installer writes its service unit only to `/run/systemd/system`. It never
 remounts `/` or writes `/etc`. Before registration it verifies that `/run` is
@@ -20,6 +21,14 @@ a single `tmpfs` mount and that the unit directory is on that same filesystem;
 otherwise it fails closed. Because `/run` is volatile, registration is for
 the current boot only. No real systemd activation, V4L2 stream, or physical
 sender installation is claimed by the local tests.
+
+After a reboot, the persistent approval marker and private TLS enrollment are
+preserved, but the volatile unit is absent. The supported recovery command
+`plan-restore` / `restore` revalidates their ownership and hashes, then
+re-registers the already-approved unit for the current boot. This is a
+reviewed manual recovery path; automatic restoration at boot is not currently
+supported because the target's persistent system-unit path is read-only and
+the project does not install or modify a stock boot hook.
 
 The capture hook targets only the exact pinned ZoomPilot renderer and emits
 owned RGBA data over a private Unix socket. UI process restart, actual
