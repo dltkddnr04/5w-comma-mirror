@@ -2,6 +2,7 @@
 from pathlib import Path
 import json
 import os
+from contextlib import ExitStack
 import socket
 import subprocess
 import sys
@@ -74,7 +75,12 @@ def publish(stage):
     issue_local_pin(stage)
     frames = {feed: fixture(color) for feed, color in
               (("ui", "red"), ("wide", "green"), ("narrow", "blue"))}
-    with socket.create_connection(("127.0.0.1", 8768), timeout=5) as sender:
+    with ExitStack() as stack:
+        lanes = {
+            (feed, profile): stack.enter_context(
+                socket.create_connection(("127.0.0.1", 8768), timeout=5))
+            for feed in frames for profile in (PRIMARY, SECONDARY)
+        }
         started = time.monotonic()
         sequence = 0
         road_grant_handled = False
@@ -93,7 +99,7 @@ def publish(stage):
                 for profile in (PRIMARY, SECONDARY):
                     if profile == SECONDARY and sequence % 4 != 1:
                         continue
-                    sender.sendall(EncodedEnvelope(
+                    lanes[feed, profile].sendall(EncodedEnvelope(
                         feed_id=feed, profile=profile, kind="idr", clock_domain="monotonic_ns",
                         epoch="lan-browser-fixture", sequence=sequence, captured_at_ns=now,
                         config=config, payload=payload,
