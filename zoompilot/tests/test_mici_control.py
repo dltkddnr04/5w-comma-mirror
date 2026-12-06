@@ -256,6 +256,7 @@ class MiciControlTests(unittest.TestCase):
                 self.pair_ttl = 0
                 self.devices = []
                 self.revoked = []
+                self.pairing_revoked = False
                 self.policies = []
 
             @property
@@ -280,6 +281,7 @@ class MiciControlTests(unittest.TestCase):
                                     pair_expires_seconds=self.pair_ttl)
                 return True
             def revoke_pairing(self):
+                self.pairing_revoked = True
                 self.pair_code_value = None
                 self.applied.update(pairing_active=False, pairing_target="", pair_code="", pair_expires_seconds=0)
                 return True
@@ -390,6 +392,14 @@ class MiciControlTests(unittest.TestCase):
             panel._client.applied = response(enabled=True, publisher_connected=True,
                                              receive_fps=7.5, last_frame_age_ms=18)
             panel._update_state()
+            self.assertEqual(panel._network.value, "LAN listener unavailable")
+            self.assertFalse(panel._pairing_gen5w.enabled)
+            panel._request_pairing("gen5w")
+            self.assertIsNone(panel._client.pair_code)
+            panel._client.applied = response(enabled=True, publisher_connected=True,
+                                             interface="wlan0", bind_address="192.168.25.43",
+                                             receive_fps=7.5, last_frame_age_ms=18)
+            panel._update_state()
             panel._request_pairing("gen5w")
             panel._update_state()
             self.assertEqual(panel._pairing_gen5w.value, "48279163   120s · tap to cancel")
@@ -442,6 +452,21 @@ class MiciControlTests(unittest.TestCase):
             panel._select_device()
             panel._revoke_selected()
             self.assertEqual(panel._client.revoked, [second])
+            panel.hide_event()
+
+            # A new panel client cannot recover a one-time PIN retained only
+            # by the previous process-local client. Keep its active/cancel
+            # action truthful and do not expose the PIN again.
+            panel.show_event()
+            panel._client.applied = response(pairing_active=True, pairing_target="gen5w")
+            panel._update_state()
+            self.assertEqual(panel._pairing_gen5w.value,
+                             "Gen5W pairing active · PIN hidden · tap to cancel")
+            self.assertIsNone(panel._client.pair_code)
+            self.assertTrue(panel._pairing_gen5w.enabled)
+            self.assertFalse(panel._pairing_browser.enabled)
+            panel._pairing_gen5w.callback()
+            self.assertTrue(panel._client.pairing_revoked)
             panel.hide_event()
 
 

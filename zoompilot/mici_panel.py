@@ -77,10 +77,14 @@ class CommaMirrorLayout(NavScroller):
   def _request_pairing(self, target):
     if self._client is not None and not self._client.busy:
       state = self._client.state or {}
-      if (self._client.pair_code is not None or state.get("pairing_active")) and state.get("pairing_target") == target:
+      if state.get("pairing_active") and state.get("pairing_target") == target:
         self._client.revoke_pairing()
-      else:
+      elif self._lan_listener_ready(state):
         self._client.issue_pairing(target)
+
+  @staticmethod
+  def _lan_listener_ready(state):
+    return bool(state.get("interface")) and bool(state.get("bind_address"))
 
   def _select_device(self):
     state = self._client.state if self._client is not None else None
@@ -213,7 +217,8 @@ class CommaMirrorLayout(NavScroller):
     self._connection.set_value(connection_text)
     interface = state.get("interface") or "--"
     address = state.get("bind_address") or "--"
-    self._network.set_value("{}  {}".format(interface, address))
+    self._network.set_value("{}  {}".format(interface, address)
+                            if self._lan_listener_ready(state) else "LAN listener unavailable")
     viewers = state.get("active_viewers")
     self._viewers.set_value(str(viewers) if isinstance(viewers, int) else "--")
     fps = state.get("receive_fps")
@@ -245,11 +250,17 @@ class CommaMirrorLayout(NavScroller):
       if active_target == target and active_code:
         button.set_value("{}   {}s · tap to cancel".format(active_code,
                                                             self._client.pair_expires_seconds))
+      elif active_target == target:
+        button.set_value("{} pairing active · PIN hidden · tap to cancel".format(label))
+      elif not self._lan_listener_ready(state):
+        button.set_value("LAN listener unavailable")
       elif active_target:
         button.set_value("Replace with {} PIN".format(label))
       else:
         button.set_value("Generate one-time PIN")
-      button.set_enabled(not self._client.busy)
+      # Cancellation is local and must remain available during a LAN outage.
+      button.set_enabled(not self._client.busy and
+                         (active_target == target or self._lan_listener_ready(state)))
 
   def show_event(self):
     super().show_event()
