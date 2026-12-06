@@ -5,14 +5,15 @@ from pathlib import Path
 
 from scripts.package import ROOT, versioned_descriptor
 from scripts.verify_webrtc_release_apk import ACTIVITY, PACKAGE, assert_badging, assert_payload, assert_signer, release_version
+from scripts.stage_webrtc_product_candidate import PRODUCT_VERSION, PRODUCT_VERSION_CODE
 
 from tests.test_android_native import android_elf
 
 CERT = "a" * 64
-VERSION = "0.2.0-preview.1"
+VERSION = PRODUCT_VERSION
 
 
-def badging(package=PACKAGE, code=6, version=VERSION, abi="armeabi-v7a", sdk=19, activity=ACTIVITY):
+def badging(package=PACKAGE, code=PRODUCT_VERSION_CODE, version=VERSION, abi="armeabi-v7a", sdk=19, activity=ACTIVITY):
     return (f"package: name='{package}' versionCode='{code}' versionName='{version}'\n"
             f"minSdkVersion:'{sdk}'\n"
             f"launchable-activity: name='{activity}' label='' icon=''\n"
@@ -21,19 +22,20 @@ def badging(package=PACKAGE, code=6, version=VERSION, abi="armeabi-v7a", sdk=19,
 
 class WebRtcReleaseTests(unittest.TestCase):
     def test_known_product_identity_version_launcher_sdk_and_abi(self):
-        assert_badging(badging(), VERSION, 6, "armeabi-v7a")
-        assert_badging(badging().replace("minSdkVersion", "sdkVersion"), VERSION, 6, "armeabi-v7a")
+        assert_badging(badging(), VERSION, PRODUCT_VERSION_CODE, "armeabi-v7a")
+        assert_badging(badging().replace("minSdkVersion", "sdkVersion"), VERSION,
+                       PRODUCT_VERSION_CODE, "armeabi-v7a")
 
     def test_candidate_and_invalid_update_are_rejected(self):
         fixtures = [
             badging(package=PACKAGE + ".webrtccandidate"),
-            badging(code=5), badging(version="0.2.0-dev"), badging(sdk=21),
+            badging(code=PRODUCT_VERSION_CODE - 1), badging(version="0.2.0-dev"), badging(sdk=21),
             badging(abi="x86"), badging(activity="com.nemesis.webrtc.WebRtcCandidateActivity"),
             badging() + "native-code: 'x86'\n",
         ]
         for fixture in fixtures:
             with self.subTest(fixture=fixture), self.assertRaises(ValueError):
-                assert_badging(fixture, VERSION, 6, "armeabi-v7a")
+                assert_badging(fixture, VERSION, PRODUCT_VERSION_CODE, "armeabi-v7a")
         with self.assertRaisesRegex(ValueError, "increase"):
             assert_badging(badging(code=5), VERSION, 5, "armeabi-v7a")
 
@@ -74,10 +76,10 @@ class WebRtcReleaseTests(unittest.TestCase):
 
     def test_nemesis_version_only_changes_version_field(self):
         d = (ROOT / "nemesis/NEMESIS.data").read_bytes()
-        self.assertEqual(release_version(VERSION), "0.2.0.1")
+        self.assertEqual(release_version(VERSION), "0.2.0.2")
         self.assertEqual(release_version("0.2.0"), "0.2.0.999")
         changed = versioned_descriptor(d, release_version(VERSION))
-        self.assertEqual(changed, d.replace(b"package-version=0.2.0.0", b"package-version=0.2.0.1"))
+        self.assertEqual(changed, d.replace(b"package-version=0.2.0.0", b"package-version=0.2.0.2"))
         self.assertEqual(versioned_descriptor(d, None), d)
         for bad in ("0.2.0-dev", "0.2.0-preview.999"):
             with self.assertRaises(ValueError):

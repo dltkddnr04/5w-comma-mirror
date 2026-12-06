@@ -31,7 +31,7 @@ manifest from that workflow and use Android platform 35 and Build Tools 35.0.0:
 ```sh
 bash scripts/build_webrtc_product_candidate.sh \
   armeabi-v7a /path/to/libcomma_receiver.so /path/to/android-elf.json \
-  0.2.0-preview.1 6 /tmp/CommaMirrorWebRtc-unsigned.apk
+  0.2.0-preview.2 7 /tmp/CommaMirrorWebRtc-unsigned.apk
 ```
 
 The script verifies the JNI audit hash, app identity, launcher activity, API

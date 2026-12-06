@@ -31,7 +31,7 @@ After both diagnostic ABI jobs pass, the separate `product-candidate` job
 downloads the matching same-run audited native artifact, verifies its
 checksums and API/ABI report, and builds the maintained product manifest and
 Java receiver at package `io.github.dltkddnr04.commamirror`, version
-`0.2.0-preview.1` / code `6`. It stages an **unsigned** APK beside the native
+`0.2.0-preview.2` / code `7`. It stages an **unsigned** APK beside the native
 audit, SPDX inventory, license notices and a checksum list as
 `webrtc-product-unsigned-api19-{x86,armeabi-v7a}`. This is a CI candidate
 artifact, not an installable update or release. Its status explicitly blocks
@@ -71,7 +71,7 @@ SOURCE_SHA='0123456789abcdef0123456789abcdef01234567'
 python3 -m scripts.intake_webrtc_product_candidate \
   --bundle /path/to/extracted/webrtc-product-unsigned-api19-armeabi-v7a \
   --source-sha "$SOURCE_SHA" \
-  --version 0.2.0-preview.1 --version-code 6 --abi armeabi-v7a \
+  --version 0.2.0-preview.2 --version-code 7 --abi armeabi-v7a \
   --aapt2 "$ANDROID_SDK_ROOT/build-tools/35.0.0/aapt2" \
   --apkanalyzer "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/apkanalyzer"
 ```
@@ -86,35 +86,54 @@ not a signing authorization.
 ## Product release evidence
 
 Use a separate directory for reviewed receipts for the **actual product APK**
-and matching HMG-API launcher metadata. Each of the following JSON files is
-required. They have schema version `1`, a named `reviewer`, `binding` and
-`results` objects. Each result has `outcome: "pass"`, a `path` under
-`receipts/` and the receipt's lowercase SHA-256. Store sanitized command
-results or parked observations in the referenced `.txt` or `.json` files.
-Evidence should include the tested device or environment, the test performed
-and the observed outcome. Keep credentials and actual footage out of receipts.
+and matching HMG-API launcher metadata. Each required JSON file has schema
+version `1`, a named `reviewer`, `binding` and `results` objects. Each result
+has `outcome: "pass"`, a path under `receipts/` and the receipt's lowercase
+SHA-256. Store sanitized command results or parked observations in the
+referenced `.txt` or `.json` files. Evidence should include the tested device
+or environment, the test performed and the observed outcome. Keep credentials
+and actual footage out of receipts.
+
+For exactly version `0.2.0-preview.2` / code `7`, the verifier uses the
+clean-install preview matrix below. This is selected from the version and code
+bound to the APK and receipts; there is no command-line switch to choose a
+weaker matrix. The preview requires a clean NEMESIS install and an explicit
+rejection of an unapproved install over an existing copy. The rejected attempt
+must leave existing app bytes and settings unchanged; that is not an update or
+migration pass. Sender private state must survive the approved reboot/recovery
+check. All parked video, performance, OEM-priority, rollback, removal and
+launcher-cleanup evidence remains required.
+
+Every other version, including later previews unless separately reviewed,
+uses the formal update matrix and still requires a successful in-place update
+and connection-settings preservation.
 
 | Required file | Exact result IDs |
 |---|---|
-| `product-identity.json` | `run_product_web_rtc`, `launch_from_hmg_api`, `install_from_nemesis` |
+| `product-identity.json` (exact `0.2.0-preview.2` / code `7`) | `run_product_web_rtc`, `launch_from_hmg_api`, `clean_install_gen5w_from_nemesis`, `clean_install_sender_on_comma_four` |
 | `software-acceptance.json` | `api19_native_load`, `authenticated_video_on_surface`, `invalid_bearer_denied`, `untrusted_certificate_denied`, `stale_hidden_and_reconnect`, `driver_denied` |
 | `hardware-acceptance.json` | `parked_gen5w_video`, `parked_comma_four_capture`, `oem_rear_camera_priority`, `oem_warning_priority`, `performance_measurement` |
-| `update-and-rollback.json` | `update_without_uninstall`, `connection_settings_preserved`, `sender_rollback`, `viewer_recovery`, `launcher_cleanup` |
+| `hardware-acceptance.json` additional cases for exact `0.2.0-preview.2` / code `7` | `parked_four_feed_playback`, `fps_and_end_to_end_latency`, `recording_and_inference_coexistence`, `resource_usage_measurement`, `parked_remote_input_safety` |
+| `update-and-rollback.json` (exact `0.2.0-preview.2` / code `7`) | `unapproved_upgrade_rejected`, `original_settings_preserved_on_reject`, `sender_reboot_recovery`, `sender_reboot_auto_start`, `sender_service_failure_recovery`, `dhcp_wifi_recovery`, `fresh_install_failure_rollback`, `fresh_install_removal`, `viewer_recovery`, `launcher_cleanup` |
+| Already published `0.2.0-preview.1` / code `6` and formal update versions | `update_without_uninstall`, `connection_settings_preserved`, `sender_rollback`, `viewer_recovery`, `launcher_cleanup` |
 
 Hardware evidence also declares `environment: "parked-gen5w-and-comma-four"`.
 Record actual FPS, frame intervals, throughput and the latency measurement
 method in the performance receipt. Mark unmeasurable metrics explicitly.
 The shared `binding` has exactly these fields: `source_commit`,
 `apk_sha256`, `previous_apk_sha256`, `launcher_sha256`, `certificate_sha256`,
-`abi`, `version`, and integer `version_code`. Hash the exact previously
-installed APK, current APK and `mod.json` from the launcher module under test.
+`abi`, `version`, and integer `version_code`. For this candidate, the previous
+reference must be the already published `0.2.0-preview.1` / code `6` APK under
+the same pinned signer and published asset digest. Bind its hash, the current APK and `mod.json` from the
+launcher module under test. This reference does not imply that the preview
+supports updating that installation.
 
 ```sh
 python3 -m scripts.check_webrtc_release_evidence \
   --evidence /path/to/reviewed-evidence --apk /path/to/signed-product.apk \
   --previous-apk /path/to/installed-preview.apk --launcher /path/to/launcher/mod.json \
   --tools "$ANDROID_HOME/build-tools/35.0.0" --commit "$candidate_commit" \
-  --version 0.2.0-preview.1 --version-code 6 --abi armeabi-v7a
+  --version 0.2.0-preview.2 --version-code 7 --abi armeabi-v7a
 ```
 
 Pass the APK's actual version name and code.
@@ -122,7 +141,9 @@ The verifier checks the maintained native payload, API, production app and
 launcher identity, version order, v1 signatures, pinned certificate and
 receipt digests. A human reviewer must independently establish that receipts
 are authentic and sufficient. `WEBRTC_PRODUCT_EVIDENCE_PASS` means the
-provided evidence is structurally complete and bound to the artifacts.
+version-appropriate evidence is structurally complete and bound to the
+artifacts; it does not mean the product was installed or that an update path
+was tested when the clean-install preview matrix applies.
 Publication remains a separate authorized action.
 
 ## Local signed package preflight

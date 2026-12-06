@@ -12,6 +12,7 @@ import zipfile
 
 from scripts import package as packager
 from scripts import preflight_webrtc_manager_package as release_gate
+from scripts import stage_webrtc_product_candidate as product_candidate
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -78,7 +79,7 @@ class NemesisPackagingRehearsalTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def _package(self, version="0.2.0.1", apk=None):
+    def _package(self, version="0.2.0.2", apk=None):
         source_apk = self.root / "synthetic-candidate.apk"
         source_apk.write_bytes(apk if apk is not None else apk_fixture())
         out = self.root / "artifacts"
@@ -89,7 +90,7 @@ class NemesisPackagingRehearsalTests(unittest.TestCase):
         )
         return out
 
-    def _args(self, out, abi="x86", previous_version=(0, 2, 0, 0)):
+    def _args(self, out, abi="x86", previous_version=(0, 2, 0, 1)):
         return release_gate.argparse.Namespace(
             apk=out / "CommaMirror.apk", previous_apk=self.previous,
             manager=out / "comma.mirror.zip", usb=out / "comma.mirror-usb.zip",
@@ -98,7 +99,8 @@ class NemesisPackagingRehearsalTests(unittest.TestCase):
             apkanalyzer=self.tools / "apkanalyzer", abi=abi,
         )
 
-    def _tool_output(self, candidate_signer=None, candidate_abi="x86", candidate_code="6"):
+    def _tool_output(self, candidate_signer=None, candidate_abi="x86",
+                     candidate_code=str(product_candidate.PRODUCT_VERSION_CODE)):
         def invoke(command, text, timeout):
             if command[1] == "verify":
                 signer = self.test_pin if command[-1] == str(self.previous) else (candidate_signer or self.test_pin)
@@ -106,9 +108,10 @@ class NemesisPackagingRehearsalTests(unittest.TestCase):
                         "Verified using v1 scheme (JAR signing): true\n")
             if command[1:3] == ["dump", "badging"]:
                 candidate = command[-1] != str(self.previous)
-                code = candidate_code if candidate else "5"
+                code = candidate_code if candidate else str(product_candidate.PRODUCT_VERSION_CODE - 1)
                 abi = candidate_abi if candidate else "x86"
-                return (f"package: name='{PACKAGE_ID}' versionCode='{code}' versionName='0.2.0-preview.1'\n"
+                version_name = product_candidate.PRODUCT_VERSION if candidate else "0.2.0-preview.1"
+                return (f"package: name='{PACKAGE_ID}' versionCode='{code}' versionName='{version_name}'\n"
                         f"sdkVersion:'19'\nnative-code: '{abi}'\nlaunchable-activity: name='{ACTIVITY}'\n")
             if command[1:3] == ["manifest", "print"]:
                 return MANIFEST
@@ -153,7 +156,7 @@ class NemesisPackagingRehearsalTests(unittest.TestCase):
             self._check(out, self._tool_output(candidate_abi="armeabi-v7a"))
 
     def test_release_gate_rejects_downgrade_and_tampered_usb_archive(self):
-        out = self._package(version="0.2.0.0")
+        out = self._package(version="0.2.0.1")
         with self.assertRaisesRegex(ValueError, "NEMESIS package version must increase"):
             self._check(out, self._tool_output())
         out = self._package()

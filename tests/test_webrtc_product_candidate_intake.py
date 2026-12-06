@@ -14,8 +14,8 @@ from scripts import stage_webrtc_product_candidate as staging
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_SHA = "0123456789abcdef0123456789abcdef01234567"
-VERSION = "0.2.0-preview.1"
-VERSION_CODE = 6
+VERSION = staging.PRODUCT_VERSION
+VERSION_CODE = staging.PRODUCT_VERSION_CODE
 ABI = "x86"
 PACKAGE = "io.github.dltkddnr04.commamirror"
 APK_NAME = "CommaMirror-product-unsigned.apk"
@@ -152,10 +152,10 @@ class ProductCandidateIntakeTests(unittest.TestCase):
         result = self._run("--source-sha", "f" * 40)
         self.assertEqual(result.returncode, 2)
         self.assertIn("externally supplied source SHA", result.stderr)
-        result = self._run("--version", "0.2.0-preview.2")
+        result = self._run("--version", "0.2.0-preview.1")
         self.assertEqual(result.returncode, 2)
         self.assertIn("version or ABI", result.stderr)
-        result = self._run("--version-code", "7")
+        result = self._run("--version-code", "6")
         self.assertEqual(result.returncode, 2)
         self.assertIn("version or ABI", result.stderr)
         result = self._run("--abi", "armeabi-v7a")

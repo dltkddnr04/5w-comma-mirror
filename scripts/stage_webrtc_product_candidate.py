@@ -19,8 +19,8 @@ from scripts.stage_webrtc_jni_evidence import sha256
 from scripts.verify_webrtc_product_candidate import check_apk, check_manifest, check_native
 
 PRODUCT_PACKAGE = "io.github.dltkddnr04.commamirror"
-PRODUCT_VERSION = "0.2.0-preview.1"
-PRODUCT_VERSION_CODE = 6
+PRODUCT_VERSION = "0.2.0-preview.2"
+PRODUCT_VERSION_CODE = 7
 RELEASE_EVIDENCE = (
     "product-identity.json", "software-acceptance.json", "hardware-acceptance.json",
     "update-and-rollback.json",

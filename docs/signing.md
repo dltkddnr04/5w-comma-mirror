@@ -84,7 +84,7 @@ trusted signing job to invoke:
 ```sh
 # Example version only; use the actual approved release version and Gen5W ABI.
 bash scripts/sign_webrtc_release.sh /path/to/product-unsigned.apk /path/to/new-output \
-  0.2.0-preview.1 6 armeabi-v7a
+  0.2.0-preview.2 7 armeabi-v7a
 ```
 
 This checks the installed application ID and launcher activity, a version

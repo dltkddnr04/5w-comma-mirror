@@ -99,6 +99,94 @@ class JniEvidenceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "altered"):
                 release.check_receipts(root, binding)
 
+    def test_preview_clean_install_matrix_is_exact_and_beta_update_gate_is_unchanged(self):
+        def write_matrix(root, cases, binding, evidence):
+            for name, required in cases.items():
+                document = {"schema": 1, "binding": binding, "reviewer": "host-test",
+                            "results": dict.fromkeys(required, evidence),
+                            "environment": "parked-gen5w-and-comma-four"}
+                (root / name).write_text(json.dumps(document), encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            receipt = root / "receipts" / "fixture.txt"
+            receipt.parent.mkdir()
+            receipt.write_text("Synthetic parser test receipt only", encoding="utf-8")
+            result = {"outcome": "pass", "path": "receipts/fixture.txt",
+                      "sha256": hashlib.sha256(receipt.read_bytes()).hexdigest()}
+            preview_binding = {
+                "source_commit": "a" * 40, "apk_sha256": "b" * 64,
+                "previous_apk_sha256": "c" * 64, "launcher_sha256": "d" * 64,
+                "certificate_sha256": "e" * 64, "abi": "armeabi-v7a",
+                "version": release.PREVIEW_VERSION,
+                "version_code": release.PREVIEW_VERSION_CODE,
+            }
+            preview_cases = release.cases_for_release(
+                preview_binding["version"], preview_binding["version_code"])
+            self.assertIn("clean_install_gen5w_from_nemesis", preview_cases[release.GATE_FILES[0]])
+            self.assertIn("clean_install_sender_on_comma_four", preview_cases[release.GATE_FILES[0]])
+            self.assertNotIn("install_from_nemesis", preview_cases[release.GATE_FILES[0]])
+            self.assertIn("unapproved_upgrade_rejected", preview_cases[release.GATE_FILES[3]])
+            self.assertIn("original_settings_preserved_on_reject", preview_cases[release.GATE_FILES[3]])
+            self.assertIn("sender_reboot_recovery", preview_cases[release.GATE_FILES[3]])
+            self.assertIn("sender_reboot_auto_start", preview_cases[release.GATE_FILES[3]])
+            self.assertIn("dhcp_wifi_recovery", preview_cases[release.GATE_FILES[3]])
+            self.assertIn("parked_four_feed_playback", preview_cases[release.GATE_FILES[2]])
+            self.assertIn("fps_and_end_to_end_latency", preview_cases[release.GATE_FILES[2]])
+            self.assertIn("fresh_install_failure_rollback", preview_cases[release.GATE_FILES[3]])
+            self.assertIn("fresh_install_removal", preview_cases[release.GATE_FILES[3]])
+            write_matrix(root, preview_cases, preview_binding, result)
+            release.check_receipts(root, preview_binding)
+
+            old_update_results = dict.fromkeys(release.CASES[release.GATE_FILES[3]], result)
+            update_document = json.loads((root / release.GATE_FILES[3]).read_text(encoding="utf-8"))
+            update_document["results"] = old_update_results
+            (root / release.GATE_FILES[3]).write_text(json.dumps(update_document), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "acceptance cases"):
+                release.check_receipts(root, preview_binding)
+
+            beta_binding = dict(preview_binding, version="0.2.0", version_code=8)
+            beta_cases = release.cases_for_release(beta_binding["version"], beta_binding["version_code"])
+            self.assertIs(beta_cases, release.CASES)
+            self.assertIn("update_without_uninstall", beta_cases[release.GATE_FILES[3]])
+            self.assertIn("connection_settings_preserved", beta_cases[release.GATE_FILES[3]])
+            write_matrix(root, beta_cases, beta_binding, result)
+            release.check_receipts(root, beta_binding)
+
+            preview_update_results = dict.fromkeys(preview_cases[release.GATE_FILES[3]], result)
+            update_document = json.loads((root / release.GATE_FILES[3]).read_text(encoding="utf-8"))
+            update_document["results"] = preview_update_results
+            (root / release.GATE_FILES[3]).write_text(json.dumps(update_document), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "acceptance cases"):
+                release.check_receipts(root, beta_binding)
+
+    def test_clean_install_profile_is_pinned_to_current_preview_artifact_identity(self):
+        self.assertIs(release.cases_for_release(release.PREVIEW_VERSION,
+                                                release.PREVIEW_VERSION_CODE),
+                      release.PREVIEW_CLEAN_INSTALL_CASES)
+        self.assertIs(release.cases_for_release("0.2.0-preview.1", 6), release.CASES)
+        self.assertIs(release.cases_for_release("0.2.0-preview.3", 8), release.CASES)
+        self.assertIs(release.cases_for_release("0.2.0", 8), release.CASES)
+
+    def test_next_preview_requires_exact_published_preview_one_reference(self):
+        valid = ("package: name='io.github.dltkddnr04.commamirror' "
+                 "versionCode='6' versionName='0.2.0-preview.1'\n")
+        release.check_previous_reference(valid, release.PREVIEW_VERSION,
+                                         release.PREVIEW_VERSION_CODE)
+        invalid = (
+            valid.replace("versionCode='6'", "versionCode='5'"),
+            valid.replace("0.2.0-preview.1", "0.2.0-preview.0"),
+            valid.replace("versionCode='6'", "versionCode='7'"),
+            valid.replace("io.github.dltkddnr04.commamirror", "other.package"),
+            valid + valid,
+        )
+        for badging in invalid:
+            with self.subTest(badging=badging), self.assertRaises(ValueError):
+                release.check_previous_reference(badging, release.PREVIEW_VERSION,
+                                                 release.PREVIEW_VERSION_CODE)
+        # Outside the exact clean-install candidate, retain the generic lower-version rule.
+        release.check_previous_reference(valid, "0.2.0", 8)
+
     def test_inventory_copies_notices_and_records_static_pins(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

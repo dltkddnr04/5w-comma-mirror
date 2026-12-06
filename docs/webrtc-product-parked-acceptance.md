@@ -7,12 +7,14 @@ Use synthetic media for software checks and avoid retaining cabin imagery.
 
 ## Before testing
 
-- [ ] Record the candidate commit, APK SHA-256, previous installed APK SHA-256,
+- [ ] Record the candidate commit, APK SHA-256, previous signed APK reference SHA-256,
   launcher `mod.json` SHA-256, signing-certificate SHA-256, ABI and both version
   numbers in the release evidence binding.
 - [ ] Run the local package preflight against the installed APK, candidate
   `CommaMirror.apk`, `comma.mirror.zip`, `comma.mirror-usb.zip`, HMG-API module
-  directory, pinned signer and Android tools. Save only sanitized output.
+  directory, pinned signer and Android tools. The previous APK is a bound
+  signer/version reference; it is not evidence that this preview updates an
+  installed viewer. Save only sanitized output.
 - [ ] Confirm the comma sender has a separately reviewed, opt-in installer and
   rollback procedure. The current sender staging helper only builds a private
   staged tree; it does not install/register/enable a systemd service.
@@ -21,10 +23,17 @@ Use synthetic media for software checks and avoid retaining cabin imagery.
 
 ## Product identity and launch
 
-- [ ] Install the NEMESIS Manager package over the existing viewer without
-  uninstalling it. Confirm the existing package ID remains
+- [ ] On a clean target with no Comma Mirror viewer installed, install this
+  preview through NEMESIS. Confirm the existing package ID remains
   `io.github.dltkddnr04.commamirror`, launch activity remains
-  `com.nemesis.viewer.MainActivity`, and saved address/port settings remain.
+  `com.nemesis.viewer.MainActivity`, and configure the trusted sender explicitly.
+- [ ] On the clean comma four target, install the matching Sender package using
+  its approved plan and explicit activation flow. Confirm no existing stock or
+  unrelated service is replaced.
+- [ ] Separately attempt an unapproved install/update against a target with an
+  existing Comma Mirror installation. It must be rejected before mutation;
+  record that the original installed bytes and settings remain unchanged. This
+  is a rejection check, not an update or settings-migration claim.
 - [ ] Install/update the HMG-API launcher module through its normal review flow.
   Confirm exactly one **Comma Mirror** tile launches that activity directly and
   that removing the module removes only its tile.
@@ -46,13 +55,19 @@ Use synthetic media for software checks and avoid retaining cabin imagery.
   background and reconnect only through the saved trusted endpoint.
 - [ ] Confirm UI frames preserve aspect ratio and no remote input is available.
 
-## OEM priority, update and rollback
+## OEM priority, reboot recovery and rollback
 
 - [ ] While parked, verify that OEM rear-camera content preempts or covers the
   app as expected; record the result without attempting to override it.
 - [ ] Verify an OEM warning remains visible and retains priority over the app.
-- [ ] Exercise the documented sender update and rollback. Confirm the prior
-  viewer can recover, its settings remain, and only project-owned files change.
+- [ ] Reboot after explicit Sender approval. Confirm only the approved service
+  is restored, the Sender's private enrollment/settings remain intact, and a
+  fresh viewer frame returns. Keep secrets out of the receipt.
+- [ ] Force a fresh Sender install failure and exercise rollback. Confirm the
+  target returns to its pre-install state and no stock or unrelated files change.
+- [ ] Remove the fresh Sender installation and viewer through their supported
+  paths. Confirm only project-owned files are removed and recovery can reinstall
+  the viewer through the supported clean-install path.
 - [ ] Remove the launcher module and app through their supported managers, then
   follow the sender rollback procedure. Confirm OEM files and unrelated
   services are untouched.
@@ -63,18 +78,35 @@ Create receipts only from observed runs, then bind and hash them with
 `scripts/check_webrtc_release_evidence.py`. Required result IDs are:
 
 - `product-identity.json`: `run_product_web_rtc`, `launch_from_hmg_api`,
-  `install_from_nemesis`.
+  `clean_install_gen5w_from_nemesis`, `clean_install_sender_on_comma_four`.
 - `software-acceptance.json`: `api19_native_load`,
   `authenticated_video_on_surface`, `invalid_bearer_denied`,
   `untrusted_certificate_denied`, `stale_hidden_and_reconnect`, `driver_denied`.
 - `hardware-acceptance.json`: `parked_gen5w_video`,
   `parked_comma_four_capture`, `oem_rear_camera_priority`,
-  `oem_warning_priority`, `performance_measurement`.
-- `update-and-rollback.json`: `update_without_uninstall`,
-  `connection_settings_preserved`, `sender_rollback`, `viewer_recovery`,
+  `oem_warning_priority`, `performance_measurement`. The exact preview.2 also
+  requires `parked_four_feed_playback`, `fps_and_end_to_end_latency`,
+  `recording_and_inference_coexistence`, `resource_usage_measurement`,
+  and `parked_remote_input_safety`.
+- For this exact, not-yet-published `0.2.0-preview.2` / version-code `7` candidate,
+  `update-and-rollback.json`: `unapproved_upgrade_rejected`,
+  `original_settings_preserved_on_reject`, `sender_reboot_recovery`,
+  `sender_reboot_auto_start`, `sender_service_failure_recovery`,
+  `dhcp_wifi_recovery`, `fresh_install_failure_rollback`, `fresh_install_removal`, `viewer_recovery`,
   `launcher_cleanup`.
+
+This candidate matrix deliberately does not claim in-place update or migration.
+The already published `0.2.0-preview.1` signed APK is a lower-version
+reference in the evidence binding for signer/version continuity. It is not an
+update test. Every other release version, including future previews unless
+separately reviewed, retains the formal update gate: `update_without_uninstall`
+and `connection_settings_preserved` remain required.
 
 The hardware receipt must identify a parked Gen5W and comma four test and state
 the FPS, interval, throughput and latency method actually measured. Mark
 unmeasurable values as unavailable. A software or emulator pass does not satisfy
 the parked hardware receipt.
+
+Manual Sender restoration does not satisfy unattended boot autostart.
+The FPS/latency receipt must show an actual 20 FPS primary, 5 FPS secondary
+profiles and end-to-end latency at or below 100 ms, not just a target.

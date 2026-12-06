@@ -60,9 +60,9 @@ python3 -m scripts.propose_webrtc_prerelease \
   --sender-run-id 123456789 \
   --sender-artifact-digest sha256:REPLACE_WITH_GITHUB_ARTIFACT_DIGEST \
   --source-sha REPLACE_WITH_40_CHARACTER_SOURCE_SHA \
-  --tag v0.2.0-preview.1 \
-  --version 0.2.0-preview.1 \
-  --version-code 6 \
+  --tag v0.2.0-preview.2 \
+  --version 0.2.0-preview.2 \
+  --version-code 7 \
   --abi armeabi-v7a \
   --previous-manager-version 0.2.0.0 \
   --output /path/outside-inputs/proposed-prerelease.json

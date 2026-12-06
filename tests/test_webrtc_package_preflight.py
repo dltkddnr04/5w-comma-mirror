@@ -8,6 +8,7 @@ import zipfile
 
 from scripts import preflight_webrtc_manager_package as preflight
 from scripts import stage_webrtc_sender as sender
+from scripts import stage_webrtc_product_candidate as product_candidate
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,7 +24,7 @@ MANIFEST = '''<manifest xmlns:android="http://schemas.android.com/apk/res/androi
 </intent-filter></activity></application></manifest>'''
 
 
-def manager_descriptor(version="0.2.0.1"):
+def manager_descriptor(version="0.2.0.2"):
     return ("[nemesis]\nversion=1.1\nid=comma.mirror\ntype=application\npackage-version=" + version +
             "\n[app.0]\nkind=apk\npath=app/CommaMirror.apk\npackage=" + PACKAGE + "\n").encode()
 
@@ -49,7 +50,7 @@ def fake_arm64_elf():
     return bytes(header) + b"synthetic native helper"
 
 
-def package_bytes(apk, version="0.2.0.1"):
+def package_bytes(apk, version="0.2.0.2"):
     manager = io.BytesIO()
     with zipfile.ZipFile(manager, "w") as archive:
         archive.writestr("NEMESIS.data", manager_descriptor(version))
@@ -63,7 +64,7 @@ def package_bytes(apk, version="0.2.0.1"):
 
 
 class ProductPackagePreflightTests(unittest.TestCase):
-    def _fixture(self, root, candidate=None, version="0.2.0.1"):
+    def _fixture(self, root, candidate=None, version="0.2.0.2"):
         old = apk_bytes(b"Lcom/nemesis/viewer/MainActivity;")
         current = candidate or apk_bytes(b"Lcom/nemesis/viewer/MainActivity;")
         previous = root / "previous.apk"
@@ -87,9 +88,12 @@ class ProductPackagePreflightTests(unittest.TestCase):
     @staticmethod
     def _tool_output(command, text, timeout):
         if command[1:3] == ["dump", "badging"]:
-            version_code = "5" if command[-1].endswith("previous.apk") else "6"
+            candidate = not command[-1].endswith("previous.apk")
+            version_code = str(product_candidate.PRODUCT_VERSION_CODE if candidate
+                               else product_candidate.PRODUCT_VERSION_CODE - 1)
+            version_name = product_candidate.PRODUCT_VERSION if candidate else "0.2.0-preview.1"
             return (f"package: name='{PACKAGE}' versionCode='{version_code}' "
-                    f"versionName='0.2.0-preview.1'\nsdkVersion:'19'\nnative-code: 'x86'\n"
+                    f"versionName='{version_name}'\nsdkVersion:'19'\nnative-code: 'x86'\n"
                     f"launchable-activity: name='{ACTIVITY}'\n")
         if command[1:3] == ["manifest", "print"]:
             return MANIFEST
@@ -107,7 +111,7 @@ class ProductPackagePreflightTests(unittest.TestCase):
         apk, previous, manager, usb, tools, launcher = values
         return preflight.argparse.Namespace(
             apk=apk, previous_apk=previous, manager=manager, usb=usb,
-            previous_manager_version=(0, 2, 0, 0), launcher=launcher,
+            previous_manager_version=(0, 2, 0, 1), launcher=launcher,
             certificate=ROOT / "android/release-cert-sha256.txt", tools=tools,
             apkanalyzer=tools / "apkanalyzer", abi="x86")
 
@@ -163,7 +167,8 @@ class ProductPackagePreflightTests(unittest.TestCase):
             def lower_apk_version(command, text, timeout):
                 result = self._tool_output(command, text, timeout)
                 if command[1:3] == ["dump", "badging"] and command[-1].endswith("candidate.apk"):
-                    return result.replace("versionCode='6'", "versionCode='5'")
+                    return result.replace(f"versionCode='{product_candidate.PRODUCT_VERSION_CODE}'",
+                                          "versionCode='5'")
                 return result
             with self.assertRaisesRegex(ValueError, "version code must increase"):
                 self._run(root, self._args(values), lower_apk_version)

@@ -621,15 +621,17 @@ def _run_existing_gates(args) -> dict:
     release_evidence.check(evidence_args)
     reject_synthetic_hardware_evidence(args.evidence)
     evidence_hashes = {}
-    for name in release_evidence.CASES:
+    cases = release_evidence.cases_for_release(args.version, args.version_code)
+    for name in cases:
         path = args.evidence / name
         evidence_hashes[name] = sha256_file(path)
     return evidence_hashes
 
 
-def _receipt_inventory(evidence_root: Path) -> dict[str, str]:
+def _receipt_inventory(evidence_root: Path, version: str, version_code: int) -> dict[str, str]:
     receipts = {}
-    for name in release_evidence.CASES:
+    cases = release_evidence.cases_for_release(version, version_code)
+    for name in cases:
         document = release_evidence.read_json(evidence_root / name)
         for result in document["results"].values():
             relative = result["path"]
@@ -680,7 +682,7 @@ def propose(args) -> dict:
         args.sender_artifact, args.sender_artifact_digest, args.sender_run_id, args.source_sha,
     )
     evidence_hashes = _run_existing_gates(args)
-    receipt_hashes = _receipt_inventory(args.evidence)
+    receipt_hashes = _receipt_inventory(args.evidence, args.version, args.version_code)
     launcher_mod = args.launcher / "mod.json" if args.launcher.is_dir() else args.launcher
 
     payload_assets = {

@@ -3,6 +3,7 @@ import tempfile
 import unittest
 import zipfile
 
+from scripts import stage_webrtc_product_candidate as staging
 from scripts import verify_webrtc_product_candidate as product
 
 
@@ -43,7 +44,8 @@ class ProductCandidateTest(unittest.TestCase):
             library = root / "libcomma_receiver.so"
             library.write_bytes(b"fixture-native")
             badging = (
-                "package: name='io.github.dltkddnr04.commamirror' versionCode='6' versionName='0.2.0-preview.1'\n"
+                f"package: name='io.github.dltkddnr04.commamirror' versionCode='{staging.PRODUCT_VERSION_CODE}' "
+                f"versionName='{staging.PRODUCT_VERSION}'\n"
                 "sdkVersion:'19'\nnative-code: 'x86'\n"
                 "launchable-activity: name='com.nemesis.viewer.MainActivity'\n"
                 "uses-permission: name='android.permission.INTERNET'\n"
@@ -52,15 +54,19 @@ class ProductCandidateTest(unittest.TestCase):
             with zipfile.ZipFile(apk, "w") as archive:
                 archive.writestr("classes.dex", product_class)
                 archive.writestr("lib/x86/libcomma_receiver.so", library.read_bytes())
-            product.check_apk(apk, library, "x86", "0.2.0-preview.1", 6, badging)
+            product.check_apk(apk, library, "x86", staging.PRODUCT_VERSION,
+                              staging.PRODUCT_VERSION_CODE, badging)
             with self.assertRaisesRegex(ValueError, "app ID"):
-                product.check_apk(apk, library, "x86", "0.2.0-preview.1", 6,
+                product.check_apk(apk, library, "x86", staging.PRODUCT_VERSION,
+                                  staging.PRODUCT_VERSION_CODE,
                                   badging.replace("commamirror'", "commamirror.receiversurfacesmoke'"))
             library.write_bytes(b"wrong-library")
             with self.assertRaisesRegex(ValueError, "differs"):
-                product.check_apk(apk, library, "x86", "0.2.0-preview.1", 6, badging)
+                product.check_apk(apk, library, "x86", staging.PRODUCT_VERSION,
+                                  staging.PRODUCT_VERSION_CODE, badging)
             with zipfile.ZipFile(apk, "w") as archive:
                 archive.writestr("classes.dex", product_class + b"LanSurfaceInstrumentation")
                 archive.writestr("lib/x86/libcomma_receiver.so", library.read_bytes())
             with self.assertRaisesRegex(ValueError, "diagnostic"):
-                product.check_apk(apk, library, "x86", "0.2.0-preview.1", 6, badging)
+                product.check_apk(apk, library, "x86", staging.PRODUCT_VERSION,
+                                  staging.PRODUCT_VERSION_CODE, badging)

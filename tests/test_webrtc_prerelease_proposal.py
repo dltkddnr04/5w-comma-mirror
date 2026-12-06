@@ -18,6 +18,7 @@ import zipfile
 
 from scripts import check_webrtc_release_evidence as evidence_gate
 from scripts import propose_webrtc_prerelease as proposal
+from scripts import stage_webrtc_product_candidate as product_candidate
 from scripts import webrtc_signed_ci as signed_ci
 
 
@@ -114,12 +115,13 @@ class PreviewProposalTests(unittest.TestCase):
                 "hmgapi-comma-mirror-0.1.2-nemesis.zip": b"test-only USB wrapper",
             }
             args = SimpleNamespace(
-                version="0.2.0-preview.1", tag="v0.2.0-preview.1", source_sha=SOURCE_SHA,
-                sender_run_id="47200000000", previous_manager_version="0.2.0.0",
+                version=product_candidate.PRODUCT_VERSION,
+                tag="v" + product_candidate.PRODUCT_VERSION, source_sha=SOURCE_SHA,
+                sender_run_id="47200000000", previous_manager_version="0.2.0.1",
                 output=root / "proposal.json", package_dir=package_dir,
                 previous_apk=previous_apk, launcher=launcher, tools=root / "tools",
                 apkanalyzer=root / "apkanalyzer", evidence=evidence, abi="x86",
-                version_code=6, sender_artifact=sender_artifact,
+                version_code=product_candidate.PRODUCT_VERSION_CODE, sender_artifact=sender_artifact,
                 sender_artifact_digest="sha256:" + "1" * 64,
                 sender_run=sender_run, sender_artifacts=sender_artifacts,
                 include_hmgapi_launcher=True,
@@ -210,12 +212,13 @@ class PreviewProposalTests(unittest.TestCase):
             artifact, digest = build_sender_fixture(root, marker=True)
             output = root / "proposal.json"
             args = SimpleNamespace(
-                version="0.2.0-preview.1", tag="v0.2.0-preview.1", source_sha=SOURCE_SHA,
-                sender_run_id="47200000000", previous_manager_version="0.2.0.0",
+                version=product_candidate.PRODUCT_VERSION,
+                tag="v" + product_candidate.PRODUCT_VERSION, source_sha=SOURCE_SHA,
+                sender_run_id="47200000000", previous_manager_version="0.2.0.1",
                 output=output, package_dir=package, evidence=root / "evidence",
                 previous_apk=root / "previous.apk", launcher=root / "launcher",
                 tools=root / "tools", apkanalyzer=root / "apkanalyzer", abi="x86",
-                version_code=6, sender_artifact=artifact,
+                version_code=product_candidate.PRODUCT_VERSION_CODE, sender_artifact=artifact,
                 sender_artifact_digest="sha256:" + digest,
                 sender_run=root / "run.json", sender_artifacts=root / "artifacts.json",
             )
@@ -433,7 +436,8 @@ class PreviewProposalTests(unittest.TestCase):
                 proposal._repo_state(SOURCE_SHA)
 
     def test_only_numbered_preview_tag_is_proposed(self):
-        proposal._version_and_tag("0.2.0-preview.1", "v0.2.0-preview.1")
+        proposal._version_and_tag(product_candidate.PRODUCT_VERSION,
+                                  "v" + product_candidate.PRODUCT_VERSION)
         for version, tag in (("0.2.0", "v0.2.0"),
                              ("0.2.0-preview.1", "v0.2.0-preview.2")):
             with self.subTest(version=version, tag=tag), self.assertRaises(ValueError):
@@ -444,23 +448,25 @@ class PreviewProposalTests(unittest.TestCase):
             root = Path(temp)
             evidence_dir = root / "evidence"
             evidence_dir.mkdir()
-            for name in evidence_gate.CASES:
-                (evidence_dir / name).write_text("{}\n", encoding="utf-8")
-            (evidence_dir / evidence_gate.GATE_FILES[2]).write_text(
-                json.dumps({"results": {}}), encoding="utf-8")
             args = type("Args", (), {
                 "evidence": evidence_dir, "package_dir": root,
                 "previous_apk": root / "previous.apk", "launcher": root / "launcher",
                 "tools": root / "tools", "apkanalyzer": root / "apkanalyzer",
-                "source_sha": SOURCE_SHA, "version": "0.2.0-preview.1",
-                "version_code": 6, "abi": "x86", "previous_manager_version": "0.2.0.0",
+                "source_sha": SOURCE_SHA, "version": product_candidate.PRODUCT_VERSION,
+                "version_code": product_candidate.PRODUCT_VERSION_CODE,
+                "abi": "x86", "previous_manager_version": "0.2.0.1",
             })()
+            required_cases = evidence_gate.cases_for_release(args.version, args.version_code)
+            for name in required_cases:
+                (evidence_dir / name).write_text("{}\n", encoding="utf-8")
+            (evidence_dir / evidence_gate.GATE_FILES[2]).write_text(
+                json.dumps({"results": {}}), encoding="utf-8")
             with patch.object(proposal.package_preflight, "check") as package_check, \
                     patch.object(proposal.release_evidence, "check") as release_check:
                 hashes = proposal._run_existing_gates(args)
             package_check.assert_called_once()
             release_check.assert_called_once()
-            self.assertEqual(set(hashes), set(evidence_gate.CASES))
+            self.assertEqual(set(hashes), set(required_cases))
 
     def test_manifest_output_is_exclusive_and_private(self):
         with tempfile.TemporaryDirectory(prefix="comma-preview-output-") as temp:

@@ -15,6 +15,14 @@ from launcher.package import validate_mod_manifest
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN = ROOT / "android/release-cert-sha256.txt"
+# This scope is approved for this exact preview, not inherited on a version bump.
+PREVIEW_VERSION = "0.2.0-preview.2"
+PREVIEW_VERSION_CODE = 7
+PREVIOUS_PUBLISHED_PREVIEW_VERSION = "0.2.0-preview.1"
+PREVIOUS_PUBLISHED_PREVIEW_VERSION_CODE = 6
+PREVIOUS_PUBLISHED_PREVIEW_APK_SHA256 = (
+    "1884542691d9182a87af2fb8496f07c3930b1c47bd030e4261c1d78d73edb12d"
+)
 CASES = {
     GATE_FILES[0]: ("run_product_web_rtc", "launch_from_hmg_api", "install_from_nemesis"),
     GATE_FILES[1]: ("api19_native_load", "authenticated_video_on_surface", "invalid_bearer_denied",
@@ -24,6 +32,31 @@ CASES = {
     GATE_FILES[3]: ("update_without_uninstall", "connection_settings_preserved", "sender_rollback",
                     "viewer_recovery", "launcher_cleanup"),
 }
+PREVIEW_CLEAN_INSTALL_CASES = {
+    GATE_FILES[0]: (
+        "run_product_web_rtc", "launch_from_hmg_api",
+        "clean_install_gen5w_from_nemesis", "clean_install_sender_on_comma_four",
+    ),
+    GATE_FILES[1]: CASES[GATE_FILES[1]],
+    GATE_FILES[2]: CASES[GATE_FILES[2]] + (
+        "parked_four_feed_playback", "fps_and_end_to_end_latency",
+        "recording_and_inference_coexistence", "resource_usage_measurement",
+        "parked_remote_input_safety",
+    ),
+    GATE_FILES[3]: (
+        "unapproved_upgrade_rejected", "original_settings_preserved_on_reject",
+        "sender_reboot_recovery", "sender_reboot_auto_start", "sender_service_failure_recovery",
+        "dhcp_wifi_recovery", "fresh_install_failure_rollback",
+        "fresh_install_removal", "viewer_recovery", "launcher_cleanup",
+    ),
+}
+
+
+def cases_for_release(version, version_code):
+    """Select a pinned acceptance matrix from artifact identity, never a CLI scope flag."""
+    if (version, version_code) == (PREVIEW_VERSION, PREVIEW_VERSION_CODE):
+        return PREVIEW_CLEAN_INSTALL_CASES
+    return CASES
 
 
 def read_evidence_bytes(path):
@@ -50,7 +83,8 @@ def require_digest(value, length=64):
 
 
 def check_receipts(root, binding):
-    for name, expected in CASES.items():
+    cases = cases_for_release(binding.get("version"), binding.get("version_code"))
+    for name, expected in cases.items():
         document = read_json(root / name)
         if document.get("binding") != binding or document.get("schema") != 1:
             raise ValueError(f"Evidence binding does not match the candidate: {name}")
@@ -79,6 +113,20 @@ def check_receipts(root, binding):
 def checked_signer(apk, tools, fingerprint):
     assert_signer(capture(str(tools / "apksigner"), "verify", "--verbose", "--print-certs",
                           "--min-sdk-version", "19", str(apk)), fingerprint)
+
+
+def check_previous_reference(badging, version, version_code):
+    rows = re.findall(r"^package: name='([^']+)' versionCode='(\d+)' versionName='([^']*)'", badging, re.M)
+    if len(rows) != 1:
+        raise ValueError("Prior signed APK reference must have one unambiguous package identity")
+    package, raw_code, previous_version = rows[0]
+    previous_code = int(raw_code)
+    if (version, version_code) == (PREVIEW_VERSION, PREVIEW_VERSION_CODE):
+        if (package, previous_version, previous_code) != (
+                PACKAGE, PREVIOUS_PUBLISHED_PREVIEW_VERSION, PREVIOUS_PUBLISHED_PREVIEW_VERSION_CODE):
+            raise ValueError("The preview requires the already published preview.1 APK as its signed reference")
+    elif package != PACKAGE or previous_code >= version_code:
+        raise ValueError("Prior signed APK reference must match the product and have a lower version")
 
 
 def check(args):
@@ -110,12 +158,14 @@ def check(args):
     checked_signer(args.apk, args.tools, fingerprint)
     checked_signer(args.previous_apk, args.tools, fingerprint)
     previous = capture(str(args.tools / "aapt2"), "dump", "badging", str(args.previous_apk))
-    previous_rows = re.findall(r"^package: name='([^']+)' versionCode='(\d+)'", previous, re.M)
-    if len(previous_rows) != 1 or previous_rows[0][0] != PACKAGE or int(previous_rows[0][1]) >= args.version_code:
-        raise ValueError("Previous APK identity or version does not establish a valid update")
+    check_previous_reference(previous, args.version, args.version_code)
+    previous_digest = sha256(args.previous_apk)
+    if ((args.version, args.version_code) == (PREVIEW_VERSION, PREVIEW_VERSION_CODE)
+            and previous_digest != PREVIOUS_PUBLISHED_PREVIEW_APK_SHA256):
+        raise ValueError("Prior APK bytes differ from the published preview.1 asset")
     check_receipts(args.evidence, {
         "source_commit": args.commit, "apk_sha256": sha256(args.apk),
-        "previous_apk_sha256": sha256(args.previous_apk), "launcher_sha256": sha256(args.launcher),
+        "previous_apk_sha256": previous_digest, "launcher_sha256": sha256(args.launcher),
         "certificate_sha256": fingerprint, "abi": args.abi, "version": args.version,
         "version_code": args.version_code,
     })
