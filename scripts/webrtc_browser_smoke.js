@@ -49,6 +49,25 @@ proc.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-8192); });
 let ws;
 let nextId = 0;
 const pending = new Map();
+const pairingTransport = new Map();
+function observePairingTransport(message) {
+  const {method, params} = message;
+  if (!params?.requestId) return;
+  if (method === 'Network.requestWillBeSent' && pairingTransport.size < 4
+      && params.request?.method === 'POST'
+      && params.request.url === new URL('/v1/pair', lanURL).href) {
+    pairingTransport.set(params.requestId, {status: null, failure: null});
+  }
+  const entry = pairingTransport.get(params.requestId);
+  if (!entry) return;
+  if (method === 'Network.responseReceived' && Number.isInteger(params.response?.status)) {
+    entry.status = params.response.status;
+  }
+  if (method === 'Network.loadingFailed') {
+    entry.failure = /^net::ERR_[A-Z0-9_]{1,60}$/.test(params.errorText || '')
+      ? params.errorText : 'other';
+  }
+}
 const CDP_TIMEOUT_MS = 10000;
 function command(method, params = {}) {
   const id = ++nextId;
@@ -104,7 +123,7 @@ async function evaluate(expression) {
 }
 
 async function lanPlaybackSnapshot() {
-  return evaluate(`(async () => {
+  const snapshot = await evaluate(`(async () => {
     const pairStatuses = window.__lanPairs || [];
     const lastPairStatus = pairStatuses[pairStatuses.length - 1];
     const statusText = document.querySelector('#status')?.textContent || '';
@@ -207,6 +226,7 @@ async function lanPlaybackSnapshot() {
       }))
     };
   })()`);
+  return {...snapshot, pairingTransport: [...pairingTransport.values()]};
 }
 async function testLANViewer() {
   lanPhase(lanMode === 'untrusted' ? 'navigate untrusted HTTPS origin' : 'navigate trusted HTTPS origin');
@@ -261,7 +281,7 @@ async function testLANViewer() {
   console.log('LAN_BROWSER_PHASE pair with valid PIN and receive primary pixels');
   await connect(pin);
   try {
-    await until('window.__lanPairs.length >= 2', 'valid PIN request was not sent');
+    await until('window.__lanPairs.length >= 2', 'valid PIN received no HTTP response');
     if (!await evaluate('window.__lanPairs[1] === 200')) {
       const snapshot = await lanPlaybackSnapshot();
       console.log(`LAN_BROWSER_DIAGNOSTIC ui_playback ${JSON.stringify(snapshot)}`);
@@ -418,6 +438,7 @@ try {
   ws.addEventListener('close', () => failPending(new Error('Chrome DevTools socket closed')));
   ws.addEventListener('message', event => {
     const message = JSON.parse(event.data);
+    if (lan) observePairingTransport(message);
     const item = pending.get(message.id);
     if (!item) return;
     pending.delete(message.id);
@@ -427,6 +448,7 @@ try {
   });
   await command('Page.enable');
   await command('Runtime.enable');
+  if (lan) await command('Network.enable', {maxPostDataSize: 0});
   lanPhase('install browser observation hooks');
   await command('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
     window.__mirrorTracks = [];
