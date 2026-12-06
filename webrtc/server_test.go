@@ -260,6 +260,247 @@ func TestKeyframeRequestsAreCoalescedBoundedAndPublicOnly(t *testing.T) {
 	}
 }
 
+func newReceiverReportPeer(t *testing.T, server *Server, id uint64, deviceID, feedID string, profile Profile) (*peerSession, *peerFeed, uint32) {
+	t.Helper()
+	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	track, err := newVideoRTPTrack(webrtc.RTPCodecCapability{
+		MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: negotiatedH264SDPFmtpLine(),
+	}, feedID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender, err := pc.AddTrack(track)
+	if err != nil {
+		t.Fatal(err)
+	}
+	params := sender.GetParameters()
+	if len(params.Encodings) != 1 || params.Encodings[0].SSRC == 0 {
+		t.Fatalf("test sender has no unique media SSRC: %+v", params.Encodings)
+	}
+	sub, err := server.broker.Subscribe(feedID, profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	feed := &peerFeed{request: requestFeed{ID: feedID, Profile: profile}, sender: sender, track: track, sub: sub}
+	peer := &peerSession{
+		id: id, server: server, pc: pc, deviceID: deviceID,
+		feeds: map[string]*peerFeed{feedID: feed}, closed: make(chan struct{}),
+	}
+	server.mu.Lock()
+	server.peers[id] = peer
+	server.mu.Unlock()
+	return peer, feed, uint32(params.Encodings[0].SSRC)
+}
+
+func findReceiverFeedback(rows []ReceiverFeedback, feed string, profile Profile) (ReceiverFeedback, bool) {
+	for _, row := range rows {
+		if row.Feed == feed && row.Profile == profile {
+			return row, true
+		}
+	}
+	return ReceiverFeedback{}, false
+}
+
+func TestReceiverReportIsMappedToTrackAndAggregatedAcrossAuthenticatedPeers(t *testing.T) {
+	server := NewServer(NewBroker())
+	defer server.Close()
+	server.devices = &DeviceRegistry{
+		devices: map[string]pairedDevice{
+			"authenticated-a": {Scope: "ui"}, "authenticated-b": {Scope: "ui"},
+		},
+		auth: map[string]*deviceAuthorization{
+			"authenticated-a": {active: true, scope: "ui"},
+			"authenticated-b": {active: true, scope: "ui"},
+		},
+	}
+	peerA, feedA, ssrcA := newReceiverReportPeer(t, server, 1001, "authenticated-a", "ui", Primary)
+	peerB, feedB, ssrcB := newReceiverReportPeer(t, server, 1002, "authenticated-b", "ui", Primary)
+	defer peerA.Close()
+	defer peerB.Close()
+	if ssrcA == ssrcB {
+		t.Fatal("test sender SSRCs unexpectedly collided")
+	}
+	peerA.handleRTCPFeedback(feedA, []rtcp.Packet{&rtcp.ReceiverReport{Reports: []rtcp.ReceptionReport{{
+		SSRC: ssrcA, FractionLost: 64,
+	}}}})
+	peerB.handleRTCPFeedback(feedB, []rtcp.Packet{&rtcp.ReceiverReport{Reports: []rtcp.ReceptionReport{{
+		SSRC: ssrcB, FractionLost: 128,
+	}}}})
+	// A report for another track must not alter the matching stream aggregate.
+	peerA.handleRTCPFeedback(feedA, []rtcp.Packet{&rtcp.ReceiverReport{Reports: []rtcp.ReceptionReport{{
+		SSRC: ssrcB, FractionLost: 255,
+	}}}})
+	row, ok := findReceiverFeedback(server.ReceiverFeedbackSnapshot(server.broker.DemandSnapshot()), "ui", Primary)
+	if !ok || !row.HasData || row.Reporters != 2 || row.Subscribers != 2 ||
+		row.WorstLossPPM == nil || *row.WorstLossPPM != 500_000 || row.AgeMS == nil || row.Revision != 2 {
+		t.Fatalf("unexpected aggregate for authenticated UI viewers: %+v", row)
+	}
+	if row.Feed != "ui" || row.Profile != Primary {
+		t.Fatalf("receiver report was mapped to wrong stream: %+v", row)
+	}
+	encoded, err := json.Marshal(server.ReceiverFeedbackSnapshot(server.broker.DemandSnapshot()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"authenticated-a", "authenticated-b", "1001", "1002", "token", "address", "label"} {
+		if bytes.Contains(encoded, []byte(forbidden)) {
+			t.Fatalf("receiver feedback leaked peer identity field %q: %s", forbidden, encoded)
+		}
+	}
+}
+
+func TestReceiverFeedbackStalePeerCloseBoundAndNoData(t *testing.T) {
+	server := NewServer(NewBroker())
+	defer server.Close()
+	server.devices = &DeviceRegistry{
+		devices: map[string]pairedDevice{"authenticated": {Scope: "road"}},
+		auth:    map[string]*deviceAuthorization{"authenticated": {active: true, scope: "road"}},
+	}
+	peer, feed, ssrc := newReceiverReportPeer(t, server, 2001, "authenticated", "wide", Secondary)
+	peer.handleRTCPFeedback(feed, []rtcp.Packet{&rtcp.ReceiverReport{Reports: []rtcp.ReceptionReport{{
+		SSRC: ssrc, FractionLost: 20,
+	}}}})
+	rows := server.ReceiverFeedbackSnapshot(server.broker.DemandSnapshot())
+	if len(rows) != 6 {
+		t.Fatalf("feedback list size = %d, want six public feed/profile rows", len(rows))
+	}
+	row, ok := findReceiverFeedback(rows, "wide", Secondary)
+	if !ok || !row.HasData || row.Reporters != 1 || row.Subscribers != 1 || row.WorstLossPPM == nil || *row.WorstLossPPM != 78_125 || row.Revision != 1 {
+		t.Fatalf("matching receiver report missing: %+v", row)
+	}
+	server.mu.Lock()
+	key := receiverReportKey{feed: "wide", profile: Secondary, peerID: peer.id}
+	sample := server.receiverReports[key]
+	sample.observedAt = time.Now().Add(-ReceiverReportMaxAge - time.Second)
+	server.receiverReports[key] = sample
+	server.mu.Unlock()
+	row, _ = findReceiverFeedback(server.ReceiverFeedbackSnapshot(server.broker.DemandSnapshot()), "wide", Secondary)
+	if row.HasData || row.Reporters != 0 || row.Subscribers != 1 || row.AgeMS != nil || row.WorstLossPPM != nil || row.Revision != 1 {
+		t.Fatalf("stale report did not expire to explicit no-data: %+v", row)
+	}
+	peer.handleRTCPFeedback(feed, []rtcp.Packet{&rtcp.ReceiverReport{Reports: []rtcp.ReceptionReport{{
+		SSRC: ssrc, FractionLost: 32,
+	}}}})
+	peer.Close()
+	row, _ = findReceiverFeedback(server.ReceiverFeedbackSnapshot(server.broker.DemandSnapshot()), "wide", Secondary)
+	if row.HasData || row.Reporters != 0 || row.Subscribers != 0 || row.Revision != 2 {
+		t.Fatalf("peer close retained receiver report: %+v", row)
+	}
+	for _, empty := range server.ReceiverFeedbackSnapshot(server.broker.DemandSnapshot()) {
+		if empty.Feed == "driver" || empty.HasData || empty.Reporters != 0 ||
+			empty.AgeMS != nil || empty.WorstLossPPM != nil || empty.Source != "dtls-srtp-rtcp-rr" {
+			t.Fatalf("unexpected no-data row: %+v", empty)
+		}
+	}
+}
+
+func TestReceiverReportsRequireAuthenticationAndNeverIncludeDriver(t *testing.T) {
+	server := NewServer(NewBroker())
+	defer server.Close()
+	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	track, err := newVideoRTPTrack(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264,
+		ClockRate: 90000, SDPFmtpLine: negotiatedH264SDPFmtpLine()}, "ui")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender, err := pc.AddTrack(track)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ssrc := uint32(sender.GetParameters().Encodings[0].SSRC)
+	unauthenticated := &peerSession{id: 3001, server: server, pc: pc, feeds: map[string]*peerFeed{}, closed: make(chan struct{})}
+	server.mu.Lock()
+	server.peers[unauthenticated.id] = unauthenticated
+	server.mu.Unlock()
+	unauthenticated.handleRTCPFeedback(&peerFeed{request: requestFeed{ID: "ui", Profile: Primary}, sender: sender},
+		[]rtcp.Packet{&rtcp.ReceiverReport{Reports: []rtcp.ReceptionReport{{SSRC: ssrc, FractionLost: 9}}}})
+	driver := &peerFeed{request: requestFeed{ID: "driver", Profile: Primary}, sender: sender}
+	unauthenticated.handleRTCPFeedback(driver,
+		[]rtcp.Packet{&rtcp.ReceiverReport{Reports: []rtcp.ReceptionReport{{SSRC: ssrc, FractionLost: 9}}}})
+	for _, row := range server.ReceiverFeedbackSnapshot(server.broker.DemandSnapshot()) {
+		if row.HasData || row.Feed == "driver" {
+			t.Fatalf("unauthenticated or Driver feedback was included: %+v", row)
+		}
+	}
+	server.mu.Lock()
+	delete(server.peers, unauthenticated.id)
+	server.mu.Unlock()
+}
+
+func TestReceiverReportsRespectCurrentPerDeviceFeedScope(t *testing.T) {
+	server := NewServer(NewBroker())
+	defer server.Close()
+	authorization := &deviceAuthorization{active: true, scope: "ui"}
+	server.devices = &DeviceRegistry{
+		devices: map[string]pairedDevice{"road-viewer": {Scope: "ui"}},
+		auth:    map[string]*deviceAuthorization{"road-viewer": authorization},
+	}
+	peer, feed, ssrc := newReceiverReportPeer(t, server, 4001, "road-viewer", "wide", Primary)
+	defer peer.Close()
+	newReport := func(lost uint8) {
+		peer.handleRTCPFeedback(feed, []rtcp.Packet{&rtcp.ReceiverReport{Reports: []rtcp.ReceptionReport{{
+			SSRC: ssrc, FractionLost: lost,
+		}}}})
+	}
+	newReport(200)
+	row, _ := findReceiverFeedback(server.ReceiverFeedbackSnapshot(server.broker.DemandSnapshot()), "wide", Primary)
+	if row.HasData || row.Reporters != 0 {
+		t.Fatalf("UI-only device contributed a road-feed report: %+v", row)
+	}
+
+	authorization.mu.Lock()
+	authorization.scope = "road"
+	authorization.mu.Unlock()
+	newReport(80)
+	row, _ = findReceiverFeedback(server.ReceiverFeedbackSnapshot(server.broker.DemandSnapshot()), "wide", Primary)
+	if !row.HasData || row.Reporters != 1 || row.WorstLossPPM == nil || *row.WorstLossPPM != 312_500 {
+		t.Fatalf("road-authorized device report was not recorded: %+v", row)
+	}
+
+	authorization.mu.Lock()
+	authorization.scope = "ui"
+	authorization.mu.Unlock()
+	row, _ = findReceiverFeedback(server.ReceiverFeedbackSnapshot(server.broker.DemandSnapshot()), "wide", Primary)
+	if row.HasData || row.Reporters != 0 || row.Subscribers != 1 {
+		t.Fatalf("revoked road scope remained in congestion aggregation: %+v", row)
+	}
+}
+
+func TestReceiverReportStorageHasHardBound(t *testing.T) {
+	server := NewServer(NewBroker())
+	defer server.Close()
+	server.devices = &DeviceRegistry{
+		devices: map[string]pairedDevice{"authenticated": {Scope: "road"}},
+		auth:    map[string]*deviceAuthorization{"authenticated": {active: true, scope: "road"}},
+	}
+	feed := &peerFeed{request: requestFeed{ID: "ui", Profile: Primary}}
+	for id := uint64(1); id <= maxReceiverReportEntries+1; id++ {
+		peer := &peerSession{id: id, server: server, deviceID: "authenticated"}
+		server.mu.Lock()
+		server.peers[id] = peer
+		server.mu.Unlock()
+		server.recordReceiverReport(peer, feed, uint8(id))
+	}
+	if got := len(server.receiverReports); got != maxReceiverReportEntries {
+		t.Fatalf("receiver report storage grew to %d entries, limit %d", got, maxReceiverReportEntries)
+	}
+	if rows := server.ReceiverFeedbackSnapshot(server.broker.DemandSnapshot()); len(rows) != 6 {
+		t.Fatalf("aggregate API returned %d rows, expected fixed six", len(rows))
+	}
+	// These are synthetic identity-only peers without Pion connections; remove
+	// them before Server.Close, which owns closing real peer sessions.
+	server.mu.Lock()
+	clear(server.peers)
+	server.mu.Unlock()
+}
+
 func TestPLIAndFIRBecomePerFeedProfileRequests(t *testing.T) {
 	server := NewServer(NewBroker())
 	peer := &peerSession{server: server}

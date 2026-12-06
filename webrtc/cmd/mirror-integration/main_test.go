@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -128,6 +129,7 @@ func TestIntegrationReadinessAndDemandAreLoopbackOnlyAndDriverFiltered(t *testin
 	var demandResponse struct {
 		Feeds            []webrtcmirror.SubscriberDemand `json:"feeds"`
 		KeyframeRequests []webrtcmirror.KeyframeRequest  `json:"keyframe_requests"`
+		ReceiverFeedback []webrtcmirror.ReceiverFeedback `json:"receiver_feedback"`
 	}
 	if err := json.Unmarshal(response.Body.Bytes(), &demandResponse); err != nil {
 		t.Fatal(err)
@@ -137,6 +139,31 @@ func TestIntegrationReadinessAndDemandAreLoopbackOnlyAndDriverFiltered(t *testin
 	}
 	if len(demandResponse.KeyframeRequests) != 0 {
 		t.Fatalf("unexpected startup feedback: %#v", demandResponse.KeyframeRequests)
+	}
+	if len(demandResponse.ReceiverFeedback) != 6 {
+		t.Fatalf("receiver feedback must be bounded to three public feeds × two profiles; got %d",
+			len(demandResponse.ReceiverFeedback))
+	}
+	for _, feedback := range demandResponse.ReceiverFeedback {
+		if feedback.Feed == "driver" || feedback.HasData || feedback.Reporters != 0 ||
+			feedback.WorstLossPPM != nil || feedback.AgeMS != nil || feedback.Source != "dtls-srtp-rtcp-rr" {
+			t.Fatalf("empty receiver feedback row is invalid or leaks data: %+v", feedback)
+		}
+		var subscribers int
+		for _, demand := range demandResponse.Feeds {
+			if demand.Feed == feedback.Feed && demand.Profile == feedback.Profile {
+				subscribers = demand.Subscribers
+				break
+			}
+		}
+		if feedback.Subscribers != subscribers || feedback.Revision != 0 {
+			t.Fatalf("no-data feedback mismatches current stream demand or revision: %+v", feedback)
+		}
+	}
+	for _, forbidden := range []string{"device", "peer", "address", "token", "label", "192.0.2."} {
+		if strings.Contains(strings.ToLower(response.Body.String()), forbidden) {
+			t.Fatalf("demand response leaked forbidden receiver identity field %q", forbidden)
+		}
 	}
 	for _, demand := range demandResponse.Feeds {
 		if demand.Feed == "driver" {

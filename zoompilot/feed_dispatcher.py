@@ -14,6 +14,7 @@ import json
 import math
 import os
 from pathlib import Path
+import queue
 import signal
 import socket
 import subprocess
@@ -37,6 +38,7 @@ from zoompilot.ffmpeg_backend import (
 from zoompilot.native_v4l2_backend import (
     NativeV4L2Error,
     NativeV4L2Session,
+    MIN_BITRATE_BPS,
     PRODUCT_DEVICE,
     target_bitrate_bps,
     validate_helper_runtime,
@@ -53,6 +55,18 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_UI_SOCKET = "/data/5w-comma-mirror/ui.sock"
 MAX_ENCODER_PROCESSES = 3
 MAX_NATIVE_ENCODER_PROCESSES = 1
+RECEIVER_FEEDBACK_SOURCE = "dtls-srtp-rtcp-rr"
+MAX_RECEIVER_FEEDBACK_AGE_MS = 3000
+HIGH_RECEIVER_LOSS_PPM = 50_000
+SEVERE_RECEIVER_LOSS_PPM = 200_000
+LOW_RECEIVER_LOSS_PPM = 10_000
+BITRATE_MIN_CADENCE_SECONDS = 5.0
+BITRATE_RECOVERY_HOLD_SECONDS = 15.0
+BITRATE_DECREASE_NUMERATOR = 3
+BITRATE_DECREASE_DENOMINATOR = 4
+BITRATE_RECOVERY_NUMERATOR = 11
+BITRATE_RECOVERY_DENOMINATOR = 10
+BITRATE_MIN_BASE_FRACTION = 4
 MAX_CMIP_RECORD_BYTES = 8 * 1024 * 1024
 POLL_INTERVAL_SECONDS = 0.01
 DEMAND_POLL_SECONDS = 0.20
@@ -605,6 +619,20 @@ class _ActiveFeed:
     last_source_epoch: str | None = None
 
 
+@dataclass
+class _ReceiverRateState:
+    session: object
+    base_bps: int
+    current_bps: int
+    minimum_bps: int
+    last_revision: int = 0
+    high_loss_reports: int = 0
+    low_loss_since: float | None = None
+    last_adjustment_at: float = -1e30
+    pending_bps: int | None = None
+    control_failed: bool = False
+
+
 class FeedDispatcher:
     """Demand-reconciled latest-only dispatch from FeedCoordinator to CMIP."""
 
@@ -630,8 +658,18 @@ class FeedDispatcher:
         self._profile_decisions: dict[tuple[str, object], str] = {}
         self._profile_subscribers: dict[tuple[str, object], int] = {}
         self._pending_keyframes: set[tuple[str, object]] = set()
+        self._receiver_feedback: dict[tuple[str, object], dict] = {}
+        self._receiver_rate: dict[tuple[str, object], _ReceiverRateState] = {}
+        self._bitrate_work: queue.Queue = queue.Queue(maxsize=1)
+        self._bitrate_lock = threading.Lock()
+        self._bitrate_job: tuple | None = None
+        self._bitrate_result: tuple | None = None
+        self._bitrate_worker: threading.Thread | None = None
+        self._closed = False
 
     def reconcile(self, demand: dict) -> None:
+        self._consume_bitrate_result()
+        self._receiver_feedback = _parse_receiver_feedback(demand)
         requested = _parse_demand(demand)
         keyframe_requests = _parse_keyframe_requests(demand)
         admitted, decisions = self._plan_admission(requested)
@@ -698,6 +736,150 @@ class FeedDispatcher:
                 self.last_errors.pop(feed_id, None)
                 self._retry_after.pop(feed_id, None)
         self._deliver_pending_keyframes()
+        self._update_receiver_bitrate()
+
+    def _consume_bitrate_result(self) -> None:
+        with self._bitrate_lock:
+            result = self._bitrate_result
+            self._bitrate_result = None
+        if result is None:
+            return
+        key, session, target_bps, actual_bps, _error = result
+        state = self._receiver_rate.get(key)
+        if state is None or state.session is not session:
+            return
+        state.pending_bps = None
+        if actual_bps == target_bps:
+            state.current_bps = actual_bps
+        else:
+            state.current_bps = getattr(session, "bitrate_bps", state.current_bps)
+            state.control_failed = True
+            self.last_errors[key[0]] = "native_bitrate_update_failed"
+
+    def _bitrate_worker_main(self) -> None:
+        while True:
+            try:
+                job = self._bitrate_work.get(timeout=0.25)
+            except queue.Empty:
+                if self._closed:
+                    return
+                continue
+            if job is None:
+                self._bitrate_work.task_done()
+                return
+            key, session, target_bps = job
+            actual_bps = None
+            error = None
+            try:
+                if self._closed:
+                    raise NativeV4L2Error("dispatcher closed during bitrate update")
+                actual_bps = session.set_bitrate(target_bps)
+                if actual_bps != target_bps:
+                    raise NativeV4L2Error("native bitrate readback did not match request")
+            except Exception as exc:
+                error = _error_name(exc)
+            with self._bitrate_lock:
+                self._bitrate_result = (key, session, target_bps, actual_bps, error)
+                self._bitrate_job = None
+            self._bitrate_work.task_done()
+            if self._closed:
+                return
+
+    def _queue_bitrate_update(self, key, state: _ReceiverRateState, target_bps: int, now: float) -> bool:
+        if self._closed or target_bps == state.current_bps:
+            return False
+        with self._bitrate_lock:
+            if self._bitrate_job is not None or self._bitrate_result is not None:
+                return False
+            job = (key, state.session, target_bps)
+            try:
+                self._bitrate_work.put_nowait(job)
+            except queue.Full:
+                return False
+            self._bitrate_job = job
+            worker = self._bitrate_worker
+            if worker is None or not worker.is_alive():
+                worker = threading.Thread(
+                    target=self._bitrate_worker_main,
+                    name="cm-bitrate-control",
+                    daemon=True,
+                )
+                self._bitrate_worker = worker
+                worker.start()
+        state.pending_bps = target_bps
+        state.last_adjustment_at = now
+        return True
+
+    def _update_receiver_bitrate(self) -> None:
+        """Adapt one shared native feed only from fresh authenticated RTCP RR data."""
+        live_sessions = {
+            (feed_id, profile): session
+            for feed_id, active in self.active.items()
+            for profile, session in active.encoders.items()
+        }
+        for key, state in list(self._receiver_rate.items()):
+            if live_sessions.get(key) is not state.session:
+                del self._receiver_rate[key]
+
+        if self.encoder_backend != "native-v4l2":
+            return
+        now = time.monotonic()
+        for key, session in live_sessions.items():
+            if key[0] not in PUBLIC_FEEDS or not callable(getattr(session, "set_bitrate", None)):
+                continue
+            initial_bps = getattr(session, "bitrate_bps", None)
+            if type(initial_bps) is not int or initial_bps < MIN_BITRATE_BPS:
+                continue
+            rate = self._receiver_rate.get(key)
+            if rate is None or rate.session is not session:
+                rate = _ReceiverRateState(
+                    session=session,
+                    base_bps=initial_bps,
+                    current_bps=initial_bps,
+                    minimum_bps=min(initial_bps, max(MIN_BITRATE_BPS, initial_bps // BITRATE_MIN_BASE_FRACTION)),
+                )
+                self._receiver_rate[key] = rate
+            if rate.control_failed:
+                continue
+
+            subscribers = self._profile_subscribers.get(key, 0)
+            feedback = self._receiver_feedback.get(key)
+            if (feedback is None or subscribers <= 0 or
+                    feedback["subscribers"] != subscribers or
+                    feedback["age_ms"] > MAX_RECEIVER_FEEDBACK_AGE_MS):
+                rate.high_loss_reports = 0
+                rate.low_loss_since = None
+                continue
+
+            revision = feedback["revision"]
+            if revision <= rate.last_revision:
+                continue
+            rate.last_revision = revision
+            loss = feedback["worst_loss_ppm"]
+            if loss >= HIGH_RECEIVER_LOSS_PPM:
+                rate.high_loss_reports += 1
+                rate.low_loss_since = None
+            elif loss <= LOW_RECEIVER_LOSS_PPM and feedback["reporters"] == subscribers:
+                rate.high_loss_reports = 0
+                if rate.low_loss_since is None:
+                    rate.low_loss_since = now
+            else:
+                rate.high_loss_reports = 0
+                rate.low_loss_since = None
+
+            if rate.pending_bps is not None or now - rate.last_adjustment_at < BITRATE_MIN_CADENCE_SECONDS:
+                continue
+            if (loss >= SEVERE_RECEIVER_LOSS_PPM or rate.high_loss_reports >= 2):
+                target = max(rate.minimum_bps,
+                             rate.current_bps * BITRATE_DECREASE_NUMERATOR // BITRATE_DECREASE_DENOMINATOR)
+                if target < rate.current_bps and self._queue_bitrate_update(key, rate, target, now):
+                    rate.high_loss_reports = 0
+            elif (rate.low_loss_since is not None and
+                  now - rate.low_loss_since >= BITRATE_RECOVERY_HOLD_SECONDS):
+                target = min(rate.base_bps,
+                             rate.current_bps * BITRATE_RECOVERY_NUMERATOR // BITRATE_RECOVERY_DENOMINATOR)
+                if target > rate.current_bps and self._queue_bitrate_update(key, rate, target, now):
+                    rate.low_loss_since = now
 
     def _deliver_pending_keyframes(self) -> None:
         """Pass coalesced PLI/FIR requests only to live, matching encoders."""
@@ -1160,6 +1342,7 @@ class FeedDispatcher:
     def _close_encoder(self, feed_id: str, state: _ActiveFeed, profile) -> None:
         state.epochs.pop(profile, None)
         session = state.encoders.pop(profile, None)
+        self._receiver_rate.pop((feed_id, profile), None)
         if session is not None:
             session.close()
             if not session.reaped:
@@ -1175,6 +1358,7 @@ class FeedDispatcher:
         self._schedule_retry(feed_id)
 
     def close(self) -> None:
+        self._closed = True
         sync_streams = getattr(self.publisher, "sync_streams", None)
         if callable(sync_streams):
             sync_streams(set())
@@ -1208,6 +1392,55 @@ def _parse_demand(value: dict) -> dict[str, dict]:
         if count > 0:
             parsed.setdefault(feed_id, {})[profiles[profile_name]] = count
     return parsed
+
+
+def _parse_receiver_feedback(value: dict) -> dict[tuple[str, object], dict]:
+    """Accept only bounded, fresh aggregates derived by the authenticated Go peer."""
+    rows = value.get("receiver_feedback") if isinstance(value, dict) else None
+    if not isinstance(rows, list) or len(rows) > len(PUBLIC_FEEDS) * 2:
+        return {}
+    profile_map = {"primary": PRIMARY, "secondary": SECONDARY}
+    result = {}
+    rejected = set()
+    for row in rows:
+        if not isinstance(row, dict) or row.get("source") != RECEIVER_FEEDBACK_SOURCE:
+            continue
+        feed = row.get("feed")
+        profile_name = row.get("profile")
+        if not isinstance(feed, str) or feed not in PUBLIC_FEEDS or not isinstance(profile_name, str):
+            continue
+        profile = profile_map.get(profile_name)
+        if profile is None:
+            continue
+        key = (feed, profile)
+        if key in result or key in rejected:
+            result.pop(key, None)
+            rejected.add(key)
+            continue
+        # Treat a malformed first row and a later valid duplicate as ambiguous
+        # too. Local bridge corruption must never choose a winner by order.
+        rejected.add(key)
+        loss = row.get("worst_loss_ppm")
+        reporters = row.get("reporters")
+        subscribers = row.get("subscribers")
+        revision = row.get("revision")
+        age_ms = row.get("age_ms")
+        if (type(loss) is not int or not 0 <= loss <= 1_000_000 or
+                type(reporters) is not int or not 1 <= reporters <= 128 or
+                type(subscribers) is not int or not 1 <= subscribers <= 1024 or
+                reporters > subscribers or
+                type(revision) is not int or not 1 <= revision <= 0x7FFFFFFFFFFFFFFF or
+                type(age_ms) is not int or not 0 <= age_ms <= MAX_RECEIVER_FEEDBACK_AGE_MS):
+            continue
+        result[key] = {
+            "worst_loss_ppm": loss,
+            "reporters": reporters,
+            "subscribers": subscribers,
+            "revision": revision,
+            "age_ms": age_ms,
+        }
+        rejected.discard(key)
+    return result
 
 
 def _parse_keyframe_requests(value: dict) -> set[tuple[str, object]]:

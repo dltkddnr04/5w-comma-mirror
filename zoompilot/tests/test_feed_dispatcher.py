@@ -351,6 +351,229 @@ class KeyframeFeedbackTests(unittest.TestCase):
         self.assertFalse(dispatcher._pending_keyframes)
 
 
+class FakeNativeBitrateSession:
+    def __init__(self, bitrate_bps):
+        self.bitrate_bps = bitrate_bps
+        self.calls = []
+        self.reaped = False
+        self._lock = threading.Lock()
+        self._expected_calls = deque()
+        self.closed_event = threading.Event()
+        self.fail_next = False
+
+    def expect_call(self):
+        """Register a completion signal before queuing asynchronous work."""
+        event = threading.Event()
+        with self._lock:
+            self._expected_calls.append(event)
+        return event
+
+    def set_bitrate(self, bitrate_bps):
+        with self._lock:
+            self.calls.append(bitrate_bps)
+            fail = self.fail_next
+            self.fail_next = False
+            if fail:
+                event = self._expected_calls.popleft() if self._expected_calls else None
+                if event is not None:
+                    event.set()
+                raise RuntimeError("synthetic bitrate rejection; prior rate retained")
+            self.bitrate_bps = bitrate_bps
+            event = self._expected_calls.popleft() if self._expected_calls else None
+        if event is not None:
+            event.set()
+        return bitrate_bps
+
+    def close(self):
+        self.reaped = True
+        self.closed_event.set()
+
+    def wait_for_call(self, event):
+        self.assert_event(event, "native bitrate worker did not complete the update")
+
+    @staticmethod
+    def assert_event(event, message):
+        if not event.wait(1.0):
+            raise AssertionError(message)
+
+    def call_count(self):
+        with self._lock:
+            return len(self.calls)
+
+
+class ReceiverBitrateFeedbackTests(unittest.TestCase):
+    def setUp(self):
+        FakePersistentSession.instances = []
+        self.session = FakeNativeBitrateSession(1_200_000)
+        self.coordinator = FakeCoordinator({})
+        self.dispatcher = FeedDispatcher(
+            self.coordinator, FakePublisher(), encoder="unused",
+            encoder_binary=Path("/synthetic/native-helper"),
+        )
+        self.dispatcher.active["ui"] = _ActiveFeed(
+            lease=("ui", PRIMARY, 1), profiles={PRIMARY: 2}, last_sent={},
+            last_submitted={}, ready_profiles=set(), encoders={PRIMARY: self.session},
+            epochs={}, profile_retry={},
+        )
+
+    def tearDown(self):
+        self.dispatcher.close()
+        self.assertTrue(self.session.closed_event.wait(1.0),
+                        "dispatcher teardown did not release the fake native session")
+
+    @staticmethod
+    def feedback(*, feed="ui", profile="primary", loss=250_000, reporters=1,
+                 subscribers=2, revision=1, age_ms=0, source="dtls-srtp-rtcp-rr"):
+        return {
+            "source": source, "feed": feed, "profile": profile,
+            "worst_loss_ppm": loss, "reporters": reporters,
+            "subscribers": subscribers, "revision": revision, "age_ms": age_ms,
+        }
+
+    def reconcile_feedback(self, rows):
+        self.dispatcher.reconcile({
+            "feeds": [{"id": "ui", "profile": "primary", "subscribers": 2}],
+            "receiver_feedback": rows,
+        })
+
+    def wait_for_worker(self):
+        self.dispatcher._bitrate_work.join()
+
+    def test_fresh_distinct_loss_revisions_are_cadenced_and_duplicates_ignored(self):
+        now = [10.0]
+        with patch("zoompilot.feed_dispatcher.time.monotonic", side_effect=lambda: now[0]):
+            first = self.feedback(revision=1, loss=60_000)
+            self.reconcile_feedback([first])
+            self.wait_for_worker()
+            self.reconcile_feedback([first])  # Consume the worker result.
+            self.assertEqual(self.session.call_count(), 0,
+                             "one high-loss report is insufficient to lower bitrate")
+
+            # A repeated report cannot be counted as new evidence.
+            now[0] += 0.1
+            self.reconcile_feedback([first])
+            self.wait_for_worker()
+            self.assertEqual(self.session.call_count(), 0)
+
+            # A second distinct high-loss report permits the first decrease.
+            now[0] += 0.1
+            first_done = self.session.expect_call()
+            self.reconcile_feedback([self.feedback(revision=2, loss=60_000)])
+            self.session.wait_for_call(first_done)
+            self.wait_for_worker()
+            self.assertEqual(self.session.call_count(), 1)
+            lowered = self.session.bitrate_bps
+            self.assertLess(lowered, 1_200_000)
+
+            # A fresh high-loss revision inside the control cadence is deferred.
+            now[0] += 0.1
+            self.reconcile_feedback([self.feedback(revision=3, loss=60_000)])
+            self.wait_for_worker()
+            self.assertEqual(self.session.call_count(), 1)
+
+            # Duplicates remain ignored after the cadence window as well.
+            now[0] += 120
+            self.reconcile_feedback([self.feedback(revision=3, loss=60_000)])
+            self.wait_for_worker()
+            self.assertEqual(self.session.call_count(), 1)
+
+            # The later distinct report completes the pair and triggers one more update.
+            now[0] += 0.1
+            next_done = self.session.expect_call()
+            self.reconcile_feedback([self.feedback(revision=4, loss=60_000)])
+            self.session.wait_for_call(next_done)
+            self.wait_for_worker()
+            self.reconcile_feedback([self.feedback(revision=4, loss=60_000)])  # Consume worker result.
+            self.assertEqual(self.session.call_count(), 2)
+            self.assertLess(self.session.bitrate_bps, lowered)
+
+    def test_low_loss_recovers_only_with_fresh_reports_from_all_subscribers(self):
+        now = [20.0]
+        with patch("zoompilot.feed_dispatcher.time.monotonic", side_effect=lambda: now[0]):
+            self.reconcile_feedback([self.feedback(revision=1, loss=60_000, reporters=1)])
+            self.wait_for_worker()
+            self.assertEqual(self.session.call_count(), 0)
+            lower_done = self.session.expect_call()
+            self.reconcile_feedback([self.feedback(revision=2, loss=60_000, reporters=1)])
+            self.session.wait_for_call(lower_done)
+            self.wait_for_worker()
+            self.reconcile_feedback([self.feedback(revision=2, loss=60_000, reporters=1)])
+            lowered = self.session.bitrate_bps
+            self.assertLess(lowered, 1_200_000)
+
+            now[0] += 120
+            self.reconcile_feedback([self.feedback(revision=3, loss=0, reporters=1)])
+            self.wait_for_worker()
+            self.assertEqual(self.session.call_count(), 1)
+            self.assertEqual(self.session.bitrate_bps, lowered,
+                             "partial low-loss reports must not raise bitrate")
+
+            now[0] += 120
+            self.reconcile_feedback([self.feedback(revision=4, loss=0, reporters=2)])
+            self.wait_for_worker()
+            self.assertEqual(self.session.call_count(), 1,
+                             "recovery must wait through a low-loss hold period")
+
+            now[0] += 16
+            recovery_done = self.session.expect_call()
+            self.reconcile_feedback([self.feedback(revision=5, loss=0, reporters=2)])
+            self.session.wait_for_call(recovery_done)
+            self.wait_for_worker()
+            self.reconcile_feedback([self.feedback(revision=5, loss=0, reporters=2)])
+            self.assertGreater(self.session.bitrate_bps, lowered,
+                               "complete fresh low-loss reports should permit slow recovery")
+
+    def test_stale_missing_malformed_or_untrusted_feedback_is_ignored(self):
+        invalid = [
+            self.feedback(revision=1, age_ms=10_000),
+            self.feedback(revision=2, source="client-supplied-rr"),
+            self.feedback(revision="3"),
+            self.feedback(revision=4, loss=-1),
+            self.feedback(revision=5, reporters=0),
+            self.feedback(revision=6, reporters=3),
+            self.feedback(revision=0),
+            self.feedback(feed="driver", revision=6),
+            self.feedback(feed="wide", revision=7),
+            self.feedback(profile="secondary", revision=7),
+        ]
+        for row in invalid:
+            with self.subTest(row=row):
+                self.reconcile_feedback([row])
+                self.wait_for_worker()
+        duplicate = self.feedback(revision=20)
+        self.reconcile_feedback([duplicate, duplicate])
+        malformed_first = self.feedback(revision="bad")
+        self.reconcile_feedback([malformed_first, self.feedback(revision=21)])
+        self.reconcile_feedback([self.feedback(profile={"unexpected": "mapping"})])
+        self.wait_for_worker()
+        self.reconcile_feedback([])
+        self.wait_for_worker()
+        self.assertEqual(self.session.call_count(), 0)
+        self.assertEqual(self.session.bitrate_bps, 1_200_000)
+
+    def test_control_rejection_disables_retries_for_this_encoder_session(self):
+        now = [30.0]
+        self.session.fail_next = True
+        with patch("zoompilot.feed_dispatcher.time.monotonic", side_effect=lambda: now[0]):
+            first = self.feedback(revision=1, loss=60_000)
+            self.reconcile_feedback([first])
+            self.wait_for_worker()
+            self.reconcile_feedback([first])  # Consume the failed result.
+            self.session.expect_call()
+            self.reconcile_feedback([self.feedback(revision=2, loss=60_000)])
+            self.wait_for_worker()
+            self.reconcile_feedback([self.feedback(revision=2, loss=60_000)])
+            self.assertEqual(self.session.bitrate_bps, 1_200_000)
+            self.assertEqual(self.dispatcher.last_errors.get("ui"), "native_bitrate_update_failed")
+
+            now[0] += 120
+            self.reconcile_feedback([self.feedback(revision=3, loss=250_000)])
+            self.wait_for_worker()
+            self.assertEqual(self.session.call_count(), 1,
+                             "a rejected control must not be retried for this encoder lifetime")
+            self.assertEqual(self.session.bitrate_bps, 1_200_000)
+
+
 class FeedDispatcherTests(unittest.TestCase):
     def test_installed_mici_control_socket_reaches_go_child_command(self):
         socket_path = Path("/data/5w-comma-mirror-webrtc/private/mici.sock")

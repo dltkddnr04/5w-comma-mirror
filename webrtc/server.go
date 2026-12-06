@@ -24,6 +24,8 @@ const (
 	MaxFeedsPerPeer            = 4
 	QueueCapacity              = 2
 	ConnectionEstablishTimeout = 15 * time.Second
+	ReceiverReportMaxAge       = 5 * time.Second
+	maxReceiverReportEntries   = MaxPeers * 3 // public feeds only, one profile/feed/peer
 )
 
 var canonicalFeedIDs = [...]string{"ui", "wide", "narrow", "driver"}
@@ -426,10 +428,38 @@ type Server struct {
 	peers            map[uint64]*peerSession
 	pendingPeers     map[uint64]*peerSession
 	keyframeRequests map[keyframeKey]struct{}
+	receiverReports  map[receiverReportKey]receiverReportSample
+	receiverRevision map[keyframeKey]uint64
 	pending          int
 	next             atomic.Uint64
 	closed           bool
 	mediaEnabled     bool
+}
+
+type receiverReportKey struct {
+	feed    string
+	profile Profile
+	peerID  uint64
+}
+
+type receiverReportSample struct {
+	fractionLost uint8
+	observedAt   time.Time
+}
+
+// ReceiverFeedback is an aggregate over fresh reports from active,
+// authenticated peers. It deliberately contains no peer identifier, address,
+// device label, or credential.
+type ReceiverFeedback struct {
+	Source       string  `json:"source"`
+	Feed         string  `json:"feed"`
+	Profile      Profile `json:"profile"`
+	HasData      bool    `json:"has_data"`
+	WorstLossPPM *uint32 `json:"worst_loss_ppm,omitempty"`
+	Reporters    int     `json:"reporters"`
+	Subscribers  int     `json:"subscribers"`
+	Revision     uint64  `json:"revision"`
+	AgeMS        *int64  `json:"age_ms,omitempty"`
 }
 
 type keyframeKey struct {
@@ -451,7 +481,112 @@ func NewServer(broker *Broker) *Server {
 	return &Server{
 		broker: broker, peers: make(map[uint64]*peerSession), pendingPeers: make(map[uint64]*peerSession), mediaEnabled: true,
 		keyframeRequests: make(map[keyframeKey]struct{}),
+		receiverReports:  make(map[receiverReportKey]receiverReportSample),
+		receiverRevision: make(map[keyframeKey]uint64),
 	}
+}
+
+// ReceiverFeedbackSnapshot returns at most one aggregate row per public
+// feed/profile. Only the latest fresh report from each active authenticated
+// peer contributes. Subscriber counts come from the current broker snapshot,
+// and report identities never leave this process.
+func (s *Server) ReceiverFeedbackSnapshot(demands []SubscriberDemand) []ReceiverFeedback {
+	now := time.Now()
+	s.mu.Lock()
+	subscribers := make(map[keyframeKey]int, len(demands))
+	for _, demand := range demands {
+		if demand.Feed != "driver" && validFeed(demand.Feed) && validProfile(demand.Profile) && demand.Subscribers >= 0 {
+			subscribers[keyframeKey{feed: demand.Feed, profile: demand.Profile}] = demand.Subscribers
+		}
+	}
+	peerDevices := make(map[uint64]string, len(s.peers))
+	for id, peer := range s.peers {
+		peerDevices[id] = peer.deviceID
+	}
+	samples := make(map[receiverReportKey]receiverReportSample, len(s.receiverReports))
+	for key, sample := range s.receiverReports {
+		if now.Sub(sample.observedAt) > ReceiverReportMaxAge {
+			delete(s.receiverReports, key)
+			continue
+		}
+		if _, activePeer := peerDevices[key.peerID]; !activePeer {
+			delete(s.receiverReports, key)
+			continue
+		}
+		samples[key] = sample
+	}
+	revisions := make(map[keyframeKey]uint64, len(s.receiverRevision))
+	for key, revision := range s.receiverRevision {
+		revisions[key] = revision
+	}
+	s.mu.Unlock()
+	inactive := make(map[receiverReportKey]receiverReportSample)
+	type aggregate struct {
+		count int
+		loss  uint8
+		age   time.Duration
+	}
+	aggregates := make(map[keyframeKey]aggregate, 6)
+	for key, sample := range samples {
+		if !s.deviceAllowsFeed(peerDevices[key.peerID], key.feed) {
+			inactive[key] = sample
+			continue
+		}
+		stream := keyframeKey{feed: key.feed, profile: key.profile}
+		value := aggregates[stream]
+		value.count++
+		if sample.fractionLost > value.loss {
+			value.loss = sample.fractionLost
+		}
+		if age := now.Sub(sample.observedAt); age > value.age {
+			value.age = age
+		}
+		aggregates[stream] = value
+	}
+	if len(inactive) > 0 {
+		s.mu.Lock()
+		for key, sample := range inactive {
+			if current, exists := s.receiverReports[key]; exists && current == sample {
+				delete(s.receiverReports, key)
+			}
+		}
+		s.mu.Unlock()
+	}
+	out := make([]ReceiverFeedback, 0, 6)
+	for _, feed := range canonicalFeedIDs[:3] {
+		for _, profile := range []Profile{Primary, Secondary} {
+			stream := keyframeKey{feed: feed, profile: profile}
+			row := ReceiverFeedback{Source: "dtls-srtp-rtcp-rr", Feed: feed, Profile: profile,
+				Subscribers: subscribers[stream], Revision: revisions[stream]}
+			if value := aggregates[stream]; value.count > 0 {
+				worst := uint32(value.loss) * 1_000_000 / 256
+				age := value.age.Milliseconds()
+				row.HasData = true
+				row.WorstLossPPM = &worst
+				row.Reporters = value.count
+				row.AgeMS = &age
+			}
+			out = append(out, row)
+		}
+	}
+	return out
+}
+
+func (s *Server) recordReceiverReport(peer *peerSession, feed *peerFeed, fractionLost uint8) {
+	if peer == nil || feed == nil || feed.request.ID == "driver" || peer.deviceID == "" ||
+		!validFeed(feed.request.ID) || !validProfile(feed.request.Profile) || !s.deviceAllowsFeed(peer.deviceID, feed.request.ID) {
+		return
+	}
+	s.mu.Lock()
+	if !s.closed && s.peers[peer.id] == peer {
+		key := receiverReportKey{feed: feed.request.ID, profile: feed.request.Profile, peerID: peer.id}
+		if _, exists := s.receiverReports[key]; exists || len(s.receiverReports) < maxReceiverReportEntries {
+			s.receiverReports[key] = receiverReportSample{fractionLost: fractionLost, observedAt: time.Now()}
+			stream := keyframeKey{feed: feed.request.ID, profile: feed.request.Profile}
+			s.receiverRevision[stream]++
+		}
+	}
+	s.mu.Unlock()
 }
 
 // SetMediaEnabled controls only WebRTC media admission. Disabling closes all
@@ -592,6 +727,10 @@ func (s *Server) deviceActive(id string) bool {
 		return id == ""
 	}
 	return s.devices.Has(id)
+}
+
+func (s *Server) deviceAllowsFeed(id, feed string) bool {
+	return id != "" && s.devices != nil && s.devices.AllowsFeeds(id, []string{feed})
 }
 
 // ActiveViewers reports established WebRTC sessions, not HTTP connections.
@@ -1226,10 +1365,30 @@ func (p *peerSession) readRTCP(feed *peerFeed) {
 }
 
 func (p *peerSession) handleRTCPFeedback(feed *peerFeed, packets []rtcp.Packet) {
+	if feed == nil || feed.request.ID == "driver" {
+		return
+	}
+	var expectedSSRC uint32
+	if feed.sender != nil {
+		parameters := feed.sender.GetParameters()
+		if len(parameters.Encodings) == 1 {
+			expectedSSRC = uint32(parameters.Encodings[0].SSRC)
+		}
+	}
 	for _, packet := range packets {
-		switch packet.(type) {
+		switch report := packet.(type) {
 		case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
 			p.server.requestKeyframe(feed.request.ID, feed.request.Profile)
+		case *rtcp.ReceiverReport:
+			if expectedSSRC == 0 {
+				continue
+			}
+			for _, block := range report.Reports {
+				if block.SSRC == expectedSSRC {
+					p.server.recordReceiverReport(p, feed, block.FractionLost)
+					break
+				}
+			}
 		}
 	}
 }
@@ -1259,6 +1418,11 @@ func (p *peerSession) Close() {
 		p.server.mu.Lock()
 		delete(p.server.peers, p.id)
 		delete(p.server.pendingPeers, p.id)
+		for key := range p.server.receiverReports {
+			if key.peerID == p.id {
+				delete(p.server.receiverReports, key)
+			}
+		}
 		p.server.mu.Unlock()
 	})
 }
@@ -1271,6 +1435,8 @@ func (s *Server) Close() {
 	}
 	s.closed = true
 	clear(s.keyframeRequests)
+	clear(s.receiverReports)
+	clear(s.receiverRevision)
 	peers := make([]*peerSession, 0, len(s.peers)+len(s.pendingPeers))
 	for _, p := range s.peers {
 		peers = append(peers, p)
