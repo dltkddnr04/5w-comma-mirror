@@ -73,6 +73,8 @@ class HostAcceptanceWorkflowTests(unittest.TestCase):
         self.assertIn("host-acceptance.json", self.candidate)
 
     def test_product_ui_smoke_is_manual_and_does_not_gate_candidate(self):
+        self.assertIn("group: webrtc-jni-validation-${{ github.event_name }}-${{ github.ref }}",
+                      self.workflow)
         self.assertIn("run_api19_product_ui_smoke", self.workflow)
         self.assertRegex(self.workflow,
                          r"(?s)run_api19_product_ui_smoke:.*?default:\s*false.*?type:\s*boolean")
