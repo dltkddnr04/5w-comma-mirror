@@ -20,7 +20,7 @@ java_dir="$probe/java/com/nemesis/viewer/diagnostic"
 viewer="$repo/android/webrtc-product/java/com/nemesis/viewer"
 "$JAVA_HOME/bin/javac" --release 8 -d "$build/classes" \
     "$java_dir/NativeReceiver.java" "$java_dir/JniReceiveSmoke.java" \
-    "$viewer/LanOfferClient.java" "$viewer/ViewerSession.java" \
+    "$viewer/Discovery.java" "$viewer/LanOfferClient.java" "$viewer/ViewerSession.java" \
     "$repo/android/host-tests/com/nemesis/viewer/ViewerSessionTest.java"
 "$JAVA_HOME/bin/java" -cp "$build/classes" com.nemesis.viewer.ViewerSessionTest
 cat > "$build/java-receiver" <<'SH'

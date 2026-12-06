@@ -9,7 +9,7 @@ stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 mkdir "$stage/classes"
 javac --release 8 -classpath "$platform" -d "$stage/classes" \
-  "$repo/android/webrtc-product/java/com/nemesis/viewer/LanOfferClient.java" \
+  "$repo/android/webrtc-product/java/com/nemesis/viewer/Discovery.java" "$repo/android/webrtc-product/java/com/nemesis/viewer/LanOfferClient.java" \
   "$repo/android/tls-smoke/TlsSmoke.java"
 jar cf "$stage/classes.jar" -C "$stage/classes" .
 "$tools/d8" --lib "$platform" --min-api 19 --output "$stage" "$stage/classes.jar"

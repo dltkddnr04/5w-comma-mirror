@@ -33,7 +33,7 @@ mkdir -p "$stage/classes" "$stage/zip/lib/$abi"
 viewer="$repo/android/webrtc-product/java/com/nemesis/viewer"
 javac --release 8 -classpath "$platform" -d "$stage/classes" \
     "$probe/java/com/nemesis/viewer/diagnostic/"*.java \
-    "$viewer/LanOfferClient.java" "$viewer/ViewerSession.java"
+    "$viewer/Discovery.java" "$viewer/LanOfferClient.java" "$viewer/ViewerSession.java"
 jar cf "$stage/receiver.jar" -C "$stage/classes" .
 "$tools/d8" --min-api 19 --lib "$platform" --output "$stage/zip" "$stage/receiver.jar"
 "$tools/aapt2" link -I "$platform" --manifest "$probe/AndroidManifest.xml" \
