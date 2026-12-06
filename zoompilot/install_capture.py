@@ -108,6 +108,35 @@ def preserve_metadata(fd: int, original: os.stat_result) -> None:
   os.fchmod(fd, stat.S_IMODE(original.st_mode))
 
 
+def write_helper_content(output, content: bytes) -> None:
+  if output.write(content) != len(content):
+    raise OSError("short capture helper write")
+
+
+def stage_helper_atomically(path: Path, content: bytes, metadata_source: Path,
+                            created_helpers: list[tuple[Path, os.stat_result, bytes]]) -> None:
+  """Publish a complete helper without exposing a partial destination file."""
+  fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.zoompilot-", dir=path.parent)
+  temporary = Path(temporary_name)
+  try:
+    with os.fdopen(fd, "wb") as output:
+      write_helper_content(output, content)
+      output.flush()
+      preserve_metadata(output.fileno(), metadata_source.stat())
+      os.fsync(output.fileno())
+    staged_stat = os.stat(temporary, follow_symlinks=False)
+    # A hard link is atomic and fails if path already exists; unlike opening
+    # the destination directly, it never leaves a partially written helper
+    # at a path that a later install would mistake for an existing owner file.
+    os.link(temporary, path, follow_symlinks=False)
+    created_helpers.append((path, staged_stat, content))
+  finally:
+    try:
+      temporary.unlink()
+    except FileNotFoundError:
+      pass
+
+
 def modified_source(pristine: bytes) -> bytes:
   source = pristine.decode("utf-8")
   if MARKER in source:
@@ -172,13 +201,7 @@ def install(root: Path) -> None:
   try:
     # Establish ownership of every helper path before replacing renderer source.
     for helper, helper_bytes in helpers:
-      with helper.open("xb") as output:
-        created = os.fstat(output.fileno())
-        created_helpers.append((helper, created, helper_bytes))
-        output.write(helper_bytes)
-        output.flush()
-        preserve_metadata(output.fileno(), renderer.stat())
-        os.fsync(output.fileno())
+      stage_helper_atomically(helper, helper_bytes, renderer, created_helpers)
     replace_if_unchanged(renderer, source, updated)
     renderer_changed = True
     replace_if_unchanged(settings, settings_source, settings_updated)

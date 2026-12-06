@@ -103,6 +103,37 @@ class InstallerTests(unittest.TestCase):
       self.assertTrue(all(not (root / relative).exists()
                           for relative, _ in installer.managed_helpers()))
 
+  def test_partial_helper_write_never_publishes_or_leaves_staging_file(self):
+    with tempfile.TemporaryDirectory() as temp:
+      root = Path(temp)
+      renderer, settings = self._root(root)
+
+      original_write = installer.write_helper_content
+      helper_paths = [root / relative for relative, _ in installer.managed_helpers()]
+
+      def partial_write_then_fail(output, content):
+        if not helper_paths[0].exists():
+          return original_write(output, content)
+        self.assertFalse(helper_paths[1].exists())
+        output.write(content[:max(1, len(content) // 3)])
+        raise OSError("simulated interrupted helper write")
+
+      with patch.object(installer, "write_helper_content", side_effect=partial_write_then_fail):
+        with self.assertRaisesRegex(OSError, "interrupted helper write"):
+          installer.install(root)
+      self.assertEqual(renderer.read_bytes(), self.pristine)
+      self.assertEqual(settings.read_bytes(), self.settings_pristine)
+      self.assertTrue(all(not (root / relative).exists()
+                          for relative, _ in installer.managed_helpers()))
+      actual_files = sorted(path.relative_to(root).as_posix()
+                            for path in root.rglob("*") if path.is_file())
+      self.assertEqual(actual_files, sorted((renderer.relative_to(root).as_posix(),
+                                             settings.relative_to(root).as_posix())))
+      installer.install(root)
+      installer.uninstall(root)
+      self.assertEqual(renderer.read_bytes(), self.pristine)
+      self.assertEqual(settings.read_bytes(), self.settings_pristine)
+
   def test_settings_replace_failure_restores_renderer_and_owned_helpers(self):
     from unittest.mock import patch
     original = installer.replace_if_unchanged
