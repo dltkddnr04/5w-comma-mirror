@@ -437,7 +437,9 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --settle --name-match=kvm
           command -v sg >/dev/null
-          sg kvm -c 'bash -s' <<'API19_KVM_SMOKE'
+          # sg resets PATH on the hosted runner; retain setup-action tool paths.
+          export COMMA_API19_WORKFLOW_PATH="$PATH"
+          sg kvm -c 'PATH="${COMMA_API19_WORKFLOW_PATH:?}" exec /usr/bin/bash -s' <<'API19_KVM_SMOKE'
           set -euo pipefail
           if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
             echo 'API19_X86_SMOKE_BLOCKED: /dev/kvm exists but the runner still lacks read/write access after kvm-group setup' >&2
