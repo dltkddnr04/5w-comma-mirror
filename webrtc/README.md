@@ -55,24 +55,19 @@ RTP marker. It excludes capture, encoding, decoding, and display time.
 The integration publisher is built separately from `annexb-dev`. It accepts
 only CMIP records at its loopback publisher socket. The supervisor coordinates
 local subscriber demand with source leases and forwards encoded access units.
-For raw ZoomPilot UI and road demand, the dispatcher runs one persistent FFmpeg
-process per admitted feed/profile. The global cap of three includes processes
-being reaped. Its
-one-frame latest-input slot and one-AU output slot are bounded. FFmpeg tee
-writes packet length, order and Adler-32 metadata to a separate pipe before
-writing the matching Annex-B packet. The sender verifies both before mapping
-the packet to the original source sequence and timestamp.
-The process requests periodic IDRs and disables B-frame reordering. If the
-encoded output slot overruns, the subscriber is held until a fresh IDR with
-cached SPS/PPS restores its decoder chain. Demand removal, source epoch reset,
-staleness, and shutdown retire that process. Production remains explicitly
-`h264_v4l2m2m`; there is no software-encoder fallback. Synthetic checks opt in
-to `libx264` and do not establish V4L2 availability or device performance.
-This dispatcher still invokes FFmpeg; it is **not** the native Qualcomm V4L2
-backend. The reported target FFmpeg build lacks the persistent framing and
-encoder capabilities required here, so its real-source service must fail
-closed. The pinned upstream Qualcomm encoder requests High/CABAC while the
-viewer offer is Constrained Baseline. See
+For raw ZoomPilot UI and road demand, the production dispatcher uses the
+persistent native Qualcomm V4L2 helper. Its default hardware session cap is
+one, including processes still being reaped; host fixtures may exercise a
+larger synthetic budget. Input/output queues are bounded, and a stream is
+held until a fresh IDR with verified SPS/PPS restores its decoder chain after
+loss. Demand removal, source epoch reset, staleness, and shutdown retire the
+native helper. The staged sender includes shared H.264 parsing/profile code
+but does not include or import the FFmpeg test backend. The checkout retains
+an explicit `--synthetic --encoder libx264` path for host-only decoded-pixel
+and lifecycle tests; it is not a product encoder or fallback.
+
+The pinned upstream Qualcomm encoder requests High/CABAC while the viewer
+offer is Constrained Baseline. See
 [`ADR 0003`](../docs/adr/0003-native-v4l2-profile-and-buffer-gates.md) for the
 specific profile, USERPTR/fd lifetime, node-path, and parked verification gates.
 Wide and Narrow use read-only VisionIPC NV12 by default. The sender packs

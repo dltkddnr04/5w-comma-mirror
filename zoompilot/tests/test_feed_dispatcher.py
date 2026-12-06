@@ -591,7 +591,7 @@ class FeedDispatcherTests(unittest.TestCase):
         stderr = io.StringIO()
         with (patch("zoompilot.feed_dispatcher._run_generation") as run_generation,
               patch("zoompilot.feed_dispatcher.validate_helper_runtime") as validate_helper,
-              patch("zoompilot.feed_dispatcher.probe_backend") as probe_backend,
+              patch("zoompilot.ffmpeg_backend.probe_backend") as probe_backend,
               redirect_stderr(stderr)):
             with self.assertRaises(SystemExit) as raised:
                 dispatcher_main(["--probe-encode"])
@@ -606,7 +606,7 @@ class FeedDispatcherTests(unittest.TestCase):
         coordinator = FakeCoordinator({"ui": [raw_ui()]})
         publisher = FakePublisher()
         dispatcher = FeedDispatcher(coordinator, publisher, encoder="libx264", synthetic_test=True)
-        with patch("zoompilot.feed_dispatcher.PersistentH264Session", FakePersistentSession):
+        with patch("zoompilot.ffmpeg_backend.PersistentH264Session", FakePersistentSession):
             dispatcher.reconcile(demand("ui"))
             self.assertEqual(dispatcher.dispatch_once(), 0)
             self.assertEqual(len(FakePersistentSession.instances), 1)
@@ -625,7 +625,7 @@ class FeedDispatcherTests(unittest.TestCase):
         coordinator = FakeCoordinator({"ui": [raw_ui()], "wide": [h264_wide()]})
         publisher = FakePublisher()
         dispatcher = FeedDispatcher(coordinator, publisher, encoder="libx264", synthetic_test=True)
-        with patch("zoompilot.feed_dispatcher.PersistentH264Session", FakePersistentSession):
+        with patch("zoompilot.ffmpeg_backend.PersistentH264Session", FakePersistentSession):
             dispatcher.reconcile(demand("ui", "wide"))
             self.assertEqual(dispatcher.dispatch_once(), 1)
         self.assertEqual([unit.feed_id for unit in publisher.records], ["wide"])
@@ -647,7 +647,7 @@ class FeedDispatcherTests(unittest.TestCase):
         coordinator = FakeCoordinator({"ui": [raw_ui()]})
         publisher = FakePublisher()
         dispatcher = FeedDispatcher(coordinator, publisher, encoder="libx264", synthetic_test=True)
-        with patch("zoompilot.feed_dispatcher.PersistentH264Session", HighProfileSession):
+        with patch("zoompilot.ffmpeg_backend.PersistentH264Session", HighProfileSession):
             dispatcher.reconcile(demand("ui"))
             dispatcher.dispatch_once()
             self.assertEqual(dispatcher.dispatch_once(), 0)
@@ -659,7 +659,7 @@ class FeedDispatcherTests(unittest.TestCase):
         coordinator = FakeCoordinator({"ui": [raw_ui(4), raw_ui(1)]})
         publisher = FakePublisher()
         dispatcher = FeedDispatcher(coordinator, publisher, encoder="libx264", synthetic_test=True)
-        with patch("zoompilot.feed_dispatcher.PersistentH264Session", FakePersistentSession):
+        with patch("zoompilot.ffmpeg_backend.PersistentH264Session", FakePersistentSession):
             dispatcher.reconcile(demand("ui"))
             dispatcher.dispatch_once()
             first = FakePersistentSession.instances[0]
@@ -687,7 +687,7 @@ class FeedDispatcherTests(unittest.TestCase):
         })
         publisher = FakePublisher()
         dispatcher = FeedDispatcher(coordinator, publisher, encoder="libx264", synthetic_test=True)
-        with patch("zoompilot.feed_dispatcher.PersistentH264Session", FakePersistentSession):
+        with patch("zoompilot.ffmpeg_backend.PersistentH264Session", FakePersistentSession):
             dispatcher.reconcile(profile_demand(*rows))
             first = dispatcher.admission_snapshot()
             dispatcher.reconcile(profile_demand(*reversed(rows)))
@@ -731,7 +731,7 @@ class FeedDispatcherTests(unittest.TestCase):
             ("wide", "primary", 1), ("wide", "secondary", 1),
             ("narrow", "secondary", 1),
         )
-        with patch("zoompilot.feed_dispatcher.PersistentH264Session", FakePersistentSession):
+        with patch("zoompilot.ffmpeg_backend.PersistentH264Session", FakePersistentSession):
             dispatcher.reconcile(five)
             self.assertEqual({feed: set(state.profiles) for feed, state in dispatcher.active.items()}, {
                 "ui": {PRIMARY, SECONDARY}, "wide": {PRIMARY},
@@ -791,7 +791,7 @@ class FeedDispatcherTests(unittest.TestCase):
             for feed in ("narrow", "wide", "ui")
             for profile in ("secondary", "primary")
         ])
-        with patch("zoompilot.feed_dispatcher.PersistentH264Session", FakePersistentSession):
+        with patch("zoompilot.ffmpeg_backend.PersistentH264Session", FakePersistentSession):
             dispatcher.reconcile(wants)
             decisions = {(row["feed"], row["profile"]): row["decision"]
                          for row in dispatcher.admission_snapshot()["profiles"]}
@@ -819,7 +819,7 @@ class FeedDispatcherTests(unittest.TestCase):
         initial = profile_demand(
             ("ui", "primary", 1), ("wide", "secondary", 1), ("narrow", "secondary", 1),
         )
-        with patch("zoompilot.feed_dispatcher.PersistentH264Session", FakePersistentSession):
+        with patch("zoompilot.ffmpeg_backend.PersistentH264Session", FakePersistentSession):
             dispatcher.reconcile(initial)
             dispatcher.dispatch_once()
             old_ui_primary, old_wide_secondary, old_narrow_secondary = FakePersistentSession.instances
@@ -902,7 +902,7 @@ class FeedDispatcherTests(unittest.TestCase):
         publisher = FakePublisher()
         dispatcher = FeedDispatcher(coordinator, publisher, encoder="libx264", synthetic_test=True)
         wants = {"feeds": [{"id": "wide", "profile": "secondary", "subscribers": 2}]}
-        with patch("zoompilot.feed_dispatcher.PersistentH264Session", FakePersistentSession):
+        with patch("zoompilot.ffmpeg_backend.PersistentH264Session", FakePersistentSession):
             dispatcher.reconcile(wants)
             dispatcher.dispatch_once()
             dispatcher.dispatch_once()
@@ -927,7 +927,7 @@ class FeedDispatcherTests(unittest.TestCase):
             coordinator = FakeCoordinator({"ui": [raw_ui(4), raw_ui(1)]})
             dispatcher = FeedDispatcher(coordinator, FakePublisher(), encoder="libx264",
                                         synthetic_test=True, performance=trace)
-            with patch("zoompilot.feed_dispatcher.PersistentH264Session", FakePersistentSession):
+            with patch("zoompilot.ffmpeg_backend.PersistentH264Session", FakePersistentSession):
                 dispatcher.reconcile(demand("ui"))
                 dispatcher.dispatch_once()
                 dispatcher.dispatch_once()  # Reset source sequence and drop old output.
@@ -954,7 +954,7 @@ class FeedDispatcherTests(unittest.TestCase):
         coordinator = FakeCoordinator({"ui": [raw_ui(4)], "wide": []})
         publisher = FakePublisher()
         dispatcher = FeedDispatcher(coordinator, publisher, encoder="libx264", synthetic_test=True)
-        with patch("zoompilot.feed_dispatcher.PersistentH264Session", FakePersistentSession):
+        with patch("zoompilot.ffmpeg_backend.PersistentH264Session", FakePersistentSession):
             dispatcher.reconcile(demand("ui", "wide"))
             dispatcher.dispatch_once()
             first, = FakePersistentSession.instances
@@ -979,7 +979,7 @@ class FeedDispatcherTests(unittest.TestCase):
         coordinator = FakeCoordinator({"ui": [raw_ui()], "wide": []})
         publisher = FakePublisher()
         dispatcher = FeedDispatcher(coordinator, publisher, encoder="libx264", synthetic_test=True)
-        with patch("zoompilot.feed_dispatcher.PersistentH264Session", FakePersistentSession):
+        with patch("zoompilot.ffmpeg_backend.PersistentH264Session", FakePersistentSession):
             dispatcher.reconcile(demand("ui", "wide"))
             dispatcher.dispatch_once()
             first, = FakePersistentSession.instances

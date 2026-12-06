@@ -1,7 +1,10 @@
 import json
+import os
 from pathlib import Path
 import shutil
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch, Mock
@@ -89,6 +92,8 @@ class SenderStageTest(unittest.TestCase):
             self.assertFalse((root / "private/lan.json").exists())
             self.assertFalse((root / "private/approved").exists())
             self.assertFalse((root / "etc/systemd/system").exists())
+            self.assertNotIn("zoompilot/ffmpeg_backend.py", sender.SOURCES)
+            self.assertIn("zoompilot/h264_access_unit.py", sender.SOURCES)
             state = sender.status(root)
             manifest = json.loads((root / sender.MANIFEST).read_text())
             self.assertTrue(state["private_directory_empty"])
@@ -97,6 +102,24 @@ class SenderStageTest(unittest.TestCase):
             self.assertEqual(manifest["target"], {"os": "linux", "architecture": "arm64", "cgo": False})
             self.assertNotIn("private/lan.json", json.dumps(manifest))
             self.assertNotIn(sender.MANIFEST, manifest["files"])
+
+            # A clean production stage imports without loading the synthetic
+            # FFmpeg module, and its explicit fixture CLI fails closed because
+            # that test-only module is deliberately absent from the bundle.
+            env = dict(os.environ, PYTHONPATH=str(root), PYTHONDONTWRITEBYTECODE="1")
+            imported = subprocess.run(
+                [sys.executable, "-c", "import sys; import zoompilot.feed_dispatcher; "
+                 "assert 'zoompilot.ffmpeg_backend' not in sys.modules"],
+                cwd=root, env=env, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(imported.returncode, 0, imported.stderr)
+            synthetic = subprocess.run(
+                [sys.executable, "-m", "zoompilot.feed_dispatcher", "--synthetic",
+                 "--encoder", "libx264", "--probe-only"],
+                cwd=root, env=env, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(synthetic.returncode, 2)
+            self.assertIn("synthetic FFmpeg backend is not included", synthetic.stderr)
 
     def test_manifest_fails_closed_on_tamper_extra_files_and_private_state_is_excluded(self):
         with tempfile.TemporaryDirectory() as directory:

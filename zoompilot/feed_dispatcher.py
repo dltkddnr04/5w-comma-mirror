@@ -25,16 +25,9 @@ import uuid
 
 from comma.media_contract import ClockDomain, PRIMARY, SECONDARY, CapturedFrame
 from comma.media_ipc_v3 import EncodedEnvelope
+from zoompilot.h264_access_unit import H264StreamError, MAX_HEIGHT, MAX_RAW_BYTES, MAX_WIDTH
 from zoompilot.feed_coordinator import BackendUnavailable, FeedCoordinator, MediaInput, SourceFormat
 from zoompilot.h264_profile import matches_negotiated_profile
-from zoompilot.ffmpeg_backend import (
-    FFmpegBackendError,
-    MAX_WIDTH, MAX_HEIGHT, MAX_RAW_BYTES,
-    PersistentH264Session,
-    PRODUCT_ENCODER,
-    SYNTHETIC_ENCODER,
-    probe_backend,
-)
 from zoompilot.native_v4l2_backend import (
     NativeV4L2Error,
     NativeV4L2Session,
@@ -74,6 +67,15 @@ DEFAULT_HTTP_LISTEN = "127.0.0.1:8767"
 DEFAULT_PUBLISHER_LISTEN = "127.0.0.1:8768"
 PUBLIC_FEEDS = ("ui", "wide", "narrow")
 PROFILE_PRIORITY = (PRIMARY, SECONDARY)
+
+
+def _synthetic_ffmpeg_backend():
+    """Load the host fixture backend only for an explicit synthetic run."""
+    try:
+        from zoompilot import ffmpeg_backend
+    except ImportError as exc:
+        raise H264StreamError("synthetic FFmpeg backend is not included in this sender bundle") from exc
+    return ffmpeg_backend
 
 
 class DispatchError(RuntimeError):
@@ -897,7 +899,7 @@ class FeedDispatcher:
                 continue
             try:
                 request()
-            except (FFmpegBackendError, OSError, RuntimeError) as exc:
+            except (H264StreamError, OSError, RuntimeError) as exc:
                 self.last_errors[feed_id] = _error_name(exc)
                 continue
             self._pending_keyframes.discard((feed_id, profile))
@@ -1144,7 +1146,7 @@ class FeedDispatcher:
             for profile, session in tuple(state.encoders.items()):
                 try:
                     output = session.read_latest()
-                except FFmpegBackendError as exc:
+                except H264StreamError as exc:
                     self.last_errors[feed_id] = _error_name(exc)
                     self._close_encoder(feed_id, state, profile)
                     state.profile_retry[profile] = time.monotonic() + 0.5
@@ -1252,7 +1254,8 @@ class FeedDispatcher:
                                     **timing,
                                 )
                             elif self.encoder_backend == "ffmpeg-synthetic" and self.synthetic_test:
-                                session = PersistentH264Session(
+                                synthetic_backend = _synthetic_ffmpeg_backend()
+                                session = synthetic_backend.PersistentH264Session(
                                     width=width, height=height, fps=profile.fps,
                                     pixel_format=raw_format.value, output_size=output_size,
                                     encoder=self.encoder, ffmpeg=self.ffmpeg,
@@ -1275,7 +1278,7 @@ class FeedDispatcher:
                             self.performance.record("capture_admitted", feed_id, profile, state.epochs[profile],
                                                     sample.sequence, sample.captured_at_ns,
                                                     sample.clock_domain, sample.captured_at_ns)
-                    except (FFmpegBackendError, OSError, ValueError) as exc:
+                    except (H264StreamError, OSError, ValueError) as exc:
                         self.last_errors[feed_id] = _error_name(exc)
                         self._close_encoder(feed_id, state, profile)
                         state.profile_retry[profile] = now + 0.5
@@ -1540,13 +1543,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.probe_encode:
         parser.error("--probe-encode is not implemented; refusing to start the feed dispatcher")
     if args.encoder_backend is None:
-        args.encoder_backend = "ffmpeg-synthetic" if args.synthetic and args.encoder == SYNTHETIC_ENCODER else "native-v4l2"
+        args.encoder_backend = "ffmpeg-synthetic" if args.synthetic and args.encoder == "libx264" else "native-v4l2"
     if args.local_performance_dir is not None and (
             args.lan_config is not None or args.road_source != "nv12" or args.probe_only or args.probe_encode
             or Path(args.go_binary).name == "go"):
         parser.error("performance traces require the prebuilt bridge and a local RAW sender without LAN signaling")
     if args.synthetic and (args.encoder_backend != "ffmpeg-synthetic"
-                           or args.encoder != SYNTHETIC_ENCODER or args.encoder_binary is not None):
+                           or args.encoder != "libx264" or args.encoder_binary is not None):
         parser.error("--synthetic requires explicit --encoder libx264")
     if args.synthetic and args.road_source != "nv12":
         parser.error("--synthetic requires the raw NV12 road source")
@@ -1718,7 +1721,8 @@ def main(argv: list[str] | None = None) -> int:
             enrollment = LANEnrollment.load(args.lan_config.resolve(), Path(args.go_workdir),
                                             args.approval_marker)
         if args.synthetic:
-            probe_backend(
+            synthetic_backend = _synthetic_ffmpeg_backend()
+            synthetic_backend.probe_backend(
                 ffmpeg=args.ffmpeg,
                 encoder=args.encoder,
                 synthetic_test=True,
@@ -1755,7 +1759,7 @@ def main(argv: list[str] | None = None) -> int:
             return _run_generation(args, stop, None)
         return supervise_lan(enrollment.address_status, lambda: _run_generation(args, stop, enrollment),
                              stop, report)
-    except (DispatchError, FFmpegBackendError, LANConfigurationError) as exc:
+    except (DispatchError, H264StreamError, LANConfigurationError) as exc:
         report(str(exc))
         return 2
     except KeyboardInterrupt:

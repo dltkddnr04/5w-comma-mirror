@@ -24,8 +24,8 @@ import time
 import uuid
 
 from comma.media_contract import MAX_IPC_PAYLOAD, PRIMARY, SECONDARY
-from zoompilot.ffmpeg_backend import (
-    MAX_AU_BYTES, MAX_CONFIG_BYTES, FFmpegBackendError, _annex_b_units,
+from zoompilot.h264_access_unit import (
+    MAX_AU_BYTES, MAX_CONFIG_BYTES, AnnexBError, H264StreamError, parse_annex_b_units,
 )
 from zoompilot.h264_profile import matches_negotiated_profile
 
@@ -57,6 +57,14 @@ _FORMAT = {"rgba": 1, "nv12": 2}
 _PROFILE = {PRIMARY: 0, SECONDARY: 1}
 _KIND = {0: "config", 1: "idr", 2: "p"}
 _CONTROL_TIMEOUT_SECONDS = 3.75
+
+
+def _annex_b_units(data: bytes) -> list[tuple[int, bytes]]:
+    """Map shared parser failures to the native-helper error contract."""
+    try:
+        return parse_annex_b_units(data)
+    except AnnexBError as exc:
+        raise NativeV4L2Error(str(exc)) from exc
 
 
 @dataclass(frozen=True)
@@ -100,7 +108,7 @@ def target_bitrate_bps(width: int, height: int, fps: int) -> int:
     return min(MAX_BITRATE_BPS, max(MIN_BITRATE_BPS, width * height * fps // 10))
 
 
-class NativeV4L2Error(FFmpegBackendError):
+class NativeV4L2Error(H264StreamError):
     """Native helper framing, capability, output, or lifecycle error."""
 
 
@@ -575,7 +583,7 @@ class NativeV4L2Session:
                     # A P frame after a lost decoder chain is never delivered.
                     continue
                 self._last_output_at = time.monotonic()
-        except (EOFError, OSError, FFmpegBackendError, ValueError) as exc:
+        except (EOFError, OSError, H264StreamError, ValueError) as exc:
             if not self._stop.is_set():
                 self._fail(str(exc)[:120] or "native encoder output failed")
 

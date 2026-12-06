@@ -102,7 +102,13 @@ class WebRTCSenderBundleTests(unittest.TestCase):
             self.assertTrue((bundle / "scripts/collect_webrtc_target_evidence.py").is_file())
             self.assertTrue((bundle / "zoompilot/tls_identity.py").is_file(),
                             "the shipped runtime needs the TLS SAN verifier for DHCP rebinding")
+            sender_payload = bundle / "payload" / stager.NAME
+            self.assertTrue((sender_payload / "zoompilot/h264_access_unit.py").is_file())
+            self.assertFalse((sender_payload / "zoompilot/ffmpeg_backend.py").exists(),
+                             "the installable sender must not carry the synthetic FFmpeg backend")
             self.assertIn("zoompilot/tls_identity.py", stager.SOURCES)
+            self.assertIn("zoompilot/h264_access_unit.py", stager.SOURCES)
+            self.assertNotIn("zoompilot/ffmpeg_backend.py", stager.SOURCES)
             self.assertIn("zoompilot/tls_identity.py", verifier.SUPPORT_FILES)
             self.assertFalse((bundle / "scripts/rehearse_webrtc_sender_bundle.py").exists())
             collected = subprocess.run(

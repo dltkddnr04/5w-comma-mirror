@@ -9,7 +9,7 @@ import time
 
 from comma.media_contract import PRIMARY, SECONDARY
 from comma.media_ipc_v3 import EncodedEnvelope
-from zoompilot.ffmpeg_backend import _annex_b_units
+from zoompilot.h264_access_unit import parse_annex_b_units
 
 
 def fixture(color):
@@ -18,7 +18,7 @@ def fixture(color):
         "-frames:v", "1", "-c:v", "libx264", "-profile:v", "baseline", "-level:v", "3.1", "-preset", "ultrafast",
         "-tune", "zerolatency", "-f", "h264", "pipe:1",
     ], check=True, capture_output=True, timeout=8).stdout
-    units = _annex_b_units(stream)
+    units = parse_annex_b_units(stream)
     config = b"".join(nal for kind, nal in units if kind in (7, 8))
     picture = b"".join(nal for kind, nal in units if kind == 5)
     if not config or not picture:

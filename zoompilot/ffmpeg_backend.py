@@ -1,8 +1,8 @@
-"""Explicit, bounded FFmpeg H.264 encoder helpers for the real-source runner.
+"""Explicit, bounded FFmpeg helpers for synthetic host fixtures only.
 
-Importing this module never launches FFmpeg. The production path supports only
-``h264_v4l2m2m``; ``libx264`` is accepted only when the caller explicitly opts
-into a synthetic test path.
+This module is excluded from the production sender bundle. It cannot select a
+product encoder or open a capture device; every encode requires an explicit
+synthetic-test opt-in.
 """
 
 from __future__ import annotations
@@ -19,22 +19,20 @@ import time
 import zlib
 from typing import Callable, Iterable
 
-from comma.media_contract import MAX_IPC_PAYLOAD, PRIMARY, QualityProfile
+from comma.media_contract import PRIMARY, QualityProfile
 from comma.media_ipc_v3 import EncodedEnvelope
+from zoompilot.h264_access_unit import (
+    MAX_AU_BYTES, MAX_CONFIG_BYTES, MAX_HEIGHT, MAX_RAW_BYTES, MAX_WIDTH,
+    AnnexBError, H264StreamError, parse_annex_b_units,
+)
 
 
-PRODUCT_ENCODER = "h264_v4l2m2m"
 SYNTHETIC_ENCODER = "libx264"
-MAX_WIDTH = 3840
-MAX_HEIGHT = 2160
-MAX_RAW_BYTES = MAX_IPC_PAYLOAD
-MAX_AU_BYTES = 1024 * 1024
-MAX_CONFIG_BYTES = 64 * 1024
 MAX_COMMAND_TIMEOUT_SECONDS = 5.0
 MAX_PROBE_OUTPUT_BYTES = 1024 * 1024
 
 
-class FFmpegBackendError(RuntimeError):
+class FFmpegBackendError(H264StreamError):
     """FFmpeg is missing, unsupported, timed out, or returned invalid media."""
 
 
@@ -53,13 +51,11 @@ def _validate_timeout(timeout_seconds: float) -> None:
 
 
 def _validate_encoder(encoder: str, synthetic_test: bool) -> None:
-    if encoder == PRODUCT_ENCODER:
-        return
     if encoder == SYNTHETIC_ENCODER and synthetic_test:
         return
     if encoder == SYNTHETIC_ENCODER:
         raise FFmpegBackendError("libx264 is allowed only for an explicit synthetic test")
-    raise FFmpegBackendError("production encoding requires the explicit h264_v4l2m2m backend")
+    raise FFmpegBackendError("FFmpeg backend supports synthetic libx264 only")
 
 
 def parse_encoder_listing(output: bytes | str) -> frozenset[str]:
@@ -127,7 +123,7 @@ def list_bitstream_filters(ffmpeg: str = "ffmpeg", timeout_seconds: float = 2.0)
 def probe_backend(
     *,
     ffmpeg: str = "ffmpeg",
-    encoder: str = PRODUCT_ENCODER,
+    encoder: str = SYNTHETIC_ENCODER,
     synthetic_test: bool = False,
     run_synthetic_frame: bool = False,
     persistent: bool = False,
@@ -185,28 +181,11 @@ def probe_backend(
 
 
 def _annex_b_units(data: bytes) -> list[tuple[int, bytes]]:
-    """Return NAL type and canonical start-code-prefixed Annex-B bytes."""
-    starts: list[tuple[int, int]] = []
-    i = 0
-    while i + 3 <= len(data):
-        if data[i:i + 4] == b"\x00\x00\x00\x01":
-            starts.append((i, 4))
-            i += 4
-        elif data[i:i + 3] == b"\x00\x00\x01":
-            starts.append((i, 3))
-            i += 3
-        else:
-            i += 1
-    if not starts or any(data[:starts[0][0]]):
-        raise FFmpegBackendError("encoder output is not Annex-B H.264")
-    units = []
-    for index, (start, prefix) in enumerate(starts):
-        end = starts[index + 1][0] if index + 1 < len(starts) else len(data)
-        nal = data[start + prefix:end].rstrip(b"\x00")
-        if not nal or nal[0] & 0x80:
-            raise FFmpegBackendError("encoder output contains an invalid NAL unit")
-        units.append((nal[0] & 0x1F, b"\x00\x00\x00\x01" + nal))
-    return units
+    """Synthetic backend error adapter around the shared Annex-B parser."""
+    try:
+        return parse_annex_b_units(data)
+    except AnnexBError as exc:
+        raise FFmpegBackendError(str(exc)) from exc
 
 
 def make_ffmpeg_command(
@@ -238,7 +217,7 @@ def make_ffmpeg_command(
                 and out_width % 2 == out_height % 2 == 0):
             raise ValueError("invalid H.264 output dimensions")
         filters.append(f"scale={out_width}:{out_height}:flags=fast_bilinear")
-    filters.append("format=nv12" if encoder == PRODUCT_ENCODER else "format=yuv420p")
+    filters.append("format=yuv420p")
     command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-filter_threads", "1", "-f", "rawvideo",
                "-pixel_format", pixel_format, "-video_size", f"{width}x{height}",
                "-framerate", str(fps), "-i", "pipe:0", "-an", "-vf", ",".join(filters),
@@ -247,17 +226,12 @@ def make_ffmpeg_command(
         command += ["-bf", "0", "-g", str(fps), "-keyint_min", str(fps)]
     else:
         command += ["-frames:v", "1", "-g", "1", "-keyint_min", "1"]
-    if encoder == SYNTHETIC_ENCODER:
-        command += ["-profile:v", "baseline", "-level:v", "3.1"]
-        if persistent:
-            command += ["-tune", "zerolatency", "-preset", "ultrafast",
-                        "-x264-params", f"aud=0:repeat-headers=1:keyint={fps}:min-keyint={fps}:scenecut=0"]
-        else:
-            command += ["-x264-params", "repeat-headers=1:keyint=1:min-keyint=1:scenecut=0"]
-    elif persistent:
-        # Generic encoder options request periodic random-access frames. Device
-        # support and actual keyframe/config behavior remain a target gate.
-        command += ["-force_key_frames", f"expr:gte(n,n_forced*{fps})"]
+    command += ["-profile:v", "baseline", "-level:v", "3.1"]
+    if persistent:
+        command += ["-tune", "zerolatency", "-preset", "ultrafast",
+                    "-x264-params", f"aud=0:repeat-headers=1:keyint={fps}:min-keyint={fps}:scenecut=0"]
+    else:
+        command += ["-x264-params", "repeat-headers=1:keyint=1:min-keyint=1:scenecut=0"]
     if persistent:
         # Global BSFs run before tee. Both slaves receive the same Annex-B
         # packet. Write its length and checksum first to avoid pipe deadlock.
@@ -277,7 +251,7 @@ def encode_rgba_record(
     sequence: int,
     captured_at_ns: int,
     epoch: str,
-    encoder: str = PRODUCT_ENCODER,
+    encoder: str = SYNTHETIC_ENCODER,
     ffmpeg: str = "ffmpeg",
     synthetic_test: bool = False,
     profile: QualityProfile = PRIMARY,
@@ -340,7 +314,7 @@ def encode_rgba_record(
 
 def run_synthetic_probe(
     *,
-    encoder: str = PRODUCT_ENCODER,
+    encoder: str = SYNTHETIC_ENCODER,
     ffmpeg: str = "ffmpeg",
     synthetic_test: bool = False,
     timeout_seconds: float = 3.0,

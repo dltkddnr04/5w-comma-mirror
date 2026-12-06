@@ -14,7 +14,6 @@ from comma.media_ipc_v3 import EncodedEnvelope
 from zoompilot.ffmpeg_backend import (
     FFmpegBackendError,
     PersistentH264Session,
-    PRODUCT_ENCODER,
     SYNTHETIC_ENCODER,
     _EncodedOutput,
     _read_framed_packet,
@@ -40,34 +39,34 @@ def annnexb_idr() -> bytes:
 class FFmpegBackendTests(unittest.TestCase):
     def test_imported_functions_do_not_launch_ffmpeg(self) -> None:
         with patch("subprocess.run") as run:
-            self.assertEqual(parse_encoder_listing(" V..... h264_v4l2m2m\n"), frozenset({PRODUCT_ENCODER}))
+            self.assertEqual(parse_encoder_listing(" V..... libx264\n"), frozenset({SYNTHETIC_ENCODER}))
             run.assert_not_called()
 
     def test_list_encoders_uses_bounded_no_shell_command(self) -> None:
         with patch("zoompilot.ffmpeg_backend.subprocess.run") as run:
             run.return_value = subprocess.CompletedProcess(
-                ["ffmpeg"], 0, stdout=ffmpeg_listing(PRODUCT_ENCODER), stderr=b""
+                ["ffmpeg"], 0, stdout=ffmpeg_listing(SYNTHETIC_ENCODER), stderr=b""
             )
-            self.assertEqual(list_encoders("/usr/bin/ffmpeg", 1.0), frozenset({PRODUCT_ENCODER}))
+            self.assertEqual(list_encoders("/usr/bin/ffmpeg", 1.0), frozenset({SYNTHETIC_ENCODER}))
             args, kwargs = run.call_args
             self.assertEqual(args[0], ["/usr/bin/ffmpeg", "-hide_banner", "-encoders"])
             self.assertNotIn("shell", kwargs)
             self.assertEqual(kwargs["timeout"], 1.0)
 
-    def test_probe_requires_explicit_product_encoder_and_availability(self) -> None:
-        with patch("zoompilot.ffmpeg_backend.subprocess.run") as run:
-            run.return_value = subprocess.CompletedProcess(["ffmpeg"], 0, stdout=ffmpeg_listing(PRODUCT_ENCODER), stderr=b"")
-            result = probe_backend(ffmpeg="ffmpeg", encoder=PRODUCT_ENCODER)
-            self.assertTrue(result.available)
-            self.assertFalse(result.synthetic_frame_ok)
+    def test_probe_requires_explicit_synthetic_mode_and_available_encoder(self) -> None:
         with self.assertRaisesRegex(FFmpegBackendError, "explicit synthetic test"):
             probe_backend(encoder=SYNTHETIC_ENCODER)
-
-    def test_missing_v4l2_encoder_fails_cleanly(self) -> None:
         with patch("zoompilot.ffmpeg_backend.subprocess.run") as run:
-            run.return_value = subprocess.CompletedProcess(["ffmpeg"], 0, stdout=ffmpeg_listing("libx264"), stderr=b"")
+            run.return_value = subprocess.CompletedProcess(["ffmpeg"], 0, stdout=ffmpeg_listing(SYNTHETIC_ENCODER), stderr=b"")
+            result = probe_backend(ffmpeg="ffmpeg", encoder=SYNTHETIC_ENCODER, synthetic_test=True)
+            self.assertTrue(result.available)
+            self.assertFalse(result.synthetic_frame_ok)
+
+    def test_missing_synthetic_encoder_fails_cleanly(self) -> None:
+        with patch("zoompilot.ffmpeg_backend.subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess(["ffmpeg"], 0, stdout=ffmpeg_listing("other"), stderr=b"")
             with self.assertRaisesRegex(FFmpegBackendError, "unavailable"):
-                probe_backend(encoder=PRODUCT_ENCODER)
+                probe_backend(encoder=SYNTHETIC_ENCODER, synthetic_test=True)
 
     def test_probe_timeout_is_bounded(self) -> None:
         with patch("zoompilot.ffmpeg_backend.subprocess.run", side_effect=subprocess.TimeoutExpired("ffmpeg", 1)):
@@ -285,26 +284,30 @@ class FFmpegBackendTests(unittest.TestCase):
 
     def test_bad_dimensions_input_and_output_bounds_are_rejected(self) -> None:
         with self.assertRaises(ValueError):
-            make_ffmpeg_command(width=63, height=64, encoder=PRODUCT_ENCODER)
+            make_ffmpeg_command(width=63, height=64, encoder=SYNTHETIC_ENCODER, synthetic_test=True)
         with self.assertRaises(ValueError):
-            encode_rgba_record(b"x", width=64, height=64, sequence=1, captured_at_ns=1, epoch="e")
+            encode_rgba_record(b"x", width=64, height=64, sequence=1, captured_at_ns=1, epoch="e",
+                               encoder=SYNTHETIC_ENCODER, synthetic_test=True)
         raw = bytes(64 * 64 * 4)
         with patch("zoompilot.ffmpeg_backend.subprocess.run") as run:
             run.return_value = subprocess.CompletedProcess(
                 ["ffmpeg"], 0, stdout=b"x" * (1024 * 1024 + 64 * 1024 + 1), stderr=b""
             )
             with self.assertRaisesRegex(FFmpegBackendError, "exceeds bound"):
-                encode_rgba_record(raw, width=64, height=64, sequence=1, captured_at_ns=1, epoch="e")
+                encode_rgba_record(raw, width=64, height=64, sequence=1, captured_at_ns=1, epoch="e",
+                                   encoder=SYNTHETIC_ENCODER, synthetic_test=True)
 
     def test_encoder_failure_and_timeout_are_reported(self) -> None:
         raw = bytes(64 * 64 * 4)
         with patch("zoompilot.ffmpeg_backend.subprocess.run") as run:
             run.return_value = subprocess.CompletedProcess(["ffmpeg"], 1, stdout=b"", stderr=b"private details")
             with self.assertRaisesRegex(FFmpegBackendError, "encode failed"):
-                encode_rgba_record(raw, width=64, height=64, sequence=1, captured_at_ns=1, epoch="e")
+                encode_rgba_record(raw, width=64, height=64, sequence=1, captured_at_ns=1, epoch="e",
+                                   encoder=SYNTHETIC_ENCODER, synthetic_test=True)
         with patch("zoompilot.ffmpeg_backend.subprocess.run", side_effect=subprocess.TimeoutExpired("ffmpeg", 2)):
             with self.assertRaisesRegex(FFmpegBackendError, "timed out"):
-                encode_rgba_record(raw, width=64, height=64, sequence=1, captured_at_ns=1, epoch="e")
+                encode_rgba_record(raw, width=64, height=64, sequence=1, captured_at_ns=1, epoch="e",
+                                   encoder=SYNTHETIC_ENCODER, synthetic_test=True)
 
     def test_synthetic_probe_is_explicit_and_uses_no_input_device(self) -> None:
         with self.assertRaises(FFmpegBackendError):

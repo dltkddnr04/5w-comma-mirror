@@ -7,41 +7,21 @@ actual SPS bytes must match before a CMIP record is offered to the broker.
 
 from __future__ import annotations
 
+from zoompilot.h264_access_unit import AnnexBError, MAX_CONFIG_BYTES, parse_annex_b_units
+
 NEGOTIATED_PROFILE_LEVEL_ID = bytes((0x42, 0xE0, 0x1F))
-
-
-def _annex_b_nals(data: bytes) -> list[bytes]:
-    starts: list[tuple[int, int]] = []
-    index = 0
-    while index + 3 <= len(data):
-        if data[index:index + 4] == b"\x00\x00\x00\x01":
-            starts.append((index, 4))
-            index += 4
-        elif data[index:index + 3] == b"\x00\x00\x01":
-            starts.append((index, 3))
-            index += 3
-        else:
-            index += 1
-    if not starts or any(data[:starts[0][0]]):
-        return []
-    result = []
-    for offset, (start, prefix) in enumerate(starts):
-        end = starts[offset + 1][0] if offset + 1 < len(starts) else len(data)
-        nal = data[start + prefix:end].rstrip(b"\x00")
-        if not nal or nal[0] & 0x80:
-            return []
-        result.append(nal)
-    return result
 
 
 def matches_negotiated_profile(config: bytes) -> bool:
     """Return true only when a bounded CMIP config contains the negotiated SPS."""
     if not isinstance(config, bytes) or not config:
         return False
-    if len(config) > 64 * 1024:
+    if len(config) > MAX_CONFIG_BYTES:
         return False
-    nals = _annex_b_nals(config)
-    found = [nal for nal in nals if nal and (nal[0] & 0x1F) == 7]
+    try:
+        found = [unit[4:] for kind, unit in parse_annex_b_units(config) if kind == 7]
+    except AnnexBError:
+        return False
     # RFC 6184 Table 5 identifies profile_idc=0x42/profile-iop=x1xx0000
     # as the same Constrained Baseline sub-profile. x264 commonly emits
     # 42c01f while the receiver advertises 42e01f; both satisfy that exact

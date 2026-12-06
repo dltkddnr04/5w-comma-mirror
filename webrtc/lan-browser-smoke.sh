@@ -22,7 +22,7 @@ mkdir -p "$stage/isolation-home" "$stage/fixture/comma" "$stage/fixture/zoompilo
 mkdir -m 700 "$stage/private"
 cp scripts/webrtc_browser_smoke.js "$stage/fixture/smoke.mjs"
 cp comma/media_contract.py comma/media_ipc_v3.py "$stage/fixture/comma/"
-cp zoompilot/ffmpeg_backend.py webrtc/lan_browser_fixture.py "$stage/fixture/zoompilot/"
+cp zoompilot/h264_access_unit.py webrtc/lan_browser_fixture.py "$stage/fixture/zoompilot/"
 cp scripts/enroll_lan_browser_ca.sh "$stage/enroll_lan_browser_ca.sh"
 cp webrtc/lan-browser-processes.sh "$stage/lan-browser-processes.sh"
 echo "LAN_BROWSER_PHASE create disposable TLS identity"
