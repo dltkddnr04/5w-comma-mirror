@@ -15,10 +15,10 @@ class WebRtcCiRepairTests(unittest.TestCase):
     def test_android_sdk_setup_precedes_all_sdk_consumers_and_is_pinned(self):
         workflow = JNI_WORKFLOW.read_text(encoding="utf-8")
         setup = "android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd"
-        self.assertEqual(workflow.count(setup), 3)
+        self.assertEqual(workflow.count(setup), 4)
         self.assertEqual(workflow.count("          packages: 'platforms;android-35 build-tools;35.0.0"), 3)
         self.assertIn("build-tools;35.0.0 ndk;25.2.9519653'", workflow)
-        for job_name in ("diagnostic", "host-acceptance", "product-candidate"):
+        for job_name in ("diagnostic", "host-acceptance", "product-ui-smoke", "product-candidate"):
             start = workflow.index(f"  {job_name}:")
             end_match = re.search(r"(?m)^  [a-z][a-z-]+:", workflow[start + 1:])
             end = start + 1 + end_match.start() if end_match else len(workflow)

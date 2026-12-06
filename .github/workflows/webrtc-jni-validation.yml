@@ -12,6 +12,12 @@ on:
       - 'tests/**'
       - '.github/workflows/webrtc-jni-validation.yml'
   workflow_dispatch:
+    inputs:
+      run_api19_product_ui_smoke:
+        description: 'Run the optional API 19 x86 product UI emulator smoke'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -357,6 +363,104 @@ jobs:
           path: ${{ runner.temp }}/comma-host-acceptance/
           if-no-files-found: error
           retention-days: 7
+
+  product-ui-smoke:
+    name: API 19 product UI decoded-pixel and reconnect smoke
+    if: github.event_name == 'workflow_dispatch' && inputs.run_api19_product_ui_smoke == true
+    needs: [diagnostic]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.27.1'
+          cache-dependency-path: webrtc/go.sum
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '17.0.17+10'
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Install synthetic H.264 fixture encoder
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg zip
+          ffmpeg -hide_banner -encoders | grep -E '^[[:space:]]*[A-Z.]{6}[[:space:]]+libx264([[:space:]]|$)'
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4, cmdline-tools 22.0
+        with:
+          packages: 'platforms;android-19 platforms;android-35 build-tools;35.0.0 emulator system-images;android-19;default;x86'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: webrtc-jni-surface-diagnostic-api19-x86
+          path: ${{ runner.temp }}/comma-jni-x86
+      - name: Build isolated product UI smoke APK
+        run: |
+          set -euo pipefail
+          (cd "$RUNNER_TEMP/comma-jni-x86" && sha256sum --strict -c SHA256SUMS)
+          bash android/product-ui-smoke/build-android.sh \
+            "$RUNNER_TEMP/comma-jni-x86/libcomma_receiver.so" \
+            "$RUNNER_TEMP/comma-product-ui-smoke.apk"
+      - name: Run product UI smoke in one disposable API 19 emulator lifecycle
+        shell: bash
+        run: |
+          set -euo pipefail
+          image_properties="$ANDROID_SDK_ROOT/system-images/android-19/default/x86/source.properties"
+          if [[ ! -f "$image_properties" ]]; then
+            echo 'API19_X86_SMOKE_BLOCKED: android-19;default;x86 system image is not installed' >&2
+            exit 2
+          fi
+          if [[ ! -c /dev/kvm || ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            echo 'API19_X86_SMOKE_BLOCKED: ubuntu-24.04 runner has no accessible /dev/kvm' >&2
+            exit 2
+          fi
+          emulator -accel-check
+          avdmanager create avd --name comma-api19-x86 \
+            --package 'system-images;android-19;default;x86' --force <<< 'no'
+          emulator -avd comma-api19-x86 -no-window -no-audio -no-boot-anim \
+            -gpu swiftshader_indirect -accel on -wipe-data \
+            > "$RUNNER_TEMP/comma-api19-emulator.log" 2>&1 &
+          emulator_pid=$!
+          cleanup() {
+            result=$?
+            trap - EXIT
+            if (( result != 0 )) && [[ -f "$RUNNER_TEMP/comma-api19-emulator.log" ]]; then
+              echo 'API19 emulator log:' >&2
+              cat "$RUNNER_TEMP/comma-api19-emulator.log" >&2
+            fi
+            timeout 10 adb -s emulator-5554 emu kill >/dev/null 2>&1 || true
+            kill "$emulator_pid" 2>/dev/null || true
+            wait "$emulator_pid" 2>/dev/null || true
+            exit "$result"
+          }
+          trap cleanup EXIT
+          timeout 60 adb -s emulator-5554 wait-for-device
+          deadline=$((SECONDS + 300))
+          until [[ "$(timeout 15 adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; do
+            if (( SECONDS >= deadline )) || ! kill -0 "$emulator_pid" 2>/dev/null; then
+              cat "$RUNNER_TEMP/comma-api19-emulator.log"
+              exit 1
+            fi
+            sleep 2
+          done
+          timeout 20 adb -s emulator-5554 root
+          timeout 60 adb -s emulator-5554 wait-for-device
+          [[ "$(adb -s emulator-5554 shell getprop ro.kernel.qemu | tr -d '\r')" == 1 ]]
+          [[ "$(adb -s emulator-5554 shell getprop ro.build.version.sdk | tr -d '\r')" == 19 ]]
+          [[ "$(adb -s emulator-5554 shell getprop ro.product.cpu.abi | tr -d '\r')" == x86 ]]
+          python3 android/product-ui-smoke/run-android.py \
+            --serial emulator-5554 --sdk "$ANDROID_SDK_ROOT" \
+            --apk "$RUNNER_TEMP/comma-product-ui-smoke.apk" --legacy-qemu-eth0
+          python3 android/product-ui-smoke/run-android.py \
+            --serial emulator-5554 --sdk "$ANDROID_SDK_ROOT" \
+            --apk "$RUNNER_TEMP/comma-product-ui-smoke.apk" --legacy-qemu-eth0 \
+            --simultaneous-thumbnails
 
   product-candidate:
     name: API 19 ${{ matrix.abi }} unsigned product candidate

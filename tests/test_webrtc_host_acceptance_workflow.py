@@ -31,6 +31,7 @@ class HostAcceptanceWorkflowTests(unittest.TestCase):
     def setUpClass(cls):
         cls.workflow = WORKFLOW.read_text(encoding="utf-8")
         cls.host_job = job_block(cls.workflow, "host-acceptance")
+        cls.product_ui = job_block(cls.workflow, "product-ui-smoke")
         cls.candidate = job_block(cls.workflow, "product-candidate")
 
     def test_host_gate_runs_linux_lifecycle_and_six_profile_pixel_fixture(self):
@@ -62,13 +63,48 @@ class HostAcceptanceWorkflowTests(unittest.TestCase):
             acceptance.require_tests_ran("Ran 1 test in 0.01s\nOK\n", require_marker=True)
 
     def test_candidate_waits_for_downloaded_verified_host_evidence_before_build(self):
-        self.assertRegex(self.candidate, r"(?s)needs:\s*\[\s*diagnostic\s*,\s*host-acceptance\s*\]")
+        self.assertRegex(self.candidate,
+                         r"(?s)needs:\s*\[\s*diagnostic\s*,\s*host-acceptance\s*\]")
         self.assertIn("actions/download-artifact@", self.candidate)
         self.assertIn("comma-host-acceptance-evidence", self.candidate)
         verify = self.candidate.index("scripts/webrtc_host_acceptance.py verify")
         build = self.candidate.index("scripts/build_webrtc_product_candidate.sh")
         self.assertLess(verify, build)
         self.assertIn("host-acceptance.json", self.candidate)
+
+    def test_product_ui_smoke_is_manual_and_does_not_gate_candidate(self):
+        self.assertIn("run_api19_product_ui_smoke", self.workflow)
+        self.assertRegex(self.workflow,
+                         r"(?s)run_api19_product_ui_smoke:.*?default:\s*false.*?type:\s*boolean")
+        self.assertIn("if: github.event_name == 'workflow_dispatch' && inputs.run_api19_product_ui_smoke == true",
+                      self.product_ui)
+        self.assertIn("needs: [diagnostic]", self.product_ui)
+        self.assertIn("system-images;android-19;default;x86", self.product_ui)
+        self.assertIn("android/product-ui-smoke/build-android.sh", self.product_ui)
+        lifecycle = self.product_ui.split("- name: Run product UI smoke in one disposable API 19 emulator lifecycle", 1)[1]
+        lifecycle = lifecycle.split("\n      - ", 1)[0]
+        self.assertEqual(lifecycle.count("android/product-ui-smoke/run-android.py"), 2)
+        self.assertIn("--simultaneous-thumbnails", lifecycle)
+        self.assertIn("emulator -accel-check", lifecycle)
+        self.assertIn("-accel on", lifecycle)
+        self.assertIn("/dev/kvm", lifecycle)
+        self.assertIn("API19_X86_SMOKE_BLOCKED: android-19;default;x86 system image is not installed", lifecycle)
+        self.assertIn("API19_X86_SMOKE_BLOCKED: ubuntu-24.04 runner has no accessible /dev/kvm", lifecycle)
+        self.assertIn("trap cleanup EXIT", lifecycle)
+        runner = (ROOT / "android/product-ui-smoke/run-android.py").read_text(encoding="utf-8")
+        instrumentation = (ROOT / "android/product-ui-smoke/ProductUiInstrumentation.java").read_text(
+            encoding="utf-8")
+        guest_fixture = (ROOT / "android/receiver-surface/lan_guest_fixture.py").read_text(
+            encoding="utf-8")
+        self.assertIn('markers = {"INSTRUMENTATION_CODE: -1"}', guest_fixture)
+        self.assertIn('markers.add("ANDROID_PRODUCT_UI_THREE_FEEDS_PASS")', guest_fixture)
+        self.assertIn('markers.add("ANDROID_PRODUCT_UI_SIMULTANEOUS_THREE_SURFACES_PASS")', guest_fixture)
+        self.assertIn("run(args, stage, product_ui=True, three_feeds=True", runner)
+        self.assertIn("authenticated recovery", instrumentation)
+        self.assertIn("focus change to Wide feed", instrumentation)
+        self.assertIn("focus change to Narrow feed", instrumentation)
+        self.assertNotIn("product-ui-smoke", self.candidate.split("needs:", 1)[1].splitlines()[0])
+        self.assertNotIn("continue-on-error: true", self.product_ui)
 
     def test_untrusted_workflow_remains_read_only_and_has_no_publish_or_signing(self):
         self.assertIn("permissions:\n  contents: read", self.workflow)

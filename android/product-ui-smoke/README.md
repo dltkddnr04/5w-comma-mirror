@@ -37,6 +37,15 @@ an independently generated synthetic H.264 color (UI red, Wide green, Narrow
 blue); the fixture publishes both primary and secondary quality profiles for
 each feed so thumbnail sessions exercise their actual broker route.
 
+The `webrtc-jni-validation` workflow exposes these modes as an optional manual
+`workflow_dispatch` input, `run_api19_product_ui_smoke`. It runs both modes in
+one disposable API 19 x86 emulator lifecycle and uses the same-run x86 receiver
+library. This job does not gate product-candidate artifacts. It requires the
+API 19 x86 system image and an accessible `/dev/kvm`; `emulator -accel-check`
+must pass. If either condition fails, the optional job fails with the emulator
+log and never counts as a smoke pass. ARMv7 is built and audited separately;
+it is not runtime-tested by this x86 smoke.
+
 To run the additional, isolated opt-in simultaneous-thumbnail acceptance on a
 disposable API 19 x86 emulator, pass `--simultaneous-thumbnails` to
 `run-android.py`. It checks actual pixels on the primary and both secondary
