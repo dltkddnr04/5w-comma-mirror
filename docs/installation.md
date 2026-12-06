@@ -49,13 +49,16 @@ capture/encoding, recorder coexistence, and recovery require parked hardware
 acceptance. The stock ZoomPilot recording pipeline and vehicle behavior are
 outside this installer.
 
-For new private LAN enrollment, the sender certificate carries bounded IP SANs
-for every usable address in the explicitly selected `/20`–`/30` subnet. The
-private key and pinned certificate stay the device identity when DHCP assigns
-another address on that same enrolled interface/subnet. Discovery only
-suggests the current address; the Android viewer requires user acceptance and
-continues to verify the same enrolled certificate. Different interfaces,
-subnets, uncertified addresses, and unregistered certificates fail closed.
+For new private LAN enrollment, the sender certificate carries IP SANs for
+every usable address in the explicitly selected `/24`–`/30` subnet (at most 254
+addresses). This avoids creating a leaf identity valid for thousands of LAN
+addresses. The private key and pinned certificate stay the device identity
+when DHCP assigns another address on that same enrolled interface/subnet.
+After initial pairing, the Android viewer may rediscover and reconnect to that
+same device automatically only on the enrolled route and subnet, and only when
+the unchanged pinned certificate verifies the new IP SAN. Different
+interfaces, subnets, uncertified addresses, and unregistered certificates
+fail closed.
 This applies to new enrollments. An existing single-IP enrollment is not
 rewritten; it continues only at its original address and requires a separately
 reviewed re-enrollment before DHCP movement.

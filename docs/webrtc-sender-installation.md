@@ -32,9 +32,10 @@ exact pinned capture hook, manual registration/start, and bounded local
 readiness. On first use, the plan creates its private enrollment files from
 the operator-selected LAN interface, bind address, and subnet. It uses the
 target's fixed system OpenSSL to create a self-signed RSA-2048 certificate
-whose IP SANs cover every usable host in the selected, bounded `/20`–`/30`
-private subnet. The same enrolled key and certificate therefore remain the TLS
-identity if DHCP assigns another host address inside that exact subnet. The
+whose IP SANs cover every usable host in the selected, bounded `/24`–`/30`
+private subnet (at most 254 addresses). The same enrolled key and certificate
+therefore remain the TLS identity if DHCP assigns another host address inside
+that exact subnet. The
 listener still binds to one address on the exact enrolled interface and
 subnet. The owner-local MICI panel issues
 short-lived one-time 8-digit PINs; the LAN pairing endpoint exchanges a valid
@@ -64,9 +65,12 @@ subnet, binds only its single eligible current address, and verifies that the
 existing certificate covers that address before offering HTTPS. On DHCP/Wi-Fi
 loss it closes the previous listener and peer generation before retrying. It
 does not enroll new addresses, select another interface, or trust a changed
-certificate automatically. Android discovery only proposes a new address;
-the user must accept it, and the app continues to verify its existing pinned
-certificate and device credential.
+certificate automatically. After initial pairing, Android discovery may
+update the address without another prompt only after a no-credential TLS
+check proves the exact enrolled certificate and hostname on the unchanged
+selected interface/subnet. The existing viewer credential is sent only by
+the subsequent trusted HTTPS offer. A changed pin, hostname, interface,
+subnet, or session generation stops recovery and leaves enrollment unchanged.
 
 For a clean target, the bundled `install-and-start` command presents and
 approves the complete plan in one interactive invocation. It requires a real

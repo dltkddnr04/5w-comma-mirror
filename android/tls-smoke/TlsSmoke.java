@@ -73,11 +73,11 @@ public final class TlsSmoke {
             worker.setDaemon(true);
             worker.start();
             String endpoint = origin + "/v1/offer";
-            String response = new String(new LanOfferClient(endpoint, TOKEN, trust)
+            String response = new String(new LanOfferClient(endpoint, TOKEN, trust, "127.0.0.1", null)
                     .postOffer(SDP, "ui", "primary"), "UTF-8");
             if (!"{}".equals(response)) throw new AssertionError("Unexpected answer");
             try {
-                new LanOfferClient(endpoint, TOKEN.substring(0, 42) + "E", trust)
+                new LanOfferClient(endpoint, TOKEN.substring(0, 42) + "E", trust, "127.0.0.1", null)
                         .postOffer(SDP, "ui", "primary");
                 throw new AssertionError("Wrong bearer accepted");
             } catch (IOException expected) {
@@ -86,7 +86,7 @@ public final class TlsSmoke {
             KeyStore emptyTrust = KeyStore.getInstance(KeyStore.getDefaultType());
             emptyTrust.load(null);
             try {
-                new LanOfferClient(endpoint, TOKEN, emptyTrust).postOffer(SDP, "ui", "primary");
+                new LanOfferClient(endpoint, TOKEN, emptyTrust, "127.0.0.1", null).postOffer(SDP, "ui", "primary");
                 throw new AssertionError("Untrusted certificate accepted");
             } catch (javax.net.ssl.SSLHandshakeException expected) {
                 checks.get(10, TimeUnit.SECONDS);

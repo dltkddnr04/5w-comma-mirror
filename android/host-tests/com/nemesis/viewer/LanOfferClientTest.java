@@ -54,9 +54,13 @@ public final class LanOfferClientTest {
         String bearer = "A".repeat(43);
         AtomicInteger hits = new AtomicInteger();
         AtomicInteger pairHits = new AtomicInteger();
+        AtomicInteger sourceBoundHits = new AtomicInteger();
         server.createContext("/v1/offer", exchange -> {
             hits.incrementAndGet();
             try {
+                if ("127.0.0.1".equals(exchange.getRemoteAddress().getAddress().getHostAddress())) {
+                    sourceBoundHits.incrementAndGet();
+                }
                 String body = new String(exchange.getRequestBody().readAllBytes(), "UTF-8");
                 byte[] answer = "{}".getBytes("UTF-8");
                 int status = 200;
@@ -96,20 +100,31 @@ public final class LanOfferClientTest {
         server.start();
         try {
             String sdp = "v=0\r\n\"\\";
-            LanOfferClient client = new LanOfferClient(endpoint, bearer, trust);
+            LanOfferClient client = new LanOfferClient(endpoint, bearer, trust, "127.0.0.1", null);
             if (!Arrays.equals(client.postOffer(sdp, "ui", "primary"), "{}".getBytes("UTF-8"))) {
                 throw new AssertionError("Wrong response bytes");
             }
             rejects(IOException.class, () -> client.postOffer(sdp, "driver", "primary"));
-            rejects(IllegalArgumentException.class, () -> new LanOfferClient(endpoint, bearer, null));
-            rejects(IllegalArgumentException.class, () -> new LanOfferClient(endpoint, "A".repeat(42) + "B", trust));
+            rejects(IllegalArgumentException.class, () -> new LanOfferClient(endpoint, bearer, null, "127.0.0.1", null));
+            rejects(IllegalArgumentException.class, () -> new LanOfferClient(endpoint, "A".repeat(42) + "B", trust,
+                    "127.0.0.1", null));
             rejects(SSLHandshakeException.class,
-                    () -> new LanOfferClient(endpoint, bearer, otherTrust).postOffer(sdp, "ui", "primary"));
+                    () -> new LanOfferClient(endpoint, bearer, otherTrust, "127.0.0.1", null)
+                            .postOffer(sdp, "ui", "primary"));
             rejects(IOException.class, () -> new LanOfferClient(endpoint.replace("127.0.0.1", "localhost"),
-                    bearer, trust).postOffer(sdp, "ui", "primary"));
+                    bearer, trust, "127.0.0.1", null).postOffer(sdp, "ui", "primary"));
             if (hits.get() != 1) throw new AssertionError("Rejected requests reached the handler");
-            rejects(IOException.class, () -> new LanOfferClient(endpoint, "A".repeat(42) + "E", trust)
+            rejects(IOException.class, () -> new LanOfferClient(endpoint, "A".repeat(42) + "E", trust,
+                    "127.0.0.1", null)
                     .postOffer(sdp, "ui", "primary"));
+            if (sourceBoundHits.get() != hits.get()) throw new AssertionError("HTTPS escaped selected local bind");
+            Discovery.NetworkRoute staleRoute = new Discovery.NetworkRoute("wlan0",
+                    (java.net.Inet4Address) java.net.InetAddress.getByName("192.168.25.10"),
+                    (java.net.Inet4Address) java.net.InetAddress.getByName("192.168.25.255"), 24);
+            LanOfferClient staleRouteClient = new LanOfferClient(
+                    "https://192.168.25.43:8769/v1/offer", bearer, trust, staleRoute.localAddress(), staleRoute);
+            rejects(IOException.class, () -> staleRouteClient.postOffer(sdp, "ui", "primary"));
+            if (hits.get() != 2) throw new AssertionError("Mismatched route sent an offer");
             if (hits.get() != 2) throw new AssertionError("Wrong canonical bearer did not reach server");
             LanPairingClient pairing = new LanPairingClient(origin + "/v1/pair", trust);
             LanPairingClient.Result paired = pairing.pair("4827-9163");

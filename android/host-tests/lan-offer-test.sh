@@ -10,6 +10,7 @@ for name in local other; do
         -storetype PKCS12 -keystore "$tmp/$name.p12" -storepass fixture
 done
 "${jdk_bin}javac" --release 8 -d "$tmp" \
+    webrtc-product/java/com/nemesis/viewer/Discovery.java \
     webrtc-product/java/com/nemesis/viewer/LanOfferClient.java \
     webrtc-product/java/com/nemesis/viewer/LanPairingClient.java
 "${jdk_bin}javac" -cp "$tmp" -d "$tmp" host-tests/com/nemesis/viewer/LanOfferClientTest.java

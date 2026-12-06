@@ -28,11 +28,15 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import com.nemesis.viewer.Discovery;
+import com.nemesis.viewer.LanOfferClient;
 import com.nemesis.viewer.LanPairingClient;
 import com.nemesis.viewer.ViewerSession;
 import java.io.IOException;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.net.Proxy;
+import java.net.URL;
+import java.security.cert.Certificate;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -46,6 +50,8 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLPeerUnverifiedException;
 
 public class ProductViewerActivity extends Activity implements TextureView.SurfaceTextureListener {
     private static final int REQUEST_ENROLLMENT_FILE = 7401;
@@ -560,7 +566,8 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         if (liveThumbnails) thumbnailStartup.primaryStarted(SystemClock.uptimeMillis());
         final ViewerSession[] owner = new ViewerSession[1];
         owner[0] = new ViewerSession(timer, feed -> DiagnosticPeer.routed(
-                enrolled.endpoint, enrolled.bearer, enrolled.trust, feed, current::open), new ViewerSession.Listener() {
+                enrolled.endpoint, enrolled.bearer, enrolled.trust, enrolled.routeInterface, feed,
+                current::open), new ViewerSession.Listener() {
             @Override public void onFrame(String feed, byte[] marker) {
                 if (marker == null || marker.length == 0) return;
                 main.post(() -> {
@@ -620,18 +627,48 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
                 } catch (IOException | SecurityException unavailable) {
                     // Keep the previous enrollment intact; manual recovery remains available.
                 }
+                boolean identityVerified = false;
+                boolean identityRejected = false;
+                boolean sameSelectedRoute = false;
+                if (result != null && route != null && route.containsHost(result.host)) {
+                    try {
+                        Discovery.NetworkRoute beforeTls = Discovery.routeForHost(result.host, route.interfaceName());
+                        if (!route.sameRoute(beforeTls) || !beforeTls.containsHost(result.host)) {
+                            throw new IOException("Selected route changed before identity verification");
+                        }
+                        verifyRecoveredIdentity(enrolled, result.host, result.port, beforeTls.localAddress());
+                        Discovery.NetworkRoute afterTls = Discovery.routeForHost(result.host, route.interfaceName());
+                        sameSelectedRoute = beforeTls.sameRoute(afterTls) && afterTls.containsHost(result.host);
+                        identityVerified = sameSelectedRoute;
+                    } catch (javax.net.ssl.SSLHandshakeException | SSLPeerUnverifiedException untrusted) {
+                        identityRejected = true;
+                    } catch (IOException temporarilyUnavailable) {
+                        // No credentials were sent; a later bounded retry may verify the same pinned identity.
+                    }
+                }
+                if (identityRejected) {
+                    if (endpointRecovery.rejectIdentity(attempt)) main.post(() -> {
+                        if (!destroyed && resumed && session == owner && target == view && config == enrolled) {
+                            status.setText("Discovered sender identity rejected; saved trust was not changed");
+                        }
+                    });
+                    return;
+                }
                 EndpointRecovery.Suggestion suggestion = endpointRecovery.complete(attempt,
                         enrolled.host, result == null ? null : result.host,
                         result == null ? 0 : result.port, route == null ? "" : route.interfaceName(),
-                        route != null && result != null && route.containsHost(result.host));
-                if (suggestion == null) return;
+                        sameSelectedRoute, identityVerified);
+                if (suggestion == null) {
+                    return;
+                }
                 main.post(() -> {
                     if (!endpointRecovery.isCurrent(suggestion) || destroyed || !resumed ||
                             session != owner || target != view || config != enrolled) {
                         endpointRecovery.dismiss(suggestion);
                         return;
                     }
-                    showEndpointSuggestion(enrolled, owner, view, suggestion);
+                    if (!endpointRecovery.accept(suggestion)) return;
+                    installRecoveredEndpoint(enrolled, suggestion, suggestion.routeInterface);
                 });
             });
         } catch (RejectedExecutionException busy) {
@@ -639,64 +676,40 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         }
     }
 
-    private void showEndpointSuggestion(ProductConnection enrolled, ViewerSession owner,
-                                        SurfaceDecoder.Target view, EndpointRecovery.Suggestion suggestion) {
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Sender address changed")
-                .setMessage("A sender replied at " + suggestion.host + ":" + suggestion.port +
-                        " on the enrolled local route. Reconnect using the existing certificate and device authorization?")
-                .setNegativeButton("Keep current", (d, which) -> endpointRecovery.dismiss(suggestion))
-                .setPositiveButton("Review and reconnect", null).create();
-        dialog.setOnCancelListener(ignored -> endpointRecovery.dismiss(suggestion));
-        dialog.setOnDismissListener(ignored -> endpointRecovery.dismiss(suggestion));
-        dialog.show();
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(ignored -> {
-            if (!endpointRecovery.isCurrent(suggestion) || session != owner || target != view || config != enrolled) {
-                endpointRecovery.dismiss(suggestion);
-                dialog.dismiss();
-                return;
+    private static void verifyRecoveredIdentity(ProductConnection enrolled, String host, int port,
+                                                String localAddress) throws IOException {
+        HttpsURLConnection connection = null;
+        try {
+            connection = (HttpsURLConnection) new URL(ProductConnection.endpoint(host,
+                    Integer.toString(port))).openConnection(Proxy.NO_PROXY);
+            connection.setSSLSocketFactory(LanOfferClient.boundTlsSocketFactory(enrolled.trust, localAddress));
+            connection.setInstanceFollowRedirects(false);
+            connection.setConnectTimeout(2500);
+            connection.setReadTimeout(2500);
+            connection.setRequestMethod("GET");
+            int response = connection.getResponseCode();
+            Certificate[] chain = connection.getServerCertificates();
+            Certificate pinned = enrolled.trust.getCertificate("enrolled-sender");
+            if (chain == null || chain.length == 0 || pinned == null ||
+                    !pinned.equals(chain[0])) {
+                throw new SSLPeerUnverifiedException("Recovered endpoint did not prove the enrolled identity");
             }
-            dialog.setCancelable(false);
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
-            try {
-                discoveryWorker.execute(() -> {
-                    Discovery.NetworkRoute route = null;
-                    String failure = null;
-                    try {
-                        route = Discovery.routeForHost(suggestion.host, suggestion.routeInterface);
-                        if (!route.containsHost(suggestion.host)) throw new IOException("Suggested address left the selected subnet");
-                    } catch (IOException | SecurityException rejected) {
-                        failure = "The selected private route changed. Keep the current enrollment and choose a route again.";
-                    }
-                    final Discovery.NetworkRoute checkedRoute = route;
-                    final String routeFailure = failure;
-                    main.post(() -> {
-                        if (destroyed || !resumed || session != owner || target != view || config != enrolled ||
-                                !endpointRecovery.isCurrent(suggestion)) {
-                            endpointRecovery.dismiss(suggestion);
-                            dialog.dismiss();
-                            return;
-                        }
-                        if (routeFailure != null || checkedRoute == null || !endpointRecovery.accept(suggestion)) {
-                            dialog.dismiss();
-                            status.setText(routeFailure == null ? "Address suggestion expired" : routeFailure);
-                            return;
-                        }
-                        dialog.dismiss();
-                        installRecoveredEndpoint(enrolled, suggestion, checkedRoute.interfaceName());
-                    });
-                });
-            } catch (RejectedExecutionException busy) {
-                dialog.setCancelable(true);
-                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true);
-                status.setText("Address check is busy; the saved connection is unchanged");
-            }
-        });
+            if (response != 405) throw new IOException("Recovered endpoint is not ready for signaling");
+        } catch (SSLPeerUnverifiedException rejected) {
+            throw rejected;
+        } catch (IOException error) {
+            throw error;
+        } catch (Exception error) {
+            throw new IOException("Could not verify enrolled sender identity", error);
+        } finally {
+            if (connection != null) connection.disconnect();
+        }
     }
 
     private void installRecoveredEndpoint(ProductConnection enrolled,
                                           EndpointRecovery.Suggestion suggestion,
                                           String routeInterface) {
-        status.setText("Saving approved address…");
+        status.setText("Sender identity verified; reconnecting…");
         try {
             pairingWorker.execute(() -> {
                 ProductConnection updated = null;
@@ -717,7 +730,8 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
                         return;
                     }
                     config = result;
-                    stored.edit().putString("host", result.host).putString("port", result.port).apply();
+                    getSharedPreferences("viewer_settings", MODE_PRIVATE).edit()
+                            .putString("host", result.host).putString("port", result.port).apply();
                     if (resumed) {
                         detachVideo();
                         reconcile();
@@ -788,7 +802,8 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
             targetOwnsLease = true;
             SurfaceDecoder.Target current = output;
             playback = new ViewerSession(timer, id -> DiagnosticPeer.routed(enrolled.endpoint,
-                    enrolled.bearer, enrolled.trust, id, "secondary", current::open), new ViewerSession.Listener() {
+                    enrolled.bearer, enrolled.trust, enrolled.routeInterface, id, "secondary",
+                    current::open), new ViewerSession.Listener() {
                 @Override public void onFrame(String id, byte[] marker) { }
                 @Override public void onState(String state, String id) {
                     main.post(() -> {
@@ -947,7 +962,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
                 normalizedPin = LanPairingClient.normalizePin(pin.getText().toString().trim());
                 // Validate address and enrolled TLS trust before sending the one-time code.
                 ProductConnection.endpoint(address, portText);
-                trust = ProductConnection.trustStore(pem, address);
+                trust = ProductConnection.trustStoreForEnrollment(pem, address);
             } catch (Exception rejected) {
                 pin.setError(rejected.getMessage() != null && rejected.getMessage().contains("PIN")
                         ? rejected.getMessage() : null);

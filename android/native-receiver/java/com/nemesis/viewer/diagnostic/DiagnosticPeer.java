@@ -1,11 +1,9 @@
 package com.nemesis.viewer.diagnostic;
 
 import com.nemesis.viewer.LanOfferClient;
+import com.nemesis.viewer.Discovery;
 import com.nemesis.viewer.ViewerSession;
 import java.io.IOException;
-import java.net.DatagramSocket;
-import java.net.InetAddress;
-import java.net.NetworkInterface;
 import java.net.URL;
 import java.security.KeyStore;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -24,8 +22,8 @@ public final class DiagnosticPeer implements ViewerSession.Peer {
 
     private final AtomicBoolean stopped = new AtomicBoolean();
     private final String localAddress;
+    private final Discovery.NetworkRoute selectedRoute;
     private final String senderAddress;
-    private final int senderPort;
     private final String feed;
     private final String profile;
     private final LanOfferClient transport;
@@ -34,26 +32,29 @@ public final class DiagnosticPeer implements ViewerSession.Peer {
 
     public DiagnosticPeer(String localAddress, String endpoint, String bearer,
                           KeyStore enrolledTrust, String feed, DecoderFactory decoders) throws Exception {
-        this(localAddress, endpoint, bearer, enrolledTrust, feed, "primary", decoders, false);
+        this(localAddress, null, endpoint, bearer, enrolledTrust, feed, "primary", decoders);
     }
 
     static DiagnosticPeer routed(String endpoint, String bearer, KeyStore enrolledTrust,
-                                 String feed, DecoderFactory decoders) throws Exception {
-        return routed(endpoint, bearer, enrolledTrust, feed, "primary", decoders);
+                                 String routeInterface, String feed, DecoderFactory decoders) throws Exception {
+        return routed(endpoint, bearer, enrolledTrust, routeInterface, feed, "primary", decoders);
     }
 
     static DiagnosticPeer routed(String endpoint, String bearer, KeyStore enrolledTrust,
-                                 String feed, String profile, DecoderFactory decoders) throws Exception {
-        return new DiagnosticPeer(null, endpoint, bearer, enrolledTrust, feed, profile, decoders, true);
+                                 String routeInterface, String feed, String profile, DecoderFactory decoders) throws Exception {
+        URL target = new URL(endpoint);
+        Discovery.NetworkRoute route = Discovery.routeForHost(target.getHost(),
+                routeInterface == null || routeInterface.isEmpty() ? null : routeInterface);
+        return new DiagnosticPeer(route.localAddress(), route, endpoint, bearer, enrolledTrust,
+                feed, profile, decoders);
     }
 
-    private DiagnosticPeer(String localAddress, String endpoint, String bearer,
+    private DiagnosticPeer(String localAddress, Discovery.NetworkRoute selectedRoute, String endpoint, String bearer,
                           KeyStore enrolledTrust, String feed, String profile,
-                          DecoderFactory decoders, boolean routed) throws Exception {
+                          DecoderFactory decoders) throws Exception {
         URL target = new URL(endpoint);
         senderAddress = target.getHost();
-        senderPort = target.getPort() == -1 ? target.getDefaultPort() : target.getPort();
-        if ((!routed && !privateAddress(localAddress)) || !privateAddress(senderAddress)) {
+        if (!privateAddress(localAddress) || !privateAddress(senderAddress)) {
             throw new IllegalArgumentException("Explicit private IPv4 addresses required");
         }
         if (!"ui".equals(feed) && !"wide".equals(feed) && !"narrow".equals(feed)) {
@@ -63,9 +64,10 @@ public final class DiagnosticPeer implements ViewerSession.Peer {
             throw new IllegalArgumentException("Profile unavailable");
         }
         this.localAddress = localAddress;
+        this.selectedRoute = selectedRoute;
         this.feed = feed;
         this.profile = profile;
-        this.transport = new LanOfferClient(endpoint, bearer, enrolledTrust);
+        this.transport = new LanOfferClient(endpoint, bearer, enrolledTrust, localAddress, selectedRoute);
         this.decoders = decoders;
     }
 
@@ -82,22 +84,26 @@ public final class DiagnosticPeer implements ViewerSession.Peer {
     }
 
     private void receive(ViewerSession.Callback callback) {
-        try (NativeReceiver peer = new NativeReceiver(localAddress == null ? routedAddress() : localAddress)) {
-            String offer = peer.localOffer();
-            if (stopped.get()) return;
-            byte[] response = transport.postOffer(offer, feed, profile);
-            if (stopped.get()) return;
-            JSONObject answer = new JSONObject(new String(response, "UTF-8")).getJSONObject("answer");
-            if (!"answer".equals(answer.getString("type"))) throw new IOException("Expected an SDP answer");
-            String sdp = answer.getString("sdp");
-            requireLocalCandidates(sdp, senderAddress);
-            peer.remoteAnswer(sdp);
-            try (Decoder decoder = decoders.open(() -> !stopped.get())) {
-                while (!stopped.get()) {
-                    byte[] accessUnit = peer.nextAccessUnit();
-                    if (accessUnit == null || stopped.get()) continue;
-                    byte[] frame = decoder.decode(accessUnit);
-                    if (frame != null && !stopped.get()) callback.onFrame(frame);
+        try {
+            requireSelectedRoute();
+            try (NativeReceiver peer = new NativeReceiver(localAddress)) {
+                String offer = peer.localOffer();
+                if (stopped.get()) return;
+                requireSelectedRoute();
+                byte[] response = transport.postOffer(offer, feed, profile);
+                if (stopped.get()) return;
+                JSONObject answer = new JSONObject(new String(response, "UTF-8")).getJSONObject("answer");
+                if (!"answer".equals(answer.getString("type"))) throw new IOException("Expected an SDP answer");
+                String sdp = answer.getString("sdp");
+                requireLocalCandidates(sdp, senderAddress);
+                peer.remoteAnswer(sdp);
+                try (Decoder decoder = decoders.open(() -> !stopped.get())) {
+                    while (!stopped.get()) {
+                        byte[] accessUnit = peer.nextAccessUnit();
+                        if (accessUnit == null || stopped.get()) continue;
+                        byte[] frame = decoder.decode(accessUnit);
+                        if (frame != null && !stopped.get()) callback.onFrame(frame);
+                    }
                 }
             }
         } catch (Exception | LinkageError error) {
@@ -105,18 +111,12 @@ public final class DiagnosticPeer implements ViewerSession.Peer {
         }
     }
 
-    private String routedAddress() throws IOException {
-        String[] pieces = senderAddress.split("\\.");
-        byte[] address = new byte[4];
-        for (int index = 0; index < address.length; index++) address[index] = (byte) Integer.parseInt(pieces[index]);
-        try (DatagramSocket route = new DatagramSocket()) {
-            route.connect(InetAddress.getByAddress(address), senderPort);
-            InetAddress local = route.getLocalAddress();
-            NetworkInterface adapter = NetworkInterface.getByInetAddress(local);
-            if (!privateAddress(local.getHostAddress()) || adapter == null || !adapter.isUp() || adapter.isLoopback()) {
-                throw new IOException("No active private LAN route");
-            }
-            return local.getHostAddress();
+    private void requireSelectedRoute() throws IOException {
+        if (selectedRoute == null) return;
+        Discovery.NetworkRoute current = Discovery.routeForHost(senderAddress, selectedRoute.interfaceName());
+        if (!selectedRoute.sameRoute(current) || !current.containsHost(senderAddress) ||
+                !localAddress.equals(current.localAddress())) {
+            throw new IOException("Enrolled network route changed; reconnect on the selected Wi-Fi route");
         }
     }
 

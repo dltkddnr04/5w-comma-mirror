@@ -17,9 +17,11 @@ import java.util.Set;
 
 /** Strict parser for the installer's local, public viewer-enrollment.json export. */
 final class ViewerEnrollmentFile {
-    static final int MAX_BYTES = 72 * 1024;
-    static final int MAX_PEM_CHARS = 64 * 1024;
-    static final int MAX_IP_SAN_COUNT = 4094;
+    static final int MAX_BYTES = 16 * 1024;
+    static final int MAX_PEM_CHARS = 16 * 1024;
+    static final int MAX_TRUSTED_PEM_CHARS = 64 * 1024;
+    static final int MAX_IP_SAN_COUNT = 254;
+    static final int MAX_TRUSTED_IP_SAN_COUNT = 4094;
     private static final Set<String> FIELDS = new HashSet<String>();
     static {
         FIELDS.add("schema"); FIELDS.add("host"); FIELDS.add("port");
@@ -76,17 +78,33 @@ final class ViewerEnrollmentFile {
     }
 
     static void verifyCertificate(String pem, String host) {
+        verifyCertificate(pem, host, MAX_IP_SAN_COUNT);
+    }
+
+    static void verifyTrustedCertificate(String pem, String host) {
+        verifyCertificate(pem, host, MAX_TRUSTED_IP_SAN_COUNT);
+    }
+
+    private static void verifyCertificate(String pem, String host, int maxSanCount) {
         try {
             X509Certificate certificate = (X509Certificate) CertificateFactory.getInstance("X.509")
                     .generateCertificate(new ByteArrayInputStream(pem.getBytes("US-ASCII")));
             certificate.checkValidity();
             Collection<List<?>> names = certificate.getSubjectAlternativeNames();
-            verifyIpSubjectAlternativeNames(names, host);
+            verifyIpSubjectAlternativeNames(names, host, maxSanCount);
         } catch (Exception e) { throw invalid(); }
     }
 
     static void verifyIpSubjectAlternativeNames(Collection<List<?>> names, String host) {
-        if (names == null || names.isEmpty() || names.size() > MAX_IP_SAN_COUNT || !privateIPv4(host)) throw invalid();
+        verifyIpSubjectAlternativeNames(names, host, MAX_IP_SAN_COUNT);
+    }
+
+    static void verifyTrustedIpSubjectAlternativeNames(Collection<List<?>> names, String host) {
+        verifyIpSubjectAlternativeNames(names, host, MAX_TRUSTED_IP_SAN_COUNT);
+    }
+
+    private static void verifyIpSubjectAlternativeNames(Collection<List<?>> names, String host, int maxSanCount) {
+        if (names == null || names.isEmpty() || names.size() > maxSanCount || !privateIPv4(host)) throw invalid();
         Set<String> unique = new HashSet<String>();
         boolean includesHost = false;
         for (List<?> name : names) {

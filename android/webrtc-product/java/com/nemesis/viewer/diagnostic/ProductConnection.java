@@ -44,11 +44,23 @@ final class ProductConnection {
     }
 
     static KeyStore trustStore(String certificatePem, String expectedHost) throws Exception {
-        if (certificatePem == null || certificatePem.length() > ViewerEnrollmentFile.MAX_PEM_CHARS ||
+        return trustStore(certificatePem, expectedHost, false);
+    }
+
+    static KeyStore trustStoreForEnrollment(String certificatePem, String expectedHost) throws Exception {
+        return trustStore(certificatePem, expectedHost, true);
+    }
+
+    private static KeyStore trustStore(String certificatePem, String expectedHost, boolean newEnrollment)
+            throws Exception {
+        int pemLimit = newEnrollment ? ViewerEnrollmentFile.MAX_PEM_CHARS :
+                ViewerEnrollmentFile.MAX_TRUSTED_PEM_CHARS;
+        if (certificatePem == null || certificatePem.length() > pemLimit ||
                 !certificatePem.matches("-----BEGIN CERTIFICATE-----[\\sA-Za-z0-9+/=]+-----END CERTIFICATE-----")) {
             throw new IllegalArgumentException("Enter the sender's PEM certificate");
         }
-        ViewerEnrollmentFile.verifyCertificate(certificatePem, expectedHost);
+        if (newEnrollment) ViewerEnrollmentFile.verifyCertificate(certificatePem, expectedHost);
+        else ViewerEnrollmentFile.verifyTrustedCertificate(certificatePem, expectedHost);
         X509Certificate certificate = (X509Certificate) CertificateFactory.getInstance("X.509")
                 .generateCertificate(new ByteArrayInputStream(certificatePem.getBytes("US-ASCII")));
         certificate.checkValidity();

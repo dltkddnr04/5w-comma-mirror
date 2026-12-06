@@ -66,12 +66,15 @@ public final class Discovery {
                     && sameSubnet(local.getAddress(), address.getAddress(), prefixLength);
         }
 
-        boolean sameRoute(NetworkRoute other) {
-            return interfaceName.equals(other.interfaceName) && local.equals(other.local)
+        public boolean sameRoute(NetworkRoute other) {
+            return other != null && interfaceName.equals(other.interfaceName) && local.equals(other.local)
                     && prefixLength == other.prefixLength && broadcast.equals(other.broadcast);
         }
 
         public String interfaceName() { return interfaceName; }
+
+        /** Local IPv4 used to bind both signaling sockets and ICE gathering. */
+        public String localAddress() { return local.getHostAddress(); }
 
         public boolean containsHost(String host) {
             try { return contains(InetAddress.getByName(host)); }

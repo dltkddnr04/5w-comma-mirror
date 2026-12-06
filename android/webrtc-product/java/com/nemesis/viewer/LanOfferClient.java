@@ -10,6 +10,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.Proxy;
 import java.net.Socket;
 import java.net.URL;
@@ -20,20 +21,41 @@ public final class LanOfferClient {
     private final SSLSocketFactory socketFactory;
     private final URL endpoint;
     private final String bearer;
+    private final InetAddress localAddress;
+    private final Discovery.NetworkRoute selectedRoute;
 
-    public LanOfferClient(String endpoint, String bearer, KeyStore enrolledTrust) throws Exception {
+    public LanOfferClient(String endpoint, String bearer, KeyStore enrolledTrust, String localAddress,
+                          Discovery.NetworkRoute selectedRoute) throws Exception {
         URL parsed = new URL(endpoint);
         if (!"https".equals(parsed.getProtocol()) || parsed.getUserInfo() != null || parsed.getQuery() != null ||
                 parsed.getRef() != null || !"/v1/offer".equals(parsed.getPath()) || enrolledTrust == null || !isCanonicalBearer(bearer)) {
             throw new IllegalArgumentException("HTTPS offer endpoint, enrolled trust, and 32-byte bearer are required");
         }
+        InetAddress bind = InetAddress.getByName(localAddress);
+        if (!(bind instanceof java.net.Inet4Address) || !bind.getHostAddress().equals(localAddress) ||
+                bind.isAnyLocalAddress() || (selectedRoute != null &&
+                (!localAddress.equals(selectedRoute.localAddress()) || !selectedRoute.containsHost(parsed.getHost())))) {
+            throw new IllegalArgumentException("A bound local IPv4 address on the enrolled route is required");
+        }
+        socketFactory = boundTlsSocketFactory(enrolledTrust, localAddress);
+        this.endpoint = parsed;
+        this.bearer = bearer;
+        this.localAddress = bind;
+        this.selectedRoute = selectedRoute;
+    }
+
+    /** Create the same hostname-verified, enrolled-trust TLS transport bound to one local IPv4. */
+    public static SSLSocketFactory boundTlsSocketFactory(KeyStore enrolledTrust, String localAddress)
+            throws Exception {
+        if (enrolledTrust == null || localAddress == null) throw new IllegalArgumentException("Enrolled TLS route required");
+        InetAddress bind = InetAddress.getByName(localAddress);
+        if (!(bind instanceof java.net.Inet4Address) || !bind.getHostAddress().equals(localAddress) ||
+                bind.isAnyLocalAddress()) throw new IllegalArgumentException("Bound local IPv4 required");
         TrustManagerFactory trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
         trust.init(enrolledTrust);
         SSLContext sslContext = SSLContext.getInstance("TLS");
         sslContext.init(null, trust.getTrustManagers(), null);
-        socketFactory = new ModernTlsSockets(sslContext.getSocketFactory());
-        this.endpoint = parsed;
-        this.bearer = bearer;
+        return new BoundTlsSockets(sslContext.getSocketFactory(), bind);
     }
 
     public byte[] postOffer(String sdp, String feed, String profile) throws IOException {
@@ -44,6 +66,7 @@ public final class LanOfferClient {
         byte[] body = ("{\"offer\":{\"type\":\"offer\",\"sdp\":" + quote(sdp) + "},\"feeds\":[{\"id\":" +
                 quote(feed) + ",\"profile\":" + quote(profile) + "}]}").getBytes("UTF-8");
         if (body.length > MAX_BODY) throw new IOException("offer too large");
+        requireSelectedRoute();
         HttpsURLConnection connection = (HttpsURLConnection) endpoint.openConnection(Proxy.NO_PROXY);
         connection.setSSLSocketFactory(socketFactory);
         connection.setInstanceFollowRedirects(false);
@@ -61,9 +84,20 @@ public final class LanOfferClient {
             }
             int status = connection.getResponseCode();
             if (status != 200) throw new OfferRejectedException(status);
-            return readBounded(connection.getInputStream());
+            byte[] response = readBounded(connection.getInputStream());
+            requireSelectedRoute();
+            return response;
         } finally {
             connection.disconnect();
+        }
+    }
+
+    private void requireSelectedRoute() throws IOException {
+        if (selectedRoute == null) return;
+        Discovery.NetworkRoute current = Discovery.routeForHost(endpoint.getHost(), selectedRoute.interfaceName());
+        if (!selectedRoute.sameRoute(current) || !current.containsHost(endpoint.getHost()) ||
+                !localAddress.equals(current.localAddress())) {
+            throw new IOException("Enrolled network route changed; offer was not sent on another interface");
         }
     }
 
@@ -78,11 +112,13 @@ public final class LanOfferClient {
 
     // Android 4.4 supports TLS 1.2, but its client sockets do not enable it
     // by default. Keep the enrolled trust manager and URL hostname checks.
-    private static final class ModernTlsSockets extends SSLSocketFactory {
+    static final class BoundTlsSockets extends SSLSocketFactory {
         private final SSLSocketFactory delegate;
+        private final InetAddress local;
 
-        ModernTlsSockets(SSLSocketFactory delegate) {
+        BoundTlsSockets(SSLSocketFactory delegate, InetAddress local) {
             this.delegate = delegate;
+            this.local = local;
         }
 
         private static Socket configure(Socket socket) throws IOException {
@@ -106,22 +142,32 @@ public final class LanOfferClient {
         @Override public String[] getDefaultCipherSuites() { return delegate.getDefaultCipherSuites(); }
         @Override public String[] getSupportedCipherSuites() { return delegate.getSupportedCipherSuites(); }
         @Override public Socket createSocket() throws IOException {
-            return configure(delegate.createSocket());
+            Socket socket = delegate.createSocket();
+            socket.bind(new InetSocketAddress(local, 0));
+            return configure(socket);
         }
         @Override public Socket createSocket(Socket socket, String host, int port, boolean autoClose) throws IOException {
+            if (socket == null || !local.equals(socket.getLocalAddress())) {
+                throw new IOException("TLS socket is not bound to the enrolled route");
+            }
             return configure(delegate.createSocket(socket, host, port, autoClose));
         }
         @Override public Socket createSocket(String host, int port) throws IOException {
-            return configure(delegate.createSocket(host, port));
+            return configure(delegate.createSocket(host, port, local, 0));
         }
-        @Override public Socket createSocket(String host, int port, InetAddress local, int localPort) throws IOException {
-            return configure(delegate.createSocket(host, port, local, localPort));
+        @Override public Socket createSocket(String host, int port, InetAddress source, int sourcePort) throws IOException {
+            requireBoundSource(source);
+            return configure(delegate.createSocket(host, port, source, sourcePort));
         }
         @Override public Socket createSocket(InetAddress host, int port) throws IOException {
-            return configure(delegate.createSocket(host, port));
+            return configure(delegate.createSocket(host, port, local, 0));
         }
-        @Override public Socket createSocket(InetAddress host, int port, InetAddress local, int localPort) throws IOException {
-            return configure(delegate.createSocket(host, port, local, localPort));
+        @Override public Socket createSocket(InetAddress host, int port, InetAddress source, int sourcePort) throws IOException {
+            requireBoundSource(source);
+            return configure(delegate.createSocket(host, port, source, sourcePort));
+        }
+        private void requireBoundSource(InetAddress source) throws IOException {
+            if (source == null || !local.equals(source)) throw new IOException("TLS source address changed");
         }
     }
 

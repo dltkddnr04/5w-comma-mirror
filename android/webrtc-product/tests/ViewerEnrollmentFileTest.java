@@ -32,6 +32,10 @@ public final class ViewerEnrollmentFileTest {
         ViewerEnrollmentFile.verifyIpSubjectAlternativeNames(bounded, "10.0.0.1");
         java.util.List<java.util.List<?>> tooMany = sanRange(ViewerEnrollmentFile.MAX_IP_SAN_COUNT + 1);
         rejectSans(tooMany, "10.0.0.1");
+        java.util.List<java.util.List<?>> oldTrusted = sanRange(ViewerEnrollmentFile.MAX_TRUSTED_IP_SAN_COUNT);
+        ViewerEnrollmentFile.verifyTrustedIpSubjectAlternativeNames(oldTrusted, "10.0.0.1");
+        java.util.List<java.util.List<?>> oldOversized = sanRange(ViewerEnrollmentFile.MAX_TRUSTED_IP_SAN_COUNT + 1);
+        rejectTrustedSans(oldOversized, "10.0.0.1");
         reject("{\"schema\":1,\"host\":\"192.168.25.43\",\"port\":8769,\"endpoint\":\"https://192.168.25.43:8769/v1/pair\",\"certificate_pem\":\"x\"}".getBytes("UTF-8"));
         byte[] oversized = new byte[ViewerEnrollmentFile.MAX_BYTES + 1];
         reject(oversized);
@@ -64,6 +68,12 @@ public final class ViewerEnrollmentFileTest {
             values.add(java.util.Arrays.<Object>asList(Integer.valueOf(7), "10.0." + third + "." + fourth));
         }
         return values;
+    }
+
+    private static void rejectTrustedSans(java.util.Collection<java.util.List<?>> sans, String host) {
+        try { ViewerEnrollmentFile.verifyTrustedIpSubjectAlternativeNames(sans, host); }
+        catch (IllegalArgumentException expected) { return; }
+        throw new AssertionError("Oversized existing certificate SAN list was accepted");
     }
 
     private static void rejectSans(java.util.Collection<java.util.List<?>> sans, String host) {

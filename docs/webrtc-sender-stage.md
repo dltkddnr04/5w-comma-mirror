@@ -63,9 +63,10 @@ service passes the approved config in a sealed Linux memory descriptor. The
 enrollment JSON rejects duplicate, unknown and case-aliased field names.
 The configured certificate and key must be present, and Go verifies the
 certificate/key pair and address before offering HTTPS. A first-use
-certificate contains IP SANs for the bounded `/20`–`/30` subnet selected at
-enrollment, so the same pinned certificate identity can cover a DHCP address
-change inside that exact subnet. The interface, subnet and certificate pin do
+certificate contains IP SANs for the bounded `/24`–`/30` subnet selected at
+enrollment (at most 254 usable addresses), so the same pinned certificate
+identity can cover a DHCP address change inside that exact subnet. The
+interface, subnet and certificate pin do
 not change.
 
 While running, the supervisor checks the assignment about once per second.

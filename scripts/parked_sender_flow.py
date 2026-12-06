@@ -68,10 +68,14 @@ def _validate_requested_network(interface: str, bind: str, scope: str) -> tuple[
         raise sender.InstallError("LAN setup requires a canonical IPv4 address and subnet") from exc
     if (not isinstance(interface, str) or INTERFACE.fullmatch(interface) is None
             or not address.is_private or address.is_loopback or address.is_link_local
-            or not network.is_private or network.prefixlen < 20 or network.prefixlen > 30
+            # New certificates enumerate usable IP SANs so one enrolled TLS
+            # identity can survive DHCP movement inside this exact LAN. Keep
+            # that identity local to at most 254 hosts instead of accepting a
+            # broad /20 with thousands of valid endpoint names.
+            or not network.is_private or network.prefixlen < 24 or network.prefixlen > 30
             or not any(network.subnet_of(private) for private in PRIVATE_NETWORKS)
             or address not in network or address in (network.network_address, network.broadcast_address)):
-        raise sender.InstallError("LAN setup requires the selected private interface and a bounded /20–/30 private subnet")
+        raise sender.InstallError("LAN setup requires the selected private interface and a bounded /24–/30 private subnet")
     return interface, str(address), str(network)
 
 

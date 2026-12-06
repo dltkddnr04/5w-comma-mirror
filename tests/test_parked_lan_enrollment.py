@@ -171,26 +171,38 @@ class ParkedLANEnrollmentTests(unittest.TestCase):
                 self.assertFalse(self.directory.exists())
                 self.assertEqual(list(self.parent.glob(".comma-mirror-enrollment-*")), [])
 
-    def test_dynamic_identity_is_bounded_to_private_subnets_of_twenty_or_narrower(self):
-        with self.assertRaisesRegex(sender.InstallError, "bounded /20–/30"):
+    def test_dynamic_identity_rejects_subnets_broader_than_254_host_sans(self):
+        with self.assertRaisesRegex(sender.InstallError, "bounded /24–/30"):
             flow.create_initial_enrollment(
                 self.directory, self.interface, "10.0.0.9", "10.0.0.0/16",
+                service_uid=self.uid, service_gid=self.gid, openssl_binary=self.openssl)
+        with self.assertRaisesRegex(sender.InstallError, "bounded /24–/30"):
+            flow.create_initial_enrollment(
+                self.directory, self.interface, "192.168.16.9", "192.168.16.0/20",
+                service_uid=self.uid, service_gid=self.gid, openssl_binary=self.openssl)
+        with self.assertRaisesRegex(sender.InstallError, "bounded /24–/30"):
+            flow.create_initial_enrollment(
+                self.directory, self.interface, "192.168.16.9", "192.168.16.0/23",
                 service_uid=self.uid, service_gid=self.gid, openssl_binary=self.openssl)
         self.assertFalse(self.directory.exists())
         self.assertEqual(list(self.parent.glob(".comma-mirror-enrollment-*")), [])
 
-    def test_largest_supported_scope_stays_inside_export_and_certificate_limits(self):
-        scope = "192.168.16.0/20"
+    def test_largest_supported_scope_stays_inside_api19_and_certificate_limits(self):
+        scope = "192.168.25.0/24"
         flow.create_initial_enrollment(
             self.directory, self.interface, self.bind, scope,
             service_uid=self.uid, service_gid=self.gid, openssl_binary=self.openssl)
         certificate = self.directory / "private/cert.pem"
         addresses = certified_ipv4_addresses(certificate)
-        self.assertEqual(len(addresses), 4094)
+        self.assertEqual(len(addresses), 254)
         self.assertIn(self.bind, addresses)
         self.assertLessEqual(certificate.stat().st_size, flow.MAX_CERT_KEY_BYTES)
         self.assertLessEqual((self.directory / flow.ENROLLMENT_EXPORT).stat().st_size,
                              flow.MAX_CERT_KEY_BYTES + flow.MAX_CONFIG_BYTES)
+        # Keep the exported PEM and JSON within the API19 picker/parser limits
+        # rather than merely within the sender's larger private-file bound.
+        self.assertLessEqual(certificate.stat().st_size, 16 * 1024)
+        self.assertLessEqual((self.directory / flow.ENROLLMENT_EXPORT).stat().st_size, 16 * 1024)
 
     def test_existing_enrollment_refuses_without_changing_any_bytes(self):
         self.create()

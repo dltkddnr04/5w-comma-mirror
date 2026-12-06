@@ -45,6 +45,15 @@ public final class DiscoveryTest {
                 "192.168.25.43", null));
         check(selected.containsHost("192.168.25.44"), "same-subnet suggestion accepted");
         check(!selected.containsHost("192.168.26.44"), "different-subnet suggestion rejected");
+        check(selected.sameRoute(route("wlan0", "192.168.25.10", "192.168.25.255", 24)),
+                "unchanged Wi-Fi route is stable");
+        check("192.168.25.10".equals(selected.localAddress()), "route exports the exact address used for socket binding");
+        check(!selected.sameRoute(route("wlan0", "192.168.25.11", "192.168.25.255", 24)),
+                "changed local address is a different route generation");
+        check(!selected.sameRoute(route("wlan0", "192.168.25.10", "192.168.25.255", 23)),
+                "changed subnet prefix is a different route generation");
+        check(!selected.sameRoute(route("wlan1", "192.168.25.10", "192.168.25.255", 24)),
+                "changed interface is a different route generation");
     }
 
     private interface IoAction { void run() throws Exception; }

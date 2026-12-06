@@ -38,10 +38,10 @@ final class EndpointRecovery {
     }
 
     synchronized Suggestion complete(Attempt attempt, String oldHost, String suggestedHost, int port,
-                                     String routeInterface, boolean sameSelectedRoute) {
+                                     String routeInterface, boolean sameSelectedRoute, boolean identityVerified) {
         if (attempt == null || active != attempt) return null;
         active = null;
-        if (suggestedHost == null || routeInterface == null || routeInterface.isEmpty() || !sameSelectedRoute ||
+        if (!identityVerified || suggestedHost == null || routeInterface == null || routeInterface.isEmpty() || !sameSelectedRoute ||
                 oldHost == null || oldHost.equals(suggestedHost) || port != Discovery.SECURE_HTTPS_PORT) return null;
         try { ProductConnection.endpoint(suggestedHost, Integer.toString(port)); }
         catch (IllegalArgumentException invalid) { return null; }
@@ -56,8 +56,6 @@ final class EndpointRecovery {
     synchronized boolean accept(Suggestion suggestion) {
         if (!isCurrent(suggestion)) return false;
         pending = null;
-        // Do not allow another automatic scan loop until a real frame arrives.
-        cycles = MAX_DISCOVERY_CYCLES;
         generation++;
         return true;
     }
@@ -67,6 +65,16 @@ final class EndpointRecovery {
             pending = null;
             generation++;
         }
+    }
+
+    synchronized boolean rejectIdentity(Attempt attempt) {
+        if (attempt == null || active != attempt) return false;
+        active = null;
+        attempt.cancellation.cancel();
+        pending = null;
+        cycles = MAX_DISCOVERY_CYCLES;
+        generation++;
+        return true;
     }
 
     synchronized void onFrame() {
