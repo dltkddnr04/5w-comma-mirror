@@ -33,6 +33,7 @@ public final class ViewerSession {
     private static final long FRAME_MAX_AGE_MS = 1500;
     private static final long CONNECT_TIMEOUT_MS = 8000;
     private static final long RETRY_BASE_MS = 250;
+    private static final long RETRY_MAX_MS = 32000;
     private final Timer timer;
     private final PeerFactory peers;
     private final Listener listener;
@@ -118,7 +119,12 @@ public final class ViewerSession {
 
     private synchronized void failed(long attempt, Throwable error) {
         if (epoch != attempt) return;
-        if (isPermissionFailure(error) || isAuthenticationFailure(error) || error instanceof SSLHandshakeException ||
+        if (isFeedUnavailable(error)) {
+            // Keep this tile covered and retry only this feed with the same
+            // bounded backoff used for transport loss. A source/capacity 503
+            // can clear when the sender's demand changes.
+            reconnect("feed_unavailable");
+        } else if (isPermissionFailure(error) || isAuthenticationFailure(error) || error instanceof SSLHandshakeException ||
                 error instanceof SSLPeerUnverifiedException) {
             detach();
             clear();
@@ -141,13 +147,21 @@ public final class ViewerSession {
                 ((LanOfferClient.OfferRejectedException) error).status == 403;
     }
 
+    private static boolean isFeedUnavailable(Throwable error) {
+        // The sender uses 503 when media/source capacity is not currently
+        // available. The caller keeps only this feed covered while retrying it
+        // with bounded backoff; sibling sessions remain independent.
+        return error instanceof LanOfferClient.OfferRejectedException &&
+                ((LanOfferClient.OfferRejectedException) error).status == 503;
+    }
+
     private void reconnect(String reason) {
         detach();
         clear();
         changeState(reason);
         final long waiting = epoch;
-        long delay = RETRY_BASE_MS << Math.min(failures, 5);
-        failures = Math.min(failures + 1, 5);
+        long delay = Math.min(RETRY_BASE_MS << Math.min(failures, 7), RETRY_MAX_MS);
+        failures = Math.min(failures + 1, 7);
         pending = timer.after(delay, () -> retry(waiting));
     }
 

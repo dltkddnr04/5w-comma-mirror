@@ -6,17 +6,14 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 
-/** Bounded subscription plan. Multi-feed stays disabled until decoder capability is proven. */
+/** Bounded product subscription plan. Additional public feeds require explicit UI opt-in. */
 final class ThumbnailPlan {
     static final int MAX_DECODERS = 3;
     static final int MAX_SECONDARIES = 2;
 
-    static List<String> subscriptions(String primary, boolean visible, boolean multiDecoderCapable) {
+    static List<String> subscriptions(String primary, boolean visible) {
         if (!FeedSelectorModel.supports(primary)) throw new IllegalArgumentException("Feed unavailable");
         if (!visible) return Collections.emptyList();
-        // The product currently verifies one Surface decoder only. Never infer
-        // simultaneous decoder support from the number of H.264 tracks offered.
-        if (!multiDecoderCapable) return Collections.singletonList(primary);
         List<String> result = new ArrayList<>(MAX_DECODERS);
         result.add(primary);
         for (String feed : FeedSelectorModel.FEEDS) {
@@ -26,8 +23,8 @@ final class ThumbnailPlan {
         return Collections.unmodifiableList(result);
     }
 
-    static boolean acceptsFrame(String feed, String primary, boolean visible, boolean capable) {
-        return subscriptions(primary, visible, capable).contains(feed);
+    static boolean acceptsFrame(String feed, String primary, boolean visible) {
+        return subscriptions(primary, visible).contains(feed);
     }
 
     /**
@@ -79,10 +76,9 @@ final class ThumbnailPlan {
     static final class Leases {
         private final Set<String> held = new LinkedHashSet<>();
 
-        boolean acquire(String feed, boolean multi) {
+        boolean acquire(String feed) {
             if (!FeedSelectorModel.supports(feed) || held.contains(feed)) return false;
-            int limit = multi ? MAX_DECODERS : 1;
-            if (held.size() >= limit) return false;
+            if (held.size() >= MAX_DECODERS) return false;
             held.add(feed);
             return true;
         }
@@ -91,9 +87,9 @@ final class ThumbnailPlan {
             if (FeedSelectorModel.supports(feed)) held.remove(feed);
         }
 
-        boolean available(String feed, boolean multi) {
+        boolean available(String feed) {
             if (!FeedSelectorModel.supports(feed) || held.contains(feed)) return false;
-            return held.size() < (multi ? MAX_DECODERS : 1);
+            return held.size() < MAX_DECODERS;
         }
     }
 

@@ -105,6 +105,18 @@ public final class ViewerSessionTest {
         untrusted.frame();
         fixture.state("trust_failed", false);
         check(fixture.tasks.size() == scheduled, "TLS trust failure must not retry");
+        fixture.session.switchFeed("wide");
+        FakePeer unavailable = fixture.peer();
+        unavailable.frame();
+        scheduled = fixture.tasks.size();
+        unavailable.callback.onClosed(new LanOfferClient.OfferRejectedException(503));
+        unavailable.frame();
+        fixture.state("feed_unavailable", false);
+        check(fixture.tasks.size() == scheduled + 1 && fixture.last().delay == 250,
+                "unavailable source starts with a bounded per-session backoff");
+        fixture.fire(250);
+        fixture.peer().frame();
+        fixture.state("receiving", true);
         try {
             fixture.session.switchFeed("driver");
             throw new AssertionError("driver accepted");
@@ -127,6 +139,44 @@ public final class ViewerSessionTest {
         closing.peer().frame();
         closing.session.close();
         closing.state("closed", false);
+        Fixture primary = new Fixture();
+        Fixture road = new Fixture();
+        primary.session.switchFeed("ui");
+        road.session.switchFeed("wide");
+        primary.peer().frame();
+        scheduled = road.tasks.size();
+        road.peer().callback.onClosed(new LanOfferClient.OfferRejectedException(403));
+        primary.state("receiving", true);
+        road.state("permission_denied", false);
+        check(road.tasks.size() == scheduled, "secondary scope denial does not retry");
+        road.session.switchFeed("wide");
+        scheduled = road.tasks.size();
+        road.peer().callback.onClosed(new LanOfferClient.OfferRejectedException(503));
+        primary.state("receiving", true);
+        road.state("feed_unavailable", false);
+        check(road.tasks.size() == scheduled + 1 && road.last().delay == 250,
+                "secondary source/capacity denial schedules only its own bounded retry");
+        road.fire(250);
+        scheduled = road.tasks.size();
+        road.peer().callback.onClosed(new LanOfferClient.OfferRejectedException(503));
+        primary.state("receiving", true);
+        road.state("feed_unavailable", false);
+        check(road.tasks.size() == scheduled + 1 && road.last().delay == 500,
+                "repeated unavailable feed uses exponential backoff");
+        road.session.close();
+        road.state("closed", false);
+        primary.state("receiving", true);
+        Fixture backoff = new Fixture();
+        backoff.session.switchFeed("narrow");
+        long[] retryDelays = {250, 500, 1000, 2000, 4000, 8000, 16000, 32000, 32000};
+        for (int index = 0; index < retryDelays.length; index++) {
+            backoff.peer().callback.onClosed(new LanOfferClient.OfferRejectedException(503));
+            backoff.state("feed_unavailable", false);
+            check(backoff.last().delay == retryDelays[index],
+                    "503 backoff at attempt " + index + " expected " + retryDelays[index]);
+            if (index + 1 < retryDelays.length) backoff.fire(retryDelays[index]);
+        }
+        backoff.session.close();
         System.out.println("ViewerSessionTest: PASS");
     }
 

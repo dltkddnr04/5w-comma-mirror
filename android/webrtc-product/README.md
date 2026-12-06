@@ -14,14 +14,22 @@ primary pane and keeps its app-owned rail where it fits. OEM/system bars are
 left to Android and the vehicle.
 
 The initial primary remains Comma UI. Secondary road cards are placeholders
-until the user explicitly enables live road thumbnails. The existing bounded
-decoder lease/admission and independent stale-session behavior remain in force;
-the Gen5W default still requests only the selected primary. Driver is a static,
-non-clickable unavailable card: it is not a supported selector, source,
-subscription, decoder, or remote-input target. The decoder's visible
-dimensions determine each aspect-fit rectangle. The activity closes receivers
-when it loses focus or enters the background, and stale or failed sessions
-cover their own Surface.
+until the user explicitly enables live road thumbnails. That existing product
+control requests UI, Wide and Narrow as separate, bounded WebRTC sessions;
+each request still passes the sender's TLS, enrollment, per-device scope and
+actual source-availability checks. A sender denial (403) or unavailable source
+or capacity (503) leaves only that feed's tile covered with an unavailable
+state and does not interrupt the other sessions. A 503 retries only that feed
+with bounded exponential backoff up to 32 seconds; permission denial remains
+terminal until an explicit new user attempt. Turning thumbnails off closes
+both secondary sessions; turning them on again is an explicit retry. The
+viewer enforces an absolute three-decoder lease cap,
+including across Activity teardown. The normal launch still requests only the
+selected primary. Driver is a static, non-clickable unavailable card: it is
+not a supported selector, source, subscription, decoder, or remote-input
+target. The decoder's visible dimensions determine each aspect-fit rectangle.
+The activity closes receivers when it loses focus or enters the background,
+and stale or failed sessions cover their own Surface.
 
 The connection dialog preloads the last private IP and port. Import the local
 `viewer-enrollment.json` export to fill the address and public certificate, or
@@ -52,6 +60,11 @@ returns to its canonical secondary position. Other public cards explicitly say
 `No live preview` until the left-rail multiview control is enabled. That
 per-Activity opt-in subscribes only to admitted public road profiles; it does
 not change the default decoder demand. Driver remains unavailable and passive.
+
+This is a bounded software path, not proof that Gen5W can decode three streams
+at once. Until the sender's independently measured hardware capacity permits a
+feed, its card remains explicitly unavailable; there is no JPEG or software
+decoder fallback.
 
 The maintained sender accepts only v2 discovery on UDP 8770, on the enrolled
 interface and subnet, and only advertises the canonical HTTPS port 8769. A

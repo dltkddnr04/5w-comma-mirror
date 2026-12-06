@@ -6,32 +6,30 @@ import java.util.Collections;
 public final class ThumbnailPlanTest {
     public static void main(String[] args) {
         for (String primary : FeedSelectorModel.FEEDS) {
-            check(ThumbnailPlan.subscriptions(primary, true, false).equals(Collections.singletonList(primary)),
-                    "single decoder default for " + primary);
-            check(ThumbnailPlan.subscriptions(primary, true, true).size() == ThumbnailPlan.MAX_DECODERS,
-                    "three decoder cap for " + primary);
-            check(ThumbnailPlan.subscriptions(primary, true, true).get(0).equals(primary),
+            check(ThumbnailPlan.subscriptions(primary, false).isEmpty(), "background closes all feeds");
+            check(ThumbnailPlan.subscriptions(primary, true).size() == ThumbnailPlan.MAX_DECODERS,
+                    "explicit product opt-in plans all public feeds within the hard cap");
+            check(ThumbnailPlan.subscriptions(primary, true).get(0).equals(primary),
                     "primary remains first");
-            check(ThumbnailPlan.subscriptions(primary, false, true).isEmpty(), "background closes all feeds");
-            check(ThumbnailPlan.acceptsFrame(primary, primary, true, false), "focused frame accepted");
+            check(ThumbnailPlan.acceptsFrame(primary, primary, true), "focused frame accepted");
             for (String other : FeedSelectorModel.FEEDS) {
                 if (!other.equals(primary)) {
-                    check(!ThumbnailPlan.acceptsFrame(other, primary, true, false), "secondary denied by default");
-                    check(ThumbnailPlan.acceptsFrame(other, primary, true, true), "visible secondary allowed when capable");
-                    check(!ThumbnailPlan.acceptsFrame(other, primary, false, true), "background frame denied");
+                    check(!ThumbnailPlan.acceptsFrame(other, primary, false), "secondary denied until user opt-in");
+                    check(ThumbnailPlan.acceptsFrame(other, primary, true), "visible secondary may be requested");
+                    check(!ThumbnailPlan.acceptsFrame(other, primary, false), "background frame denied");
                 }
             }
         }
         for (String forbidden : Arrays.asList("driver", "unknown")) {
             try {
-                ThumbnailPlan.subscriptions(forbidden, true, true);
+                ThumbnailPlan.subscriptions(forbidden, true);
                 throw new AssertionError("accepted unavailable feed " + forbidden);
             } catch (IllegalArgumentException expected) { }
         }
-        testSingleLeaseSwitchWaitsForSurfaceRelease();
+        testDefaultSingleViewAndExplicitPublicPlan();
         testMultiLeaseCapAndDuplicates();
         testStartupPacesOnlyNewThumbnails();
-        check(ThumbnailPlan.subscriptions("wide", true, true).equals(Arrays.asList("wide", "ui", "narrow")),
+        check(ThumbnailPlan.subscriptions("wide", true).equals(Arrays.asList("wide", "ui", "narrow")),
                 "moving Wide to primary preserves canonical thumbnail order");
         check(Arrays.equals(ProductConnection.fit(120, 64, 536, 240), new int[]{120, 53}),
                 "wide UI is letterboxed in the thumbnail");
@@ -41,45 +39,47 @@ public final class ThumbnailPlanTest {
         System.out.println("ThumbnailPlanTest: PASS");
     }
 
-    private static void testSingleLeaseSwitchWaitsForSurfaceRelease() {
+    private static void testDefaultSingleViewAndExplicitPublicPlan() {
         ThumbnailPlan.Leases leases = new ThumbnailPlan.Leases();
-        check(leases.available("ui", false), "initial single slot available");
-        check(leases.acquire("ui", false), "acquire initial primary");
-        check(!leases.acquire("ui", false), "duplicate acquisition rejected");
-        // A focus switch must not free a decoder while its old Surface target
-        // is still alive. The owner releases only after Surface detachment.
-        check(!leases.available("wide", false), "retired target still consumes single slot");
-        check(!leases.acquire("wide", false), "switch waits for actual target release");
-        leases.release("ui");
-        check(leases.available("wide", false), "slot available after actual release");
-        check(leases.acquire("wide", false), "new primary acquired after release");
-        check(!leases.available("ui", false), "new target consumes single slot");
+        check(ThumbnailPlan.subscriptions("ui", false).isEmpty(),
+                "normal product launch keeps secondary demand off");
+        check(ThumbnailPlan.subscriptions("ui", true).equals(Arrays.asList("ui", "wide", "narrow")),
+                "the user-facing opt-in plans three public sessions");
+        check(leases.available("ui") && leases.acquire("ui"), "initial primary lease acquired");
+        check(!leases.acquire("ui"), "duplicate acquisition rejected");
+        check(leases.acquire("wide"), "explicitly requested wide gets its own lease");
+        check(leases.acquire("narrow"), "explicitly requested narrow gets its own lease");
+        check(!leases.acquire("driver"), "Driver never receives a lease");
+        check(!leases.available("ui") && !leases.acquire("ui"), "hard cap rejects fourth decoder");
+        // The owner releases only after its Surface has detached.
+        leases.release("wide");
+        check(leases.available("wide") && leases.acquire("wide"), "released tile can be reacquired");
+        check(!leases.acquire("ui"), "reacquisition cannot exceed the hard cap");
     }
 
     private static void testMultiLeaseCapAndDuplicates() {
         ThumbnailPlan.Leases leases = new ThumbnailPlan.Leases();
-        check(leases.acquire("ui", true), "multi primary acquired");
-        check(leases.acquire("wide", true), "first secondary acquired");
-        check(!leases.acquire("wide", true), "same feed cannot be leased twice");
-        check(leases.acquire("narrow", true), "second secondary acquired");
-        check(!leases.available("ui", true), "leased feed unavailable");
-        check(!leases.available("ui", false), "single profile cannot fit current leases");
-        check(!leases.acquire("ui", true), "fourth lease rejected");
+        check(leases.acquire("ui"), "primary acquired");
+        check(leases.acquire("wide"), "first secondary acquired");
+        check(!leases.acquire("wide"), "same feed cannot be leased twice");
+        check(leases.acquire("narrow"), "second secondary acquired");
+        check(!leases.available("ui"), "leased feed unavailable");
+        check(!leases.acquire("ui"), "fourth lease rejected");
         leases.release("wide");
-        check(leases.available("wide", true), "released secondary slot available");
-        check(leases.acquire("wide", true), "released secondary can be reacquired");
-        check(!leases.acquire("ui", true), "reacquire cannot exceed cap");
+        check(leases.available("wide"), "released secondary slot available");
+        check(leases.acquire("wide"), "released secondary can be reacquired");
+        check(!leases.acquire("ui"), "reacquire cannot exceed cap");
     }
 
     private static void testUnsupportedLeaseFeeds() {
         ThumbnailPlan.Leases leases = new ThumbnailPlan.Leases();
         for (String forbidden : Arrays.asList("driver", "unknown", "")) {
-            check(!leases.available(forbidden, true), "unsupported feed unavailable: " + forbidden);
-            check(!leases.acquire(forbidden, true), "unsupported feed denied: " + forbidden);
+            check(!leases.available(forbidden), "unsupported feed unavailable: " + forbidden);
+            check(!leases.acquire(forbidden), "unsupported feed denied: " + forbidden);
         }
-        check(leases.acquire("ui", false), "denied feeds consume no lease slots");
+        check(leases.acquire("ui"), "denied feeds consume no lease slots");
         leases.release("driver");
-        check(!leases.acquire("wide", false), "unsupported release does not free a valid lease");
+        check(leases.acquire("wide"), "unsupported release does not consume the bounded public slot");
     }
 
     private static void testStartupPacesOnlyNewThumbnails() {

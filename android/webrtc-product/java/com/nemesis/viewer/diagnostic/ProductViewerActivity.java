@@ -411,7 +411,8 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         super.onDestroy();
     }
 
-    // Per Activity opt-in until simultaneous decoding is qualified on Gen5W.
+    // Per Activity opt-in. Sender authorization and source availability still
+    // decide whether each requested public feed can actually become live.
     private void setLiveThumbnails(boolean enabled) {
         if (Looper.myLooper() != Looper.getMainLooper()) throw new IllegalStateException("UI thread required");
         if (liveThumbnails == enabled) return;
@@ -428,8 +429,9 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         } else if (target != null) {
             thumbnailStartup.primaryStarted(SystemClock.uptimeMillis());
             if ("receiving".equals(primaryState)) thumbnailStartup.primaryReady();
-            else if ("trust_failed".equals(primaryState) || "authentication_failed".equals(primaryState) ||
-                    "permission_denied".equals(primaryState)) thumbnailStartup.primaryRejected();
+            else if ("trust_failed".equals(primaryState) || "authentication_failed".equals(primaryState)) {
+                thumbnailStartup.primaryRejected();
+            }
         }
         // The primary video and its authenticated transport do not change when
         // the user toggles preview panes.
@@ -458,7 +460,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         }
         if (textureView.isAvailable()) startPrimary(textureView.getSurfaceTexture());
         if (target == null || !liveThumbnails || !multiviewSupported || !thumbnailStartup.admitsThumbnails()) return;
-        for (String feed : ThumbnailPlan.subscriptions(selected, true, true)) {
+        for (String feed : ThumbnailPlan.subscriptions(selected, true)) {
             if (feed.equals(selected) || thumbnails.containsKey(feed)) continue;
             long now = SystemClock.uptimeMillis();
             long delay = thumbnailStartup.delay(now);
@@ -466,7 +468,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
                 scheduleReconcile(delay);
                 break;
             }
-            if (!DECODER_LEASES.acquire(feed, true)) {
+            if (!DECODER_LEASES.acquire(feed)) {
                 waitForLease();
                 continue;
             }
@@ -547,7 +549,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
 
     private void startPrimary(SurfaceTexture available) {
         if (target != null || available == null) return;
-        if (!DECODER_LEASES.acquire(selected, liveThumbnails)) {
+        if (!DECODER_LEASES.acquire(selected)) {
             waitForLease();
             return;
         }
@@ -589,14 +591,19 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
                             break;
                         case "trust_failed":
                         case "authentication_failed":
-                        case "permission_denied":
                             status.setText("trust_failed".equals(state) ? "Certificate rejected" :
-                                    "permission_denied".equals(state) ? "Feed access denied; choose an allowed feed" :
-                                            "Credential rejected");
-                            if (liveThumbnails) {
-                                thumbnailStartup.primaryRejected();
-                                reconcile();
-                            }
+                                    "Credential rejected");
+                            if (liveThumbnails) thumbnailStartup.primaryRejected();
+                            break;
+                        case "permission_denied":
+                            status.setText("Selected feed denied by sender");
+                            // Authorization is per feed. A denied primary does
+                            // not prevent separately authorized road feeds.
+                            if (liveThumbnails) reconcile();
+                            break;
+                        case "feed_unavailable":
+                            status.setText("Selected feed unavailable · sender source/capacity");
+                            if (liveThumbnails) reconcile();
                             break;
                         case "reconnecting":
                         case "stale":
@@ -812,7 +819,8 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
                         shade.setVisibility(live ? View.INVISIBLE : View.VISIBLE);
                         shade.setText("connecting".equals(state) ? "Connecting" :
                                 "permission_denied".equals(state) ? "Access denied; change MICI permission" :
-                                        "Preview unavailable");
+                                        "feed_unavailable".equals(state) ? "Unavailable · sender source/capacity" :
+                                                "Preview unavailable");
                     });
                 }
             });
