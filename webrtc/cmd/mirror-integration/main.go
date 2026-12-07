@@ -35,8 +35,44 @@ type readinessState struct {
 	publisherConnected bool
 	framesPublished    uint64
 	lastFrameAt        time.Time
-	frameTimes         []time.Time
+	ingress            [3][2]ingressLaneStats
 	lastError          string
+}
+
+const (
+	miciIngressWindow  = 2 * time.Second
+	miciIngressSamples = 256
+)
+
+var miciFeedNames = [3]string{"ui", "wide", "narrow"}
+
+type ingressLaneStats struct {
+	lastFrameAt time.Time
+	frameTimes  []time.Time
+}
+
+func ingressLane(feed string, profile webrtcmirror.Profile) (int, int, bool) {
+	feedIndex := -1
+	switch feed {
+	case "ui":
+		feedIndex = 0
+	case "wide":
+		feedIndex = 1
+	case "narrow":
+		feedIndex = 2
+	default:
+		return 0, 0, false
+	}
+	profileIndex := -1
+	switch profile {
+	case webrtcmirror.Primary:
+		profileIndex = 0
+	case webrtcmirror.Secondary:
+		profileIndex = 1
+	default:
+		return 0, 0, false
+	}
+	return feedIndex, profileIndex, true
 }
 
 type readinessResponse struct {
@@ -86,26 +122,35 @@ func (s *readinessState) setLANBinding(interfaceName, bindAddress string) {
 	s.mu.Unlock()
 }
 
+// recordEnvelope is called after the broker accepts the complete AU. Its clock
+// is bridge ingress time, not source PTS or receiver/display time.
 func (s *readinessState) recordEnvelope(envelope webrtcmirror.SourceEnvelope) {
+	s.recordEnvelopeAt(envelope, time.Now())
+}
+
+func (s *readinessState) recordEnvelopeAt(envelope webrtcmirror.SourceEnvelope, now time.Time) {
+	feedIndex, profileIndex, validLane := ingressLane(envelope.Feed, envelope.Profile)
+	if !validLane || (envelope.Kind != "idr" && envelope.Kind != "p") {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.lastError = ""
-	if envelope.Kind == "idr" || envelope.Kind == "p" {
-		s.framesPublished++
-		now := time.Now()
-		s.lastFrameAt = now
-		s.frameTimes = append(s.frameTimes, now)
-		cutoff := now.Add(-10 * time.Second)
-		first := 0
-		for first < len(s.frameTimes) && s.frameTimes[first].Before(cutoff) {
-			first++
-		}
-		if first > 0 {
-			s.frameTimes = append([]time.Time(nil), s.frameTimes[first:]...)
-		}
-		if len(s.frameTimes) > 256 {
-			s.frameTimes = append([]time.Time(nil), s.frameTimes[len(s.frameTimes)-256:]...)
-		}
+	s.framesPublished++
+	s.lastFrameAt = now
+	lane := &s.ingress[feedIndex][profileIndex]
+	lane.lastFrameAt = now
+	lane.frameTimes = append(lane.frameTimes, now)
+	cutoff := now.Add(-miciIngressWindow)
+	first := 0
+	for first < len(lane.frameTimes) && lane.frameTimes[first].Before(cutoff) {
+		first++
+	}
+	if first > 0 {
+		lane.frameTimes = append([]time.Time(nil), lane.frameTimes[first:]...)
+	}
+	if len(lane.frameTimes) > miciIngressSamples {
+		lane.frameTimes = append([]time.Time(nil), lane.frameTimes[len(lane.frameTimes)-miciIngressSamples:]...)
 	}
 }
 
@@ -139,6 +184,10 @@ func sanitizedErrorCode(err error) string {
 }
 
 func (s *readinessState) miciSnapshot() miciObserved {
+	return s.miciSnapshotAt(time.Now())
+}
+
+func (s *readinessState) miciSnapshotAt(now time.Time) miciObserved {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := miciObserved{
@@ -146,21 +195,34 @@ func (s *readinessState) miciSnapshot() miciObserved {
 		interfaceName: s.interfaceName, bindAddress: s.bindAddress,
 		lastError: s.lastError,
 	}
-	if !s.lastFrameAt.IsZero() {
-		age := time.Since(s.lastFrameAt).Milliseconds()
-		if age < 0 {
-			age = 0
+	for feedIndex, feed := range miciFeedNames {
+		row := miciFeedIngress{Feed: feed}
+		if feedIndex < len(s.ingress) {
+			row.PrimaryIngressFPS, row.PrimaryFrameAgeMS = ingressLaneSnapshot(s.ingress[feedIndex][0], now)
+			row.SecondaryIngressFPS, row.SecondaryFrameAgeMS = ingressLaneSnapshot(s.ingress[feedIndex][1], now)
 		}
-		out.lastFrameAgeMS = &age
-	}
-	if len(s.frameTimes) >= 2 && !s.lastFrameAt.IsZero() && time.Since(s.lastFrameAt) <= 2*time.Second {
-		elapsed := s.frameTimes[len(s.frameTimes)-1].Sub(s.frameTimes[0]).Seconds()
-		if elapsed > 0 {
-			fps := float64(len(s.frameTimes)-1) / elapsed
-			out.receiveFPS = &fps
-		}
+		out.feedIngress = append(out.feedIngress, row)
 	}
 	return out
+}
+
+func ingressLaneSnapshot(lane ingressLaneStats, now time.Time) (*float64, *int64) {
+	if lane.lastFrameAt.IsZero() {
+		return nil, nil
+	}
+	age := now.Sub(lane.lastFrameAt).Milliseconds()
+	if age < 0 {
+		age = 0
+	}
+	var observedFPS *float64
+	if len(lane.frameTimes) >= 2 && age <= miciIngressWindow.Milliseconds() {
+		elapsed := lane.frameTimes[len(lane.frameTimes)-1].Sub(lane.frameTimes[0]).Seconds()
+		if elapsed > 0 {
+			fps := float64(len(lane.frameTimes)-1) / elapsed
+			observedFPS = &fps
+		}
+	}
+	return observedFPS, &age
 }
 
 type cmipPublisher struct {

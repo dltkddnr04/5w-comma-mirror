@@ -17,11 +17,12 @@ import (
 )
 
 const (
-	miciSchema      = 1
-	miciMaxRequest  = 4096
-	miciMaxResponse = 4096
-	miciIOTimeout   = 350 * time.Millisecond
-	miciMaxClients  = 4
+	miciSchema        = 2
+	miciEnabledSchema = 1
+	miciMaxRequest    = 4096
+	miciMaxResponse   = 4096
+	miciIOTimeout     = 350 * time.Millisecond
+	miciMaxClients    = 4
 )
 
 type miciStatus struct {
@@ -33,14 +34,22 @@ type miciStatus struct {
 	ActiveViewers      int                       `json:"active_viewers"`
 	Interface          string                    `json:"interface"`
 	BindAddress        string                    `json:"bind_address"`
-	ReceiveFPS         *float64                  `json:"receive_fps"`
-	LastFrameAgeMS     *int64                    `json:"last_frame_age_ms"`
+	FeedIngress        []miciFeedIngress         `json:"feed_ingress"`
 	LastError          string                    `json:"last_error"`
 	PairingActive      bool                      `json:"pairing_active"`
 	PairingTarget      string                    `json:"pairing_target"`
 	Devices            []webrtcmirror.DeviceInfo `json:"devices"`
 	PairCode           string                    `json:"pair_code"`
 	PairExpiresSeconds int                       `json:"pair_expires_seconds"`
+}
+
+type miciFeedIngress struct {
+	// These are broker-ingress AUs per source profile, not decode/render FPS.
+	Feed                string   `json:"feed"`
+	PrimaryIngressFPS   *float64 `json:"primary_ingress_fps"`
+	PrimaryFrameAgeMS   *int64   `json:"primary_frame_age_ms"`
+	SecondaryIngressFPS *float64 `json:"secondary_ingress_fps"`
+	SecondaryFrameAgeMS *int64   `json:"secondary_frame_age_ms"`
 }
 
 type miciRequest struct {
@@ -87,7 +96,7 @@ func loadMediaEnabledState(path string) (bool, error) {
 	var state miciEnabledFile
 	dec := json.NewDecoder(strings.NewReader(string(data)))
 	dec.DisallowUnknownFields()
-	if dec.Decode(&state) != nil || state.Schema != miciSchema {
+	if dec.Decode(&state) != nil || state.Schema != miciEnabledSchema {
 		return false, errors.New("media state file is invalid")
 	}
 	var extra any
@@ -123,7 +132,7 @@ func writeMediaEnabledState(path string, enabled bool) error {
 		_ = tmp.Close()
 		return errors.New("media state file could not be secured")
 	}
-	data, _ := json.Marshal(miciEnabledFile{Schema: miciSchema, Enabled: enabled})
+	data, _ := json.Marshal(miciEnabledFile{Schema: miciEnabledSchema, Enabled: enabled})
 	data = append(data, '\n')
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
@@ -211,7 +220,10 @@ func (m *mediaAdmission) SetEnabled(enabled bool) error {
 }
 
 func (m *mediaAdmission) Status() miciStatus {
-	status := miciStatus{Schema: miciSchema, OK: true, Enabled: m.Enabled(), LastError: "", Devices: []webrtcmirror.DeviceInfo{}}
+	status := miciStatus{
+		Schema: miciSchema, OK: true, Enabled: m.Enabled(), Devices: []webrtcmirror.DeviceInfo{},
+		FeedIngress: emptyMICIIngress(),
+	}
 	if m.server != nil {
 		status.ActiveViewers = m.server.ActiveViewers()
 	}
@@ -227,8 +239,7 @@ func (m *mediaAdmission) Status() miciStatus {
 		status.PublisherConnected = observed.publisherConnected
 		status.Interface = observed.interfaceName
 		status.BindAddress = observed.bindAddress
-		status.ReceiveFPS = observed.receiveFPS
-		status.LastFrameAgeMS = observed.lastFrameAgeMS
+		status.FeedIngress = observed.feedIngress
 		status.LastError = observed.lastError
 	}
 	return status
@@ -286,9 +297,16 @@ type miciObserved struct {
 	publisherConnected bool
 	interfaceName      string
 	bindAddress        string
-	receiveFPS         *float64
-	lastFrameAgeMS     *int64
+	feedIngress        []miciFeedIngress
 	lastError          string
+}
+
+func emptyMICIIngress() []miciFeedIngress {
+	return []miciFeedIngress{
+		{Feed: "ui"},
+		{Feed: "wide"},
+		{Feed: "narrow"},
+	}
 }
 
 // miciControlServer serves only a tiny local control protocol. The directory
@@ -545,9 +563,16 @@ func (s *miciControlServer) writeResponse(conn *net.UnixConn, response miciStatu
 	if response.Devices == nil {
 		response.Devices = []webrtcmirror.DeviceInfo{}
 	}
+	if response.FeedIngress == nil {
+		response.FeedIngress = emptyMICIIngress()
+	}
 	data, err := json.Marshal(response)
 	if err != nil || len(data)+1 > miciMaxResponse {
-		data = []byte(`{"schema":1,"ok":false,"enabled":false,"service_ready":false,"publisher_connected":false,"active_viewers":0,"interface":"","bind_address":"","receive_fps":null,"last_frame_age_ms":null,"last_error":"response_error"}`)
+		fallback := miciStatus{
+			Schema: miciSchema, OK: false, LastError: "response_error",
+			Devices: []webrtcmirror.DeviceInfo{}, FeedIngress: emptyMICIIngress(),
+		}
+		data, _ = json.Marshal(fallback)
 	}
 	data = append(data, '\n')
 	_, _ = conn.Write(data)

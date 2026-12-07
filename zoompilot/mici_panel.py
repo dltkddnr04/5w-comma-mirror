@@ -33,10 +33,10 @@ class CommaMirrorLayout(NavScroller):
     self._selected_device: str | None = None
     self._enabled = BigButton("mirroring", "Sender unavailable")
     self._enabled.set_click_callback(self._request_toggle)
-    self._connection = BigButton("sender bridge / frames", "--")
+    self._connection = BigButton("sender bridge", "--")
     self._network = BigButton("network", "--")
     self._viewers = BigButton("viewers", "--")
-    self._performance = BigButton("performance", "--")
+    self._performance = BigButton("CMIP ingress fps · P/S", "--")
     self._pairing_gen5w = BigButton("Gen5W enrollment PIN", "Generate one-time PIN")
     self._pairing_gen5w.set_click_callback(lambda: self._request_pairing("gen5w"))
     self._pairing_browser = BigButton("Browser enrollment PIN", "Generate one-time PIN")
@@ -85,6 +85,16 @@ class CommaMirrorLayout(NavScroller):
   @staticmethod
   def _lan_listener_ready(state):
     return bool(state.get("interface")) and bool(state.get("bind_address"))
+
+  @staticmethod
+  def _feed_ingress_value(fps, age_ms):
+    if age_ms is None:
+      return "--"
+    if age_ms > 2000:
+      return "stale"
+    if fps is None:
+      return "sampling"
+    return "{:.1f}".format(fps)
 
   def _select_device(self):
     state = self._client.state if self._client is not None else None
@@ -201,19 +211,14 @@ class CommaMirrorLayout(NavScroller):
       self._enabled.set_enabled(ready and applied is not None and not self._client.busy)
 
     connected = state.get("publisher_connected")
-    frame_age = state.get("last_frame_age_ms")
     if not ready:
       connection_text = "Service unavailable"
     elif connected is not True:
       connection_text = "Bridge waiting"
     elif applied is False:
       connection_text = "Bridge ready · mirroring off"
-    elif frame_age is None:
-      connection_text = "Bridge ready · no frames yet"
-    elif frame_age > 2000:
-      connection_text = "Bridge ready · no fresh frame ({} ms)".format(frame_age)
     else:
-      connection_text = "Bridge ready · fresh sender frames"
+      connection_text = "Bridge ready · per-feed status below"
     self._connection.set_value(connection_text)
     interface = state.get("interface") or "--"
     address = state.get("bind_address") or "--"
@@ -221,10 +226,14 @@ class CommaMirrorLayout(NavScroller):
                             if self._lan_listener_ready(state) else "LAN listener unavailable")
     viewers = state.get("active_viewers")
     self._viewers.set_value(str(viewers) if isinstance(viewers, int) else "--")
-    fps = state.get("receive_fps")
-    fps_text = "--" if fps is None else "{:.1f} fps".format(fps)
-    age_text = "--" if frame_age is None else "{} ms".format(frame_age)
-    self._performance.set_value("{} total ingress / {} since ingress".format(fps_text, age_text))
+    ingress = {row["feed"]: row for row in state.get("feed_ingress", [])}
+    feed_values = []
+    for feed, label in (("ui", "UI"), ("wide", "Wide"), ("narrow", "Narrow")):
+      row = ingress.get(feed, {})
+      primary = self._feed_ingress_value(row.get("primary_ingress_fps"), row.get("primary_frame_age_ms"))
+      secondary = self._feed_ingress_value(row.get("secondary_ingress_fps"), row.get("secondary_frame_age_ms"))
+      feed_values.append("{} {}/{}".format(label, primary, secondary))
+    self._performance.set_value(" · ".join(feed_values))
     devices = state.get("devices", [])
     identifiers = [item["id"] for item in devices]
     if self._selected_device not in identifiers:

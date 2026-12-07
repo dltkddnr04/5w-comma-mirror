@@ -47,7 +47,7 @@ def mici_request(stage, request):
 
 def grant_synthetic_road_scope(stage):
     """Grant road viewing only to the fixture's single newly paired device."""
-    status = mici_request(stage, {"schema": 1, "action": "status"})
+    status = mici_request(stage, {"schema": 2, "action": "status"})
     devices = status.get("devices")
     if (status.get("ok") is not True or not isinstance(devices, list) or len(devices) != 1
             or not isinstance(devices[0], dict)):
@@ -59,7 +59,7 @@ def grant_synthetic_road_scope(stage):
             or device.get("scope") != "ui" or type(revision) is not int or revision < 0):
         raise RuntimeError("synthetic viewer was not at the expected UI-only revision")
     granted = mici_request(stage, {
-        "schema": 1, "action": "set_device_scope", "device_id": device_id,
+        "schema": 2, "action": "set_device_scope", "device_id": device_id,
         "expected_scope": "ui", "expected_revision": revision, "scope": "road",
     })
     updated = granted.get("devices")
@@ -109,10 +109,10 @@ def publish(stage):
 
 def issue_local_pin(stage):
     """Issue one synthetic-only PIN through the owner-local MICI socket."""
-    response = mici_request(stage, {"schema": 1, "action": "set_enabled", "enabled": True})
+    response = mici_request(stage, {"schema": 2, "action": "set_enabled", "enabled": True})
     if response.get("ok") is not True or response.get("enabled") is not True:
         raise RuntimeError("synthetic MICI media admission failed")
-    response = mici_request(stage, {"schema": 1, "action": "issue_pairing", "target": "browser"})
+    response = mici_request(stage, {"schema": 2, "action": "issue_pairing", "target": "browser"})
     code, ttl = response.get("pair_code"), response.get("pair_expires_seconds")
     if (response.get("ok") is not True or not isinstance(code, str) or
             len(code) != 8 or not code.isdigit() or not isinstance(ttl, int) or ttl <= 0):

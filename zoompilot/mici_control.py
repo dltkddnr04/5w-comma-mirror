@@ -21,10 +21,11 @@ SOCKET_PATH = "/data/5w-comma-mirror-webrtc/private/mici.sock"
 MAX_MESSAGE = 4096
 IO_TIMEOUT_SECONDS = 0.20
 POLL_INTERVAL_SECONDS = 1.0
+MICI_SCHEMA = 2
 _RESPONSE_KEYS = {
     "schema", "ok", "enabled", "service_ready", "publisher_connected",
-    "active_viewers", "interface", "bind_address", "receive_fps",
-    "last_frame_age_ms", "last_error", "pairing_active", "pairing_target", "devices",
+    "active_viewers", "interface", "bind_address", "feed_ingress", "last_error",
+    "pairing_active", "pairing_target", "devices",
     "pair_code", "pair_expires_seconds",
 }
 
@@ -92,7 +93,7 @@ def _read_response(connection: socket.socket, deadline: float) -> dict:
 def _validate_response(value: object) -> dict:
     if not isinstance(value, dict) or set(value) != _RESPONSE_KEYS:
         raise ControlError("sender response schema is invalid")
-    if type(value["schema"]) is not int or value["schema"] != 1 or type(value["ok"]) is not bool:
+    if type(value["schema"]) is not int or value["schema"] != MICI_SCHEMA or type(value["ok"]) is not bool:
         raise ControlError("sender response version is invalid")
     for key in ("enabled", "service_ready", "publisher_connected"):
         if value[key] is not None and type(value[key]) is not bool:
@@ -136,13 +137,25 @@ def _validate_response(value: object) -> dict:
             or type(ttl) is not int or not 0 <= ttl <= 120 or bool(code) != (ttl > 0)
             or bool(code) and (not value["pairing_active"] or target not in {"browser", "gen5w"})):
         raise ControlError("sender pairing code is invalid")
-    fps = value["receive_fps"]
-    if fps is not None and (isinstance(fps, bool) or not isinstance(fps, (int, float))
-                            or not math.isfinite(fps) or not 0 <= fps <= 120):
-        raise ControlError("sender FPS is invalid")
-    age = value["last_frame_age_ms"]
-    if age is not None and (type(age) is not int or not 0 <= age <= 86_400_000):
-        raise ControlError("sender frame age is invalid")
+    feeds = value["feed_ingress"]
+    if not isinstance(feeds, list) or len(feeds) != 3:
+        raise ControlError("sender feed ingress is invalid")
+    for row, feed in zip(feeds, ("ui", "wide", "narrow")):
+        if not isinstance(row, dict) or set(row) != {
+            "feed", "primary_ingress_fps", "primary_frame_age_ms",
+            "secondary_ingress_fps", "secondary_frame_age_ms",
+        } or row["feed"] != feed:
+            raise ControlError("sender feed ingress order or schema is invalid")
+        for profile in ("primary", "secondary"):
+            fps = row[profile + "_ingress_fps"]
+            age = row[profile + "_frame_age_ms"]
+            if fps is not None and (isinstance(fps, bool) or not isinstance(fps, (int, float))
+                                    or not math.isfinite(fps) or not 0 <= fps <= 120):
+                raise ControlError("sender feed ingress rate is invalid")
+            if age is not None and (type(age) is not int or not 0 <= age <= (1 << 63) - 1):
+                raise ControlError("sender feed age is invalid")
+            if fps is not None and age is None:
+                raise ControlError("sender feed rate has no observed frame age")
     return value
 
 
@@ -155,7 +168,7 @@ def _exchange(action: str, enabled: bool | None = None, device_id: str | None = 
                       "set_device_label", "set_device_scope"}:
         raise ControlError("sender action is not supported")
     _validate_endpoint(path)
-    request = {"schema": 1, "action": action}
+    request = {"schema": MICI_SCHEMA, "action": action}
     if action == "set_enabled":
         if type(enabled) is not bool:
             raise ControlError("media enable value must be boolean")

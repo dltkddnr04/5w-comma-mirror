@@ -78,11 +78,11 @@ func TestLANCommandSmoke(t *testing.T) {
 	if miciPath == "" {
 		t.Fatal("isolated smoke requires the sender-local Mici socket")
 	}
-	enabled := miciExchange(t, miciPath, `{"schema":1,"action":"set_enabled","enabled":true}`)
+	enabled := miciExchange(t, miciPath, `{"schema":2,"action":"set_enabled","enabled":true}`)
 	if !enabled.OK || !enabled.Enabled {
 		t.Fatal("synthetic fixture could not enable the isolated media gate")
 	}
-	issued := miciExchange(t, miciPath, `{"schema":1,"action":"issue_pairing","target":"browser"}`)
+	issued := miciExchange(t, miciPath, `{"schema":2,"action":"issue_pairing","target":"browser"}`)
 	if !issued.OK || !validSmokePIN(issued.PairCode) || issued.PairExpiresSeconds <= 0 {
 		t.Fatal("Mici did not issue a bounded synthetic pairing PIN")
 	}

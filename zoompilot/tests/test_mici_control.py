@@ -12,12 +12,25 @@ from unittest.mock import patch
 from zoompilot import mici_control
 
 
+def feed_ingress(ui=None, wide=None, narrow=None):
+    def row(feed, values):
+        values = values or {}
+        return {
+            "feed": feed,
+            "primary_ingress_fps": values.get("primary_ingress_fps"),
+            "primary_frame_age_ms": values.get("primary_frame_age_ms"),
+            "secondary_ingress_fps": values.get("secondary_ingress_fps"),
+            "secondary_frame_age_ms": values.get("secondary_frame_age_ms"),
+        }
+    return [row("ui", ui), row("wide", wide), row("narrow", narrow)]
+
+
 def response(**overrides):
     value = {
-        "schema": 1, "ok": True, "enabled": False, "service_ready": True,
+        "schema": 2, "ok": True, "enabled": False, "service_ready": True,
         "publisher_connected": False, "active_viewers": 0,
-        "interface": None, "bind_address": None, "receive_fps": None,
-        "last_frame_age_ms": None, "last_error": None,
+        "interface": None, "bind_address": None, "feed_ingress": feed_ingress(),
+        "last_error": None,
         "pairing_active": False, "pairing_target": "", "devices": [], "pair_code": "",
         "pair_expires_seconds": 0,
     }
@@ -28,8 +41,15 @@ def response(**overrides):
 class MiciControlTests(unittest.TestCase):
     def test_strict_response_schema_and_unmeasured_values(self):
         self.assertEqual(mici_control._validate_response(response()), response())
-        for value in (response(extra="x"), response(receive_fps=float("nan")),
-                      response(active_viewers=-1), response(last_frame_age_ms=True),
+        invalid_rates = feed_ingress(ui={"primary_ingress_fps": float("nan"), "primary_frame_age_ms": 1})
+        invalid_ages = feed_ingress(wide={"secondary_ingress_fps": 1.0, "secondary_frame_age_ms": True})
+        wrong_order = feed_ingress()
+        wrong_order[0], wrong_order[1] = wrong_order[1], wrong_order[0]
+        for value in (response(extra="x"), response(schema=1), response(feed_ingress=invalid_rates),
+                      response(feed_ingress=wrong_order),
+                      response(active_viewers=-1), response(feed_ingress=invalid_ages),
+                      response(feed_ingress=feed_ingress(wide={"primary_frame_age_ms": -1})),
+                      response(feed_ingress=feed_ingress(narrow={"secondary_ingress_fps": 1.0})),
                       response(interface="bad\nvalue"),
                       response(pair_code="12-345678", pair_expires_seconds=60),
                       response(devices=[{"id": "x" * 22, "created_at": True, "label": "bad", "scope": "ui", "policy_revision": 0, "client_type": "browser"}]),
@@ -39,6 +59,10 @@ class MiciControlTests(unittest.TestCase):
                       response(pairing_target="gen5w")):
             with self.subTest(value=value), self.assertRaises(mici_control.ControlError):
                 mici_control._validate_response(value)
+        old_age = (1 << 63) - 1
+        self.assertEqual(mici_control._validate_response(response(
+            feed_ingress=feed_ingress(ui={"primary_frame_age_ms": old_age}))),
+            response(feed_ingress=feed_ingress(ui={"primary_frame_age_ms": old_age})))
 
     def test_async_toggle_only_changes_applied_state_after_sender_ack(self):
         toggle_started = threading.Event()
@@ -369,20 +393,26 @@ class MiciControlTests(unittest.TestCase):
             panel._update_state()
             self.assertEqual(panel._enabled.value, "Enabled")
             panel._client.applied = response(enabled=True, publisher_connected=True,
-                                             receive_fps=7.5, last_frame_age_ms=18)
+                                             feed_ingress=feed_ingress(ui={
+                                                 "primary_ingress_fps": 7.5,
+                                                 "primary_frame_age_ms": 18,
+                                             }))
             panel._update_state()
-            self.assertEqual(panel._performance.value, "7.5 fps total ingress / 18 ms since ingress")
-            self.assertEqual(panel._connection.value, "Bridge ready · fresh sender frames")
+            self.assertEqual(panel._performance.value, "UI 7.5/-- · Wide --/-- · Narrow --/--")
+            self.assertEqual(panel._connection.value, "Bridge ready · per-feed status below")
             self.assertEqual(panel._enabled.value, "Enabled")
-            panel._client.applied = response(enabled=True, publisher_connected=True)
+            panel._client.applied = response(enabled=True, publisher_connected=True, feed_ingress=feed_ingress(
+                ui={"primary_ingress_fps": 10.0, "primary_frame_age_ms": 30},
+                wide={"primary_frame_age_ms": 2501},
+                narrow={"secondary_frame_age_ms": 200},
+            ))
             panel._update_state()
-            self.assertEqual(panel._connection.value, "Bridge ready · no frames yet")
-            panel._client.applied = response(enabled=True, publisher_connected=True,
-                                             last_frame_age_ms=2001)
-            panel._update_state()
-            self.assertEqual(panel._connection.value, "Bridge ready · no fresh frame (2001 ms)")
+            self.assertEqual(panel._performance.value, "UI 10.0/-- · Wide stale/-- · Narrow --/sampling")
             panel._client.applied = response(enabled=False, publisher_connected=True,
-                                             last_frame_age_ms=18)
+                                             feed_ingress=feed_ingress(ui={
+                                                 "primary_ingress_fps": 7.5,
+                                                 "primary_frame_age_ms": 18,
+                                             }))
             panel._update_state()
             self.assertEqual(panel._connection.value, "Bridge ready · mirroring off")
             self.assertEqual(panel._enabled.value, "Disabled")
@@ -390,7 +420,10 @@ class MiciControlTests(unittest.TestCase):
             panel._update_state()
             self.assertEqual(panel._connection.value, "Service unavailable")
             panel._client.applied = response(enabled=True, publisher_connected=True,
-                                             receive_fps=7.5, last_frame_age_ms=18)
+                                             feed_ingress=feed_ingress(ui={
+                                                 "primary_ingress_fps": 7.5,
+                                                 "primary_frame_age_ms": 18,
+                                             }))
             panel._update_state()
             self.assertEqual(panel._network.value, "LAN listener unavailable")
             self.assertFalse(panel._pairing_gen5w.enabled)
@@ -398,7 +431,10 @@ class MiciControlTests(unittest.TestCase):
             self.assertIsNone(panel._client.pair_code)
             panel._client.applied = response(enabled=True, publisher_connected=True,
                                              interface="wlan0", bind_address="192.168.25.43",
-                                             receive_fps=7.5, last_frame_age_ms=18)
+                                             feed_ingress=feed_ingress(ui={
+                                                 "primary_ingress_fps": 7.5,
+                                                 "primary_frame_age_ms": 18,
+                                             }))
             panel._update_state()
             panel._request_pairing("gen5w")
             panel._update_state()

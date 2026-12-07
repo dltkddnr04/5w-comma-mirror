@@ -51,11 +51,11 @@ func issue(path string) (string, error) {
 		!strings.HasSuffix(clean, "/private/mici.sock") {
 		return "", errors.New("expected the isolated product UI fixture socket")
 	}
-	enabled, err := exchange(clean, `{"schema":1,"action":"set_enabled","enabled":true}`)
+	enabled, err := exchange(clean, `{"schema":2,"action":"set_enabled","enabled":true}`)
 	if err != nil || !enabled.OK || !enabled.Enabled {
 		return "", errors.New("synthetic media admission failed")
 	}
-	issued, err := exchange(clean, `{"schema":1,"action":"issue_pairing","target":"gen5w"}`)
+	issued, err := exchange(clean, `{"schema":2,"action":"issue_pairing","target":"gen5w"}`)
 	if err != nil || !issued.OK || issued.PairExpiresSeconds <= 0 || len(issued.PairCode) != 8 {
 		return "", errors.New("synthetic pairing PIN was unavailable")
 	}

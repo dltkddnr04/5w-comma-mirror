@@ -93,7 +93,16 @@ func startMICITestServer(t *testing.T) (*miciControlServer, *testMICICtl) {
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	ctl := &testMICICtl{enabled: true, status: miciStatus{ServiceReady: true, PublisherConnected: true, ActiveViewers: 2, Interface: "wlan0", BindAddress: "192.168.0.92:8769"}}
+	fps := 19.8
+	age := int64(42)
+	ctl := &testMICICtl{enabled: true, status: miciStatus{
+		ServiceReady: true, PublisherConnected: true, ActiveViewers: 2,
+		Interface: "wlan0", BindAddress: "192.168.0.92:8769",
+		FeedIngress: []miciFeedIngress{
+			{Feed: "ui", PrimaryIngressFPS: &fps, PrimaryFrameAgeMS: &age},
+			{Feed: "wide"}, {Feed: "narrow"},
+		},
+	}}
 	socket := filepath.Join(dir, "mici.sock")
 	server, err := listenMICISocket(socket, ctl)
 	if errors.Is(err, syscall.EPERM) || strings.Contains(strings.ToLower(fmt.Sprint(err)), "operation not permitted") {
@@ -143,11 +152,11 @@ func TestMICIStatusTogglePeerCredentialsAndSocketMode(t *testing.T) {
 	done := make(chan struct{})
 	serveDone := make(chan error, 1)
 	go func() { serveDone <- server.Serve(done) }()
-	status := miciExchange(t, server.path, `{"schema":1,"action":"status"}`)
-	if !status.OK || !status.Enabled || !status.ServiceReady || !status.PublisherConnected || status.ActiveViewers != 2 || status.Interface != "wlan0" || status.BindAddress != "192.168.0.92:8769" || status.ReceiveFPS != nil || status.LastFrameAgeMS != nil {
+	status := miciExchange(t, server.path, `{"schema":2,"action":"status"}`)
+	if !status.OK || !status.Enabled || !status.ServiceReady || !status.PublisherConnected || status.ActiveViewers != 2 || status.Interface != "wlan0" || status.BindAddress != "192.168.0.92:8769" || len(status.FeedIngress) != 3 || status.FeedIngress[0].Feed != "ui" || status.FeedIngress[1].Feed != "wide" || status.FeedIngress[2].Feed != "narrow" || status.FeedIngress[0].PrimaryIngressFPS == nil || *status.FeedIngress[0].PrimaryIngressFPS != 19.8 || status.FeedIngress[0].PrimaryFrameAgeMS == nil || *status.FeedIngress[0].PrimaryFrameAgeMS != 42 {
 		t.Fatalf("unexpected bounded status: %+v", status)
 	}
-	status = miciExchange(t, server.path, `{"schema":1,"action":"set_enabled","enabled":false}`)
+	status = miciExchange(t, server.path, `{"schema":2,"action":"set_enabled","enabled":false}`)
 	if !status.OK || status.Enabled || controller.Enabled() {
 		t.Fatalf("toggle failed: %+v", status)
 	}
@@ -190,16 +199,16 @@ func TestMICIPairingAndDeviceRevocationRequireExactLocalActions(t *testing.T) {
 	server, controller := startMICITestServer(t)
 	done := make(chan struct{})
 	go func() { _ = server.Serve(done) }()
-	pair := miciExchange(t, server.path, `{"schema":1,"action":"issue_pairing","target":"gen5w"}`)
+	pair := miciExchange(t, server.path, `{"schema":2,"action":"issue_pairing","target":"gen5w"}`)
 	if !pair.OK || pair.PairCode != "01234567" || pair.PairExpiresSeconds != 120 || !pair.PairingActive || pair.PairingTarget != "gen5w" {
 		t.Fatalf("one-time code was not returned to local owner: %+v", pair)
 	}
-	revoked := miciExchange(t, server.path, `{"schema":1,"action":"revoke_pairing"}`)
+	revoked := miciExchange(t, server.path, `{"schema":2,"action":"revoke_pairing"}`)
 	if !revoked.OK || revoked.PairingActive || controller.revokedPairing != 1 {
 		t.Fatalf("PIN revoke failed: %+v", revoked)
 	}
 	device := "abcdefghijklmnopqrstuv"
-	revoked = miciExchange(t, server.path, `{"schema":1,"action":"revoke_device","device_id":"`+device+`"}`)
+	revoked = miciExchange(t, server.path, `{"schema":2,"action":"revoke_device","device_id":"`+device+`"}`)
 	if !revoked.OK || controller.revokedDevice != device {
 		t.Fatalf("device revoke failed: %+v", revoked)
 	}
@@ -209,16 +218,16 @@ func TestMICIPairingAndDeviceRevocationRequireExactLocalActions(t *testing.T) {
 
 func TestMICIRequiresExplicitPairingTarget(t *testing.T) {
 	for _, raw := range []string{
-		`{"schema":1,"action":"issue_pairing"}`,
-		`{"schema":1,"action":"issue_pairing","target":"unknown"}`,
-		`{"schema":1,"action":"status","target":"gen5w"}`,
-		`{"schema":1,"action":"revoke_pairing","target":"browser"}`,
+		`{"schema":2,"action":"issue_pairing"}`,
+		`{"schema":2,"action":"issue_pairing","target":"unknown"}`,
+		`{"schema":2,"action":"status","target":"gen5w"}`,
+		`{"schema":2,"action":"revoke_pairing","target":"browser"}`,
 	} {
 		if _, err := readMICIRequest(strings.NewReader(raw + "\n")); err == nil {
 			t.Errorf("accepted ambiguous or invalid target request %s", raw)
 		}
 	}
-	request, err := readMICIRequest(strings.NewReader(`{"schema":1,"action":"issue_pairing","target":"gen5w"}` + "\n"))
+	request, err := readMICIRequest(strings.NewReader(`{"schema":2,"action":"issue_pairing","target":"gen5w"}` + "\n"))
 	if err != nil || request.Target != webrtcmirror.PairingGen5W {
 		t.Fatalf("valid Gen5W target rejected: %+v %v", request, err)
 	}
@@ -242,7 +251,7 @@ func TestMICIRejectsWrongPeerUIDAndMalformedOrOversizedRequests(t *testing.T) {
 	server.peerUID = func(*net.UnixConn) (uint32, error) { return uint32(os.Geteuid() + 1), nil }
 	done := make(chan struct{})
 	go func() { _ = server.Serve(done) }()
-	response := miciExchange(t, server.path, `{"schema":1,"action":"status"}`)
+	response := miciExchange(t, server.path, `{"schema":2,"action":"status"}`)
 	if response.OK || response.LastError != "request_rejected" {
 		t.Fatalf("wrong UID was not rejected: %+v", response)
 	}
@@ -254,12 +263,12 @@ func TestMICIRejectsWrongPeerUIDAndMalformedOrOversizedRequests(t *testing.T) {
 	done = make(chan struct{})
 	go func() { serveDone <- server.Serve(done) }()
 	bad := []string{
-		`{"schema":2,"action":"status"}`,
-		`{"schema":1,"action":"status","enabled":true}`,
-		`{"schema":1,"action":"set_enabled"}`,
-		`{"schema":1,"action":"set_enabled","enabled":"false"}`,
-		`{"schema":1,"action":"shutdown"}`,
-		`{"schema":1,"action":"status"} {}`,
+		`{"schema":1,"action":"status"}`,
+		`{"schema":2,"action":"status","enabled":true}`,
+		`{"schema":2,"action":"set_enabled"}`,
+		`{"schema":2,"action":"set_enabled","enabled":"false"}`,
+		`{"schema":2,"action":"shutdown"}`,
+		`{"schema":2,"action":"status"} {}`,
 	}
 	for _, request := range bad {
 		response := miciExchange(t, server.path, request)
@@ -279,7 +288,7 @@ func TestMICIRejectsWrongPeerUIDAndMalformedOrOversizedRequests(t *testing.T) {
 		t.Fatal(err)
 	}
 	var oversized miciStatus
-	if json.Unmarshal(line, &oversized) != nil || oversized.OK {
+	if json.Unmarshal(line, &oversized) != nil || oversized.OK || len(oversized.FeedIngress) != 3 {
 		t.Fatalf("oversized request not rejected: %s", line)
 	}
 	controller.mu.Lock()
@@ -334,34 +343,78 @@ func TestMICISocketOnlyRemovesOwnedStaleSocket(t *testing.T) {
 	}
 }
 
-func TestMICIReadinessFPSAndErrorsExposeOnlyObservedSanitizedValues(t *testing.T) {
+func TestMICIIngressRateAndFreshnessAreIndependentPerFeedProfile(t *testing.T) {
 	state := &readinessState{ready: true, publisherConnected: true, interfaceName: "wlan0", bindAddress: "192.168.0.92:8769"}
-	if got := state.miciSnapshot(); got.receiveFPS != nil || got.lastFrameAgeMS != nil {
-		t.Fatalf("unobserved values must be null: %+v", got)
+	base := time.Unix(1_800_000_000, 0)
+	if got := state.miciSnapshotAt(base); len(got.feedIngress) != 3 || got.feedIngress[0].PrimaryIngressFPS != nil || got.feedIngress[1].PrimaryFrameAgeMS != nil {
+		t.Fatalf("unobserved feed values must remain unknown: %+v", got.feedIngress)
 	}
-	state.mu.Lock()
-	now := time.Now()
-	state.frameTimes = []time.Time{now.Add(-time.Second), now}
-	state.lastFrameAt = now
-	state.mu.Unlock()
+	state.recordEnvelopeAt(webrtcmirror.SourceEnvelope{Feed: "ui", Profile: webrtcmirror.Primary, Kind: "idr"}, base)
+	state.recordEnvelopeAt(webrtcmirror.SourceEnvelope{Feed: "ui", Profile: webrtcmirror.Primary, Kind: "p"}, base.Add(100*time.Millisecond))
+	state.recordEnvelopeAt(webrtcmirror.SourceEnvelope{Feed: "wide", Profile: webrtcmirror.Secondary, Kind: "idr"}, base)
+	state.recordEnvelopeAt(webrtcmirror.SourceEnvelope{Feed: "wide", Profile: webrtcmirror.Secondary, Kind: "p"}, base.Add(200*time.Millisecond))
+	state.recordEnvelopeAt(webrtcmirror.SourceEnvelope{Feed: "driver", Profile: webrtcmirror.Primary, Kind: "idr"}, base.Add(250*time.Millisecond))
 	state.recordError(errors.New("private token=secret 192.168.0.92"))
-	got := state.miciSnapshot()
-	if got.receiveFPS == nil || *got.receiveFPS < 0.9 || *got.receiveFPS > 1.1 || got.lastFrameAgeMS == nil || got.lastError == "" || strings.Contains(got.lastError, "secret") || strings.Contains(got.lastError, "192.168") {
-		t.Fatalf("status did not report measured/sanitized state: %+v", got)
+	got := state.miciSnapshotAt(base.Add(300 * time.Millisecond))
+	ui, wide, narrow := got.feedIngress[0], got.feedIngress[1], got.feedIngress[2]
+	if ui.PrimaryIngressFPS == nil || *ui.PrimaryIngressFPS < 9.9 || *ui.PrimaryIngressFPS > 10.1 || ui.PrimaryFrameAgeMS == nil || *ui.PrimaryFrameAgeMS != 200 {
+		t.Fatalf("UI primary ingress measurement incorrect: %+v", ui)
 	}
-	state.mu.Lock()
-	state.lastFrameAt = time.Now().Add(-3 * time.Second)
-	state.mu.Unlock()
-	if stale := state.miciSnapshot(); stale.receiveFPS != nil || stale.lastFrameAgeMS == nil || *stale.lastFrameAgeMS < 2000 {
-		t.Fatalf("stale FPS should be unknown while age remains observed: %+v", stale)
+	if ui.SecondaryIngressFPS != nil || wide.PrimaryIngressFPS != nil || wide.SecondaryIngressFPS == nil || *wide.SecondaryIngressFPS < 4.9 || *wide.SecondaryIngressFPS > 5.1 {
+		t.Fatalf("feed/profile measurements were aggregated or misrouted: UI=%+v Wide=%+v", ui, wide)
+	}
+	if narrow.PrimaryIngressFPS != nil || narrow.PrimaryFrameAgeMS != nil || narrow.SecondaryIngressFPS != nil || narrow.SecondaryFrameAgeMS != nil {
+		t.Fatalf("an unobserved feed was reported as measured: %+v", narrow)
+	}
+	if got := state.snapshot().FramesPublished; got != 4 {
+		t.Fatalf("non-public Driver ingress affected status counters: frames=%d", got)
+	}
+	if got.lastError == "" || strings.Contains(got.lastError, "secret") || strings.Contains(got.lastError, "192.168") {
+		t.Fatalf("status error was not sanitized: %q", got.lastError)
+	}
+	state.recordEnvelopeAt(webrtcmirror.SourceEnvelope{Feed: "ui", Profile: webrtcmirror.Primary, Kind: "p"}, base.Add(2200*time.Millisecond))
+	state.recordEnvelopeAt(webrtcmirror.SourceEnvelope{Feed: "ui", Profile: webrtcmirror.Primary, Kind: "p"}, base.Add(2300*time.Millisecond))
+	stale := state.miciSnapshotAt(base.Add(2400 * time.Millisecond)).feedIngress
+	if stale[0].PrimaryIngressFPS == nil || stale[0].PrimaryFrameAgeMS == nil || *stale[0].PrimaryFrameAgeMS != 100 {
+		t.Fatalf("active UI lane lost its independent fresh rate: %+v", stale[0])
+	}
+	if stale[1].SecondaryIngressFPS != nil || stale[1].SecondaryFrameAgeMS == nil || *stale[1].SecondaryFrameAgeMS != 2200 {
+		t.Fatalf("stopped Wide lane was masked by active UI ingress: %+v", stale[1])
+	}
+	old := state.miciSnapshotAt(base.Add(25 * time.Hour)).feedIngress[0]
+	if old.PrimaryIngressFPS != nil || old.PrimaryFrameAgeMS == nil || *old.PrimaryFrameAgeMS <= 86_400_000 {
+		t.Fatalf("day-old source sample must remain stale data, not break the status contract: %+v", old)
+	}
+}
+
+func TestMICIStatusSerializesObservedPerFeedIngressThroughExistingStatusAPI(t *testing.T) {
+	state := &readinessState{ready: true, publisherConnected: true}
+	now := time.Now()
+	state.recordEnvelopeAt(webrtcmirror.SourceEnvelope{Feed: "ui", Profile: webrtcmirror.Primary, Kind: "idr"}, now.Add(-100*time.Millisecond))
+	state.recordEnvelopeAt(webrtcmirror.SourceEnvelope{Feed: "ui", Profile: webrtcmirror.Primary, Kind: "p"}, now)
+	state.recordEnvelopeAt(webrtcmirror.SourceEnvelope{Feed: "wide", Profile: webrtcmirror.Secondary, Kind: "idr"}, now)
+	status := (&mediaAdmission{state: state}).Status()
+	encoded, err := json.Marshal(status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded miciStatus
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Schema != miciSchema || len(decoded.FeedIngress) != 3 ||
+		decoded.FeedIngress[0].PrimaryIngressFPS == nil || decoded.FeedIngress[0].PrimaryFrameAgeMS == nil ||
+		decoded.FeedIngress[1].SecondaryIngressFPS != nil || decoded.FeedIngress[1].SecondaryFrameAgeMS == nil ||
+		decoded.FeedIngress[2].PrimaryFrameAgeMS != nil || decoded.FeedIngress[2].SecondaryFrameAgeMS != nil {
+		t.Fatalf("status API lost feed/profile observation scope: %+v", decoded)
 	}
 }
 
 func TestMICIRequestSchemaIsExactAndBounded(t *testing.T) {
 	valid := []string{
-		`{"schema":1,"action":"status"}` + "\n",
-		`{"schema":1,"action":"set_enabled","enabled":false}` + "\n",
-		`{"schema":1,"action":"set_enabled","enabled":true}` + "\n",
+		`{"schema":2,"action":"status"}` + "\n",
+		`{"schema":2,"action":"set_enabled","enabled":false}` + "\n",
+		`{"schema":2,"action":"set_enabled","enabled":true}` + "\n",
 	}
 	for _, input := range valid {
 		if _, err := readMICIRequest(strings.NewReader(input)); err != nil {
@@ -369,10 +422,11 @@ func TestMICIRequestSchemaIsExactAndBounded(t *testing.T) {
 		}
 	}
 	invalid := []string{
-		`{"schema":1,"action":"status","enabled":true}` + "\n",
-		`{"schema":1,"action":"set_enabled","enabled":null}` + "\n",
-		`{"schema":1,"action":"set_enabled","enabled":1}` + "\n",
-		`{"schema":1,"action":"status"}` + "\n{}",
+		`{"schema":1,"action":"status"}` + "\n",
+		`{"schema":2,"action":"status","enabled":true}` + "\n",
+		`{"schema":2,"action":"set_enabled","enabled":null}` + "\n",
+		`{"schema":2,"action":"set_enabled","enabled":1}` + "\n",
+		`{"schema":2,"action":"status"}` + "\n{}",
 		strings.Repeat("x", miciMaxRequest+1) + "\n",
 	}
 	for _, input := range invalid {
@@ -461,18 +515,18 @@ func TestMICIDeviceLabelCAScopeProtocolAndTighteningTargetsOnlyRoadSessions(t *t
 	if gate.closedDevice != device.ID || strings.Join(gate.closedFeeds, ",") != "wide,narrow" {
 		t.Fatalf("scope tightening did not target road-only sessions: %+v", gate)
 	}
-	labelRequest, err := readMICIRequest(strings.NewReader(`{"schema":1,"action":"set_device_label","device_id":"` + device.ID + `","label":"Road tablet"}` + "\n"))
+	labelRequest, err := readMICIRequest(strings.NewReader(`{"schema":2,"action":"set_device_label","device_id":"` + device.ID + `","label":"Road tablet"}` + "\n"))
 	if err != nil || labelRequest.DeviceID != device.ID || labelRequest.Label != "Road tablet" || labelRequest.Scope != "" {
 		t.Fatalf("valid MICI label request rejected: %+v %v", labelRequest, err)
 	}
-	scopeRequest, err := readMICIRequest(strings.NewReader(`{"schema":1,"action":"set_device_scope","device_id":"` + device.ID + `","expected_scope":"road","expected_revision":1,"scope":"ui"}` + "\n"))
+	scopeRequest, err := readMICIRequest(strings.NewReader(`{"schema":2,"action":"set_device_scope","device_id":"` + device.ID + `","expected_scope":"road","expected_revision":1,"scope":"ui"}` + "\n"))
 	if err != nil || scopeRequest.ExpectedScope != "road" || scopeRequest.Scope != "ui" || scopeRequest.Label != "" || scopeRequest.ExpectedRevision == nil || *scopeRequest.ExpectedRevision != 1 {
 		t.Fatalf("valid MICI CAS scope request rejected: %+v %v", scopeRequest, err)
 	}
-	if _, err := readMICIRequest(strings.NewReader(`{"schema":1,"action":"set_device_scope","device_id":"` + device.ID + `","expected_scope":"road","expected_revision":1,"scope":"driver"}` + "\n")); err == nil {
+	if _, err := readMICIRequest(strings.NewReader(`{"schema":2,"action":"set_device_scope","device_id":"` + device.ID + `","expected_scope":"road","expected_revision":1,"scope":"driver"}` + "\n")); err == nil {
 		t.Fatal("unsupported scope accepted by MICI parser")
 	}
-	if _, err := readMICIRequest(strings.NewReader(`{"schema":1,"action":"set_device_scope","device_id":"` + device.ID + `","expected_scope":"ui","scope":"road"}` + "\n")); err == nil {
+	if _, err := readMICIRequest(strings.NewReader(`{"schema":2,"action":"set_device_scope","device_id":"` + device.ID + `","expected_scope":"ui","scope":"road"}` + "\n")); err == nil {
 		t.Fatal("scope compare-and-set accepted missing revision")
 	}
 }
@@ -489,17 +543,17 @@ func TestMICIIndependentDeviceLabelAndRevisionedScopeActions(t *testing.T) {
 	})
 	id := "AAAAAAAAAAAAAAAAAAAAAA"
 	label := miciExchange(t, server.path,
-		`{"schema":1,"action":"set_device_label","device_id":"`+id+`","label":"Console"}`)
+		`{"schema":2,"action":"set_device_label","device_id":"`+id+`","label":"Console"}`)
 	if !label.OK || control.status.LastError != "label:"+id+":Console" {
 		t.Fatalf("label action did not route independently: %+v %q", label, control.status.LastError)
 	}
 	scope := miciExchange(t, server.path,
-		`{"schema":1,"action":"set_device_scope","device_id":"`+id+`","expected_scope":"ui","expected_revision":7,"scope":"road"}`)
+		`{"schema":2,"action":"set_device_scope","device_id":"`+id+`","expected_scope":"ui","expected_revision":7,"scope":"road"}`)
 	if !scope.OK || control.status.LastError != fmt.Sprintf("scope:%s:ui:7:road", id) {
 		t.Fatalf("revisioned scope action did not route: %+v %q", scope, control.status.LastError)
 	}
 	legacy := miciExchange(t, server.path,
-		`{"schema":1,"action":"set_device_policy","device_id":"`+id+`","label":"Console","scope":"road"}`)
+		`{"schema":2,"action":"set_device_policy","device_id":"`+id+`","label":"Console","scope":"road"}`)
 	if legacy.OK {
 		t.Fatal("combined stale-prone policy action remains accepted")
 	}
