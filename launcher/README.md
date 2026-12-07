@@ -54,6 +54,18 @@ provides this digest. Verify the archive before extracting it separately for
 signing, and build on Linux with Java, Python 3,
 `zip` and `unzip`. From the repository root:
 
+The package verifier pins the existing public HMG-API author UUID to
+`7b506c02-cb02-89e3-888a-8ad8be151885`. This is public identity metadata, not
+the Android APK certificate or a signing secret. Its provenance is the
+owner-verified UUID on the previously published
+[v0.1.0-preview.4 HMG module](https://github.com/dltkddnr04/5w-comma-mirror/releases/tag/v0.1.0-preview.4),
+which contains `comma-mirror-0.1.1.zip` (published asset SHA-256
+`fb6b08e1b8217fcda0b8dd31f76cfd3c0f58061b3329d47e4f215db302b87742`). That
+0.1.1 digest is historical provenance only. It is not an approved digest for
+the current 0.1.2 module and must never be reused as its attachment digest;
+0.1.2 packaging requires the external SHA-256 of the exact current signed
+module bytes.
+
 ```sh
 # Only the release operator with the established HMG-API author key signs.
 # The Android APK keystore is unrelated.

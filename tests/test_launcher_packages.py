@@ -8,7 +8,7 @@ from unittest.mock import patch
 import zipfile
 
 from launcher.package import (
-    MOD_DIR, MOD_FILES, PACKAGE_FILES, SDK_MEMBERS, SIGNATURE_FILES, extract_sdk,
+    AUTHOR_UUID, MOD_DIR, MOD_FILES, PACKAGE_FILES, SDK_MEMBERS, SIGNATURE_FILES, extract_sdk,
     package, signed_entries, validate_mod_manifest, verify_wrappers,
 )
 from scripts.package import launcher_artifacts
@@ -71,7 +71,7 @@ class LauncherPackageTest(unittest.TestCase):
         for args in ((Path("signed.zip"), None, None, None),
                      (Path("signed.zip"), "a" * 64, None, None),
                      (None, None, Path("sdk.zip"), None),
-                     (None, None, None, "11111111-1111-8111-8111-111111111111")):
+                     (None, None, None, AUTHOR_UUID)):
             with self.subTest(args=args), self.assertRaisesRegex(ValueError, "requires signed mod"):
                 launcher_artifacts(*args)
 
@@ -88,7 +88,7 @@ class LauncherPackageTest(unittest.TestCase):
             def build_fixture(sdk, source, out, author_uuid, signed_mod_sha256):
                 self.assertEqual(sdk, sdk_path)
                 self.assertEqual(source, signed_path)
-                self.assertEqual(author_uuid, "11111111-1111-8111-8111-111111111111")
+                self.assertEqual(author_uuid, AUTHOR_UUID)
                 self.assertEqual(signed_mod_sha256, expected_digest)
                 out.mkdir()
                 version = json.loads((MOD_DIR / "mod.json").read_text())["version"]
@@ -98,7 +98,7 @@ class LauncherPackageTest(unittest.TestCase):
 
             with patch("scripts.package.build_launcher_package", side_effect=build_fixture):
                 result = launcher_artifacts(signed_path, sdk_path,
-                                            "11111111-1111-8111-8111-111111111111",
+                                            AUTHOR_UUID,
                                             expected_digest)
             self.assertEqual(set(result), {
                 "hmgapi-comma-mirror-0.1.2.zip",
@@ -125,12 +125,12 @@ class LauncherPackageTest(unittest.TestCase):
             with patch("launcher.package.subprocess.run") as run:
                 with self.assertRaisesRegex(ValueError, "SHA-256 differs"):
                     package(root, signed_path, root / "out",
-                            "11111111-1111-8111-8111-111111111111", "0" * 64)
+                            AUTHOR_UUID, "0" * 64)
                 run.assert_not_called()
                 self.assertFalse((root / "out").exists())
             with self.assertRaisesRegex(ValueError, "lowercase hexadecimal"):
                 launcher_artifacts(signed_path, root / "sdk.zip",
-                                   "11111111-1111-8111-8111-111111111111", digest.upper())
+                                   AUTHOR_UUID, digest.upper())
 
     def test_source_comparison_and_no_apk_or_policy_files(self):
         self.assertEqual(set(signed_entries(synthetic_signed())), MOD_FILES | SIGNATURE_FILES)
@@ -148,7 +148,7 @@ class LauncherPackageTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exact NEMESIS"):
             verify_wrappers(signed, manager, wrappers(b"changed")[1])
 
-    def test_build_is_blocked_if_sdk_rejects_signer(self):
+    def test_pinned_author_uuid_reaches_sdk_verifier(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary)
             source = path / "signed.zip"
@@ -158,10 +158,23 @@ class LauncherPackageTest(unittest.TestCase):
                   patch("launcher.package.subprocess.run",
                         side_effect=CalledProcessError(1, "verify")) as run):
                 with self.assertRaises(CalledProcessError):
-                    package(path, source, path / "out", "11111111-1111-8111-8111-111111111111",
+                    package(path, source, path / "out", AUTHOR_UUID,
                             hashlib.sha256(source.read_bytes()).hexdigest())
                 self.assertEqual(run.call_count, 1)
                 self.assertIn("verify", run.call_args.args[0])
+                self.assertEqual(run.call_args.args[0][-1], AUTHOR_UUID)
+                self.assertFalse((path / "out").exists())
+
+    def test_build_rejects_another_well_formed_author_uuid_before_sdk(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary)
+            source = path / "signed.zip"
+            source.write_bytes(synthetic_signed())
+            with patch("launcher.package.subprocess.run") as run:
+                with self.assertRaisesRegex(ValueError, "does not match the pinned public project identity"):
+                    package(path, source, path / "out", "11111111-1111-8111-8111-111111111111",
+                            hashlib.sha256(source.read_bytes()).hexdigest())
+                run.assert_not_called()
                 self.assertFalse((path / "out").exists())
 
     def test_package_rejects_unverified_archive_before_running_sdk(self):
@@ -173,7 +186,7 @@ class LauncherPackageTest(unittest.TestCase):
             sdk.write_bytes(zipped({"VERSION": b"1.1.0\n", "bin/mknemesismod.sh": b"invalid"}))
             with patch("launcher.package.subprocess.run") as run:
                 with self.assertRaisesRegex(ValueError, "SDK archive SHA-256"):
-                    package(sdk, source, path / "out", "11111111-1111-8111-8111-111111111111",
+                    package(sdk, source, path / "out", AUTHOR_UUID,
                             hashlib.sha256(source.read_bytes()).hexdigest())
                 run.assert_not_called()
                 self.assertFalse((path / "out").exists())

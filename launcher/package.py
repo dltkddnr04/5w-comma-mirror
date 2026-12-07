@@ -26,6 +26,9 @@ SDK_MEMBERS = SDK_EXECUTABLES | {
 }
 MOD_ID = "comma-mirror"
 PACKAGE_ID = "hmgapi." + MOD_ID
+# Owner-verified existing public author identity, corroborated by the published
+# 0.1.1 HMG module. The private signing key is not part of this repository.
+AUTHOR_UUID = "7b506c02-cb02-89e3-888a-8ad8be151885"
 MAX_ZIP = 4 * 1024 * 1024
 MOD_FILES = {"mod.json", "icon.png", "icon_night.png"}
 SIGNATURE_FILES = {"META-HMGAPI/manifest.json", "META-HMGAPI/signature"}
@@ -130,8 +133,8 @@ def extract_sdk(archive, sdk):
 
 
 def package(sdk_archive, source, out, author_uuid, expected_sha256):
-    if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", author_uuid):
-        raise ValueError("Use the pinned HMG-API author UUID, not the Android certificate")
+    if author_uuid != AUTHOR_UUID:
+        raise ValueError("HMG-API author UUID does not match the pinned public project identity")
     if not isinstance(expected_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
         raise ValueError("An externally supplied signed-module SHA-256 is required")
     if source.is_symlink() or not source.is_file() or not 0 < source.stat().st_size <= MAX_ZIP:
