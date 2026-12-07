@@ -381,6 +381,17 @@ func TestMICIIngressRateAndFreshnessAreIndependentPerFeedProfile(t *testing.T) {
 	if stale[1].SecondaryIngressFPS != nil || stale[1].SecondaryFrameAgeMS == nil || *stale[1].SecondaryFrameAgeMS != 2200 {
 		t.Fatalf("stopped Wide lane was masked by active UI ingress: %+v", stale[1])
 	}
+	// A recent last arrival does not make older rate-estimation samples recent.
+	sampling := state.miciSnapshotAt(base.Add(4250 * time.Millisecond)).feedIngress[0]
+	if sampling.PrimaryIngressFPS != nil || sampling.PrimaryFrameAgeMS == nil || *sampling.PrimaryFrameAgeMS != 1950 {
+		t.Fatalf("rate used arrivals outside the snapshot window: %+v", sampling)
+	}
+	state.recordEnvelopeAt(webrtcmirror.SourceEnvelope{Feed: "narrow", Profile: webrtcmirror.Primary, Kind: "idr"}, base.Add(5*time.Second))
+	state.recordEnvelopeAt(webrtcmirror.SourceEnvelope{Feed: "narrow", Profile: webrtcmirror.Primary, Kind: "p"}, base.Add(5001*time.Millisecond))
+	burst := state.miciSnapshotAt(base.Add(5001 * time.Millisecond)).feedIngress[2]
+	if burst.PrimaryIngressFPS != nil || burst.PrimaryFrameAgeMS == nil || *burst.PrimaryFrameAgeMS != 0 {
+		t.Fatalf("an out-of-contract ingress burst must retain age but no reported rate: %+v", burst)
+	}
 	old := state.miciSnapshotAt(base.Add(25 * time.Hour)).feedIngress[0]
 	if old.PrimaryIngressFPS != nil || old.PrimaryFrameAgeMS == nil || *old.PrimaryFrameAgeMS <= 86_400_000 {
 		t.Fatalf("day-old source sample must remain stale data, not break the status contract: %+v", old)

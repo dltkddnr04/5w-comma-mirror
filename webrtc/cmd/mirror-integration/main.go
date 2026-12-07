@@ -42,6 +42,7 @@ type readinessState struct {
 const (
 	miciIngressWindow  = 2 * time.Second
 	miciIngressSamples = 256
+	miciIngressMaxFPS  = 120 // matches the bounded MICI client contract
 )
 
 var miciFeedNames = [3]string{"ui", "wide", "narrow"}
@@ -215,11 +216,22 @@ func ingressLaneSnapshot(lane ingressLaneStats, now time.Time) (*float64, *int64
 		age = 0
 	}
 	var observedFPS *float64
-	if len(lane.frameTimes) >= 2 && age <= miciIngressWindow.Milliseconds() {
-		elapsed := lane.frameTimes[len(lane.frameTimes)-1].Sub(lane.frameTimes[0]).Seconds()
-		if elapsed > 0 {
-			fps := float64(len(lane.frameTimes)-1) / elapsed
-			observedFPS = &fps
+	if age <= miciIngressWindow.Milliseconds() {
+		cutoff := now.Add(-miciIngressWindow)
+		samples := lane.frameTimes
+		for len(samples) > 0 && samples[0].Before(cutoff) {
+			samples = samples[1:]
+		}
+		if len(samples) >= 2 {
+			elapsed := samples[len(samples)-1].Sub(samples[0]).Seconds()
+			if elapsed > 0 {
+				fps := float64(len(samples)-1) / elapsed
+				// Arrival bursts are not useful readouts and must not invalidate
+				// the entire control response at the strict client decoder.
+				if fps <= miciIngressMaxFPS {
+					observedFPS = &fps
+				}
+			}
 		}
 	}
 	return observedFPS, &age
