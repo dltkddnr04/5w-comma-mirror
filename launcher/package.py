@@ -26,8 +26,7 @@ SDK_MEMBERS = SDK_EXECUTABLES | {
 }
 MOD_ID = "comma-mirror"
 PACKAGE_ID = "hmgapi." + MOD_ID
-# Owner-verified existing public author identity, corroborated by the published
-# 0.1.1 HMG module. The private signing key is not part of this repository.
+# Public author identity verified against the project's published 0.1.1 HMG module.
 AUTHOR_UUID = "7b506c02-cb02-89e3-888a-8ad8be151885"
 MAX_ZIP = 4 * 1024 * 1024
 MOD_FILES = {"mod.json", "icon.png", "icon_night.png"}
