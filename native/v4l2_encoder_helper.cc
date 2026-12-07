@@ -63,7 +63,15 @@ constexpr uint64_t kMaxSessionMemory = 64u * 1024u * 1024u;
 constexpr uint32_t kMaxAu = 1u * 1024u * 1024u;
 constexpr uint32_t kMaxConfig = 64u * 1024u;
 constexpr uint16_t kMaxEpoch = 128;
-constexpr int kBuffers = 3;
+// Bound the simultaneous owned input frame, parsed/event AU copies, serialized
+// CMRO record, codec configuration and fixed metadata in addition to DMA pools.
+constexpr uint64_t kMaxSessionScratch = uint64_t(kMaxRaw) + 3u * kMaxAu +
+                                        4u * kMaxConfig + 2u * kMaxEpoch + 512u;
+// AGNOS 20.6 MSM VENC initializes host minima to 4 raw-input buffers and 5
+// encoded-output buffers. VIDEO_MAX_FRAME is 64 in the pinned UAPI.
+constexpr uint32_t kMinInputBuffers = 4;
+constexpr uint32_t kMinCaptureBuffers = 5;
+constexpr uint32_t kMaxBuffersPerPort = 64;
 volatile sig_atomic_t force_idr = 0;
 volatile sig_atomic_t stop_requested = 0;
 
@@ -353,10 +361,14 @@ struct Device {
   uint32_t in_stride = 0, in_scanlines = 0, in_uv = 0;
   size_t in_bytes = 0, out_bytes = 0, cap_bytes = 0;
   std::vector<Buffer> inputs, outputs;
+  bool input_reqbufs_owned = false, capture_reqbufs_owned = false;
   bool streaming = false;
   uint32_t bitrate = 0;
   std::chrono::milliseconds capture_timeout{3000};
-  ~Device() { if (streaming) stop(); if (fd >= 0) close(fd); }
+  ~Device() {
+    if (streaming || input_reqbufs_owned || capture_reqbufs_owned) stop();
+    if (fd >= 0) close(fd);
+  }
   void check_driver() {
     v4l2_capability cap{};
     if (!ioctl_retry(fd, VIDIOC_QUERYCAP, &cap)) fail("VIDIOC_QUERYCAP failed");
@@ -422,9 +434,6 @@ struct Device {
     in_bytes = in_pf[0].sizeimage;
     cap_bytes = out_pf[0].sizeimage;
     if (!in_bytes || in_bytes > kMaxRaw || !cap_bytes || cap_bytes > kMaxAu) fail("driver requested unsupported raw/encoded buffer size");
-    uint64_t bounded_session = (uint64_t(in_bytes) + cap_bytes) * kBuffers + kMaxRaw;
-    if (bounded_session > kMaxSessionMemory) fail("encoder buffer pool exceeds per-session memory limit");
-
     v4l2_control controls[5]{};
     controls[0].id = V4L2_CID_MPEG_VIDEO_H264_PROFILE; controls[0].value = V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE;
     controls[1].id = V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE; controls[1].value = V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CAVLC;
@@ -442,15 +451,42 @@ struct Device {
     bitrate=a.bitrate;
     v4l2_control actual_header{}; actual_header.id=header.id;
     if (!ioctl_retry(fd,VIDIOC_G_CTRL,&actual_header) || actual_header.value!=header.value) fail("driver did not retain separate codec configuration mode");
-    allocate(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, in_bytes, inputs, 1);
-    allocate(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, cap_bytes, outputs, 1);
+    // Match the pinned ZoomPilot port order: encoded CAPTURE first, then raw
+    // OUTPUT. Request the AGNOS host minima, but honor the driver's returned
+    // counts only within its UAPI bound and our independent session budget.
+    const uint32_t capture_count = request_buffers(
+        V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, kMinCaptureBuffers,
+        kMinCaptureBuffers, capture_reqbufs_owned);
+    const uint32_t input_count = request_buffers(
+        V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, kMinInputBuffers,
+        kMinInputBuffers, input_reqbufs_owned);
+    const uint64_t pool_bytes = uint64_t(input_count) * in_bytes +
+                                uint64_t(capture_count) * cap_bytes;
+    if (pool_bytes > kMaxSessionMemory - kMaxSessionScratch)
+      fail("negotiated encoder buffers and bounded media scratch exceed per-session memory limit");
+
+    allocate(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, cap_bytes, outputs, 1, capture_count);
+    allocate(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, in_bytes, inputs, 1, input_count);
   }
-  void allocate(uint32_t type, size_t size, std::vector<Buffer> &buffers, uint32_t planes) {
-    v4l2_requestbuffers req{}; req.type = type; req.memory = V4L2_MEMORY_USERPTR; req.count = kBuffers;
-    if (!ioctl_retry(fd, VIDIOC_REQBUFS, &req) || req.count < 2 || req.count > kBuffers) fail("USERPTR buffer count exceeds bounded session pool");
-    for (uint32_t i = 0; i < req.count; ++i) buffers.push_back(ion.allocate(size));
+  uint32_t request_buffers(uint32_t type, uint32_t requested, uint32_t minimum,
+                           bool &queue_owned) {
+    v4l2_requestbuffers req{};
+    req.type = type; req.memory = V4L2_MEMORY_USERPTR; req.count = requested;
+    // Mark ownership before ioctl so even an error after partial kernel setup
+    // gets a matching REQBUFS(0) attempt during teardown.
+    queue_owned = true;
+    if (!ioctl_retry(fd, VIDIOC_REQBUFS, &req)) fail("VIDIOC_REQBUFS failed");
+    if (req.count < minimum || req.count > kMaxBuffersPerPort)
+      fail("VIDIOC_REQBUFS returned a count outside the supported port bounds");
+    return req.count;
+  }
+  void allocate(uint32_t type, size_t size, std::vector<Buffer> &buffers,
+                uint32_t planes, uint32_t count) {
+    if (count < 1 || count > kMaxBuffersPerPort)
+      fail("USERPTR buffer count exceeds bounded session pool");
+    for (uint32_t i = 0; i < count; ++i) buffers.push_back(ion.allocate(size));
     if (type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
-      for (uint32_t i = 0; i < buffers.size(); ++i) queue(type, buffers[i], i, planes, size, 0, 0, false);
+      for (uint32_t i = 0; i < count; ++i) queue(type, buffers[i], i, planes, size, 0, 0, false);
     }
   }
   void queue(uint32_t type, Buffer &b, uint32_t index, uint32_t planes, size_t len,
@@ -477,9 +513,14 @@ struct Device {
   void stop() {
     v4l2_buf_type out = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, cap = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
     ioctl_retry(fd, VIDIOC_STREAMOFF, &out); ioctl_retry(fd, VIDIOC_STREAMOFF, &cap);
-    v4l2_requestbuffers release_out{}; release_out.type=out; release_out.memory=V4L2_MEMORY_USERPTR;
-    v4l2_requestbuffers release_cap{}; release_cap.type=cap; release_cap.memory=V4L2_MEMORY_USERPTR;
-    ioctl_retry(fd,VIDIOC_REQBUFS,&release_out); ioctl_retry(fd,VIDIOC_REQBUFS,&release_cap);
+    if (input_reqbufs_owned) {
+      v4l2_requestbuffers release_out{}; release_out.type=out; release_out.memory=V4L2_MEMORY_USERPTR;
+      ioctl_retry(fd,VIDIOC_REQBUFS,&release_out); input_reqbufs_owned=false;
+    }
+    if (capture_reqbufs_owned) {
+      v4l2_requestbuffers release_cap{}; release_cap.type=cap; release_cap.memory=V4L2_MEMORY_USERPTR;
+      ioctl_retry(fd,VIDIOC_REQBUFS,&release_cap); capture_reqbufs_owned=false;
+    }
     streaming = false;
   }
   void request_keyframe() {

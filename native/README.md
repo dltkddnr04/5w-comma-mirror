@@ -50,8 +50,9 @@ layout `!4sBBBBIIIIQQHI`: magic `CMRI`, version 1, format (1 RGBA / 2 NV12),
 profile (0 primary / 1 secondary), reserved zero, source width, source height,
 source stride, source UV offset, source sequence, capture time in ns, epoch
 length, raw payload length. Printable ASCII epoch (1–128 bytes) and exact raw
-pixels follow. Payloads are bounded at 8 MiB; the input/capture pools plus the
-owned input frame are capped at 64 MiB per helper process. UI RGBA is R,G,B,A
+pixels follow. Payloads are bounded at 8 MiB; DMA pools plus bounded input, AU,
+codec-config, and serialized-record scratch are capped at 64 MiB per helper
+process, excluding runtime/library overhead. UI RGBA is R,G,B,A
 and is converted to NV12 with the BT.601 limited-range integer transform off
 the renderer thread.
 Road NV12 must already be packed to the visible crop with exact visible width
@@ -60,6 +61,12 @@ count back with `VIDIOC_G_FMT`; it places UV after the reported Y scanlines and
 copies visible rows honoring source stride and UV offset. The driver-reported
 `sizeimage` is the padded allocation size, not `stride * visible_height * 3/2`.
 Other crop/layout forms are rejected by the parent before CMRI submission.
+The helper requests the pinned AGNOS MSM VENC host minima (4 raw OUTPUT and 5
+encoded CAPTURE buffers), allocates the counts returned by V4L2, bounds each
+port by `VIDEO_MAX_FRAME` (64), and accounts for the pool and worst-case bounded
+media scratch within the existing 64 MiB session limit. The kernel source logs
+undersized host requests and passes the actual count to firmware; this minimum
+does not establish a measured hardware session or throughput result.
 
 Stdout is a sequence of 4-byte big-endian length-prefixed CMRO bodies. Each
 fixed body is `!4sBBBBIIQQHII` (42 bytes): magic `CMRO`, version 1, kind (0

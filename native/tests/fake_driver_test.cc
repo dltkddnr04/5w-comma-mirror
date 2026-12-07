@@ -14,12 +14,17 @@ std::vector<int> exported_dma_buf_fds;
 int32_t next_ion_handle=1;
 unsigned int poll_calls=0, capture_eagain=0;
 uint32_t fake_rate_num=2, fake_rate_den=40;
-uint32_t fake_buffer_count=3;
+uint32_t fake_input_buffer_count=kMinInputBuffers;
+uint32_t fake_capture_buffer_count=kMinCaptureBuffers;
+uint32_t fail_reqbufs_type=0;
+unsigned int ion_alloc_calls=0, fail_ion_alloc_on_call=0;
+std::vector<std::pair<uint32_t,uint32_t>> reqbuf_requests;
+std::vector<uint32_t> reqbuf_releases;
 bool clamp_bitrate_control=false;
 bool fail_ion_alloc=false, fail_ion_share=false;
 uint32_t reject_bitrate_value=0, clamp_runtime_bitrate_value=0, fail_bitrate_value=0;
 unsigned int iframe_control_writes=0, bitrate_control_writes=0;
-std::array<unsigned long,kBuffers> capture_userptrs{};
+std::array<unsigned long,kMaxBuffersPerPort> capture_userptrs{};
 std::vector<uint8_t> recovery_config, recovery_idr;
 bool emit_recovery_idr=false;
 unsigned int recovery_output_index=0;
@@ -41,12 +46,13 @@ uint32_t fake_venus_nv12_size(uint32_t width, uint32_t height) {
 int fake_ioctl(int, unsigned long req, void *arg) {
   seen.push_back(req);
   if (req == kIonIocAlloc) {
+    ++ion_alloc_calls;
     auto *a=static_cast<IonAllocationData *>(arg);
     assert(a->len && a->len <= kMaxSessionMemory);
     assert(a->align == 4096);
     assert(a->heap_id_mask == kIonSystemHeapMask);
     assert(a->flags == kIonFlagCached);
-    if (fail_ion_alloc) { errno=ENODEV; return -1; }
+    if (fail_ion_alloc || ion_alloc_calls==fail_ion_alloc_on_call) { errno=ENODEV; return -1; }
     a->handle=next_ion_handle++;
     ion_allocations[a->handle]=a->len;
   } else if (req == kIonIocShare) {
@@ -125,7 +131,16 @@ int fake_ioctl(int, unsigned long req, void *arg) {
     auto *c = static_cast<v4l2_control *>(arg); c->value = controls[c->id];
   } else if (req == VIDIOC_REQBUFS) {
     auto *r = static_cast<v4l2_requestbuffers *>(arg);
-    assert(r->memory == V4L2_MEMORY_USERPTR); if (r->count) r->count = fake_buffer_count;
+    assert(r->memory == V4L2_MEMORY_USERPTR);
+    if (!r->count) {
+      reqbuf_releases.push_back(r->type);
+    } else {
+      reqbuf_requests.emplace_back(r->type,r->count);
+      if (fail_reqbufs_type==r->type) { fail_reqbufs_type=0; errno=ENODEV; return -1; }
+      if (r->type==V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) r->count=fake_input_buffer_count;
+      else if (r->type==V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) r->count=fake_capture_buffer_count;
+      else assert(false);
+    }
   } else if (req == VIDIOC_QBUF) {
     auto *b = static_cast<v4l2_buffer *>(arg);
     assert(b->memory == V4L2_MEMORY_USERPTR);
@@ -192,9 +207,13 @@ int main() {
   assert(std::count(seen.begin(), seen.end(), VIDIOC_S_FMT) == 2);
   assert(std::count(seen.begin(), seen.end(), VIDIOC_G_FMT) == 1);
   assert(std::count(seen.begin(), seen.end(), VIDIOC_REQBUFS) == 2);
-  assert(std::count(seen.begin(), seen.end(), VIDIOC_QBUF) == 3); // capture buffers prequeued
-  assert(std::count(seen.begin(), seen.end(), kIonIocAlloc) == 6);
-  assert(std::count(seen.begin(), seen.end(), kIonIocShare) == 6);
+  assert(reqbuf_requests.size()==2);
+  assert(reqbuf_requests[0]==std::make_pair(uint32_t(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE),kMinCaptureBuffers));
+  assert(reqbuf_requests[1]==std::make_pair(uint32_t(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE),kMinInputBuffers));
+  assert(d.inputs.size()==kMinInputBuffers && d.outputs.size()==kMinCaptureBuffers);
+  assert(std::count(seen.begin(), seen.end(), VIDIOC_QBUF) == kMinCaptureBuffers); // capture buffers prequeued
+  assert(std::count(seen.begin(), seen.end(), kIonIocAlloc) == kMinInputBuffers+kMinCaptureBuffers);
+  assert(std::count(seen.begin(), seen.end(), kIonIocShare) == kMinInputBuffers+kMinCaptureBuffers);
   assert(std::count(seen.begin(), seen.end(), VIDIOC_STREAMON) == 2);
   assert(controls[V4L2_CID_MPEG_VIDEO_H264_PROFILE] == V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE);
   assert(controls[V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE] == V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CAVLC);
@@ -389,6 +408,9 @@ int main() {
   try { capture_one(timeout_device,a,timeout_device.inputs[0],0,timeout_frame,timeout_validator); } catch (const std::runtime_error &) { rejected=true; }
   assert(rejected && poll_calls>0 && capture_eagain>0);
   timeout_device.stop(); timeout_device.fd=-1; poll_hook=real_poll;
+  timeout_device.inputs.clear(); timeout_device.outputs.clear();
+  assert(ion_allocations.empty() && ion_shared_fds.empty());
+  close(timeout_device.ion.fd); timeout_device.ion.fd=-1;
 
   // The driver may return an equivalent exact rate as 2/40; any mismatch is
   // refused before buffer allocation rather than rounded/assumed.
@@ -398,6 +420,9 @@ int main() {
   assert(equivalent_rate.ion.fd>=0);
   equivalent_rate.check_driver(); equivalent_rate.configure(a);
   equivalent_rate.stop(); equivalent_rate.fd=-1;
+  equivalent_rate.inputs.clear(); equivalent_rate.outputs.clear();
+  assert(ion_allocations.empty() && ion_shared_fds.empty());
+  close(equivalent_rate.ion.fd); equivalent_rate.ion.fd=-1;
   fake_rate_den=39;
   Device wrong_rate; wrong_rate.fd=12; wrong_rate.check_driver(); rejected=false;
   try { wrong_rate.configure(a); } catch (const std::runtime_error &) { rejected=true; }
@@ -415,11 +440,87 @@ int main() {
   assert(std::count(seen.begin(), seen.end(), VIDIOC_REQBUFS)==request_buffers_before_bad_bitrate);
   bad_bitrate.fd=-1; clamp_bitrate_control=false;
 
-  fake_buffer_count=4;
-  Device excessive_buffers; excessive_buffers.fd=13; excessive_buffers.check_driver(); rejected=false;
-  try { excessive_buffers.configure(a); } catch (const std::runtime_error &) { rejected=true; }
-  assert(rejected); // never accept driver-requested pools above the helper's 3-buffer bound
-  excessive_buffers.fd=-1; fake_buffer_count=3;
+  // A valid VIDC may increase the requested counts; allocate exactly the
+  // returned per-port counts while remaining below the session memory budget.
+  fake_input_buffer_count=6; fake_capture_buffer_count=7;
+  {
+    Device adjusted_counts; adjusted_counts.fd=-1; adjusted_counts.ion.fd=99;
+    adjusted_counts.check_driver(); adjusted_counts.configure(a);
+    assert(adjusted_counts.inputs.size()==6 && adjusted_counts.outputs.size()==7);
+    assert(ion_allocations.size()==13 && ion_shared_fds.size()==13);
+    adjusted_counts.stop();
+    adjusted_counts.inputs.clear(); adjusted_counts.outputs.clear();
+    assert(ion_allocations.empty() && ion_shared_fds.empty());
+    adjusted_counts.ion.fd=-1;
+  }
+
+  // A returned count below the pinned host minimum fails closed and releases
+  // both queues before any ION buffer is allocated.
+  reqbuf_releases.clear();
+  fake_input_buffer_count=3; fake_capture_buffer_count=kMinCaptureBuffers;
+  {
+    Device below_minimum; below_minimum.fd=-1; below_minimum.ion.fd=99; rejected=false;
+    try { below_minimum.check_driver(); below_minimum.configure(a); }
+    catch (const std::runtime_error &) { rejected=true; }
+    assert(rejected && ion_allocations.empty() && ion_shared_fds.empty());
+    below_minimum.ion.fd=-1;
+  }
+  assert((reqbuf_releases==std::vector<uint32_t>{
+      V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE}));
+
+  // A failure requesting the second queue also retires the first reservation.
+  reqbuf_releases.clear(); fail_reqbufs_type=V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+  {
+    Device request_failure; request_failure.fd=-1; request_failure.ion.fd=99; rejected=false;
+    try { request_failure.check_driver(); request_failure.configure(a); }
+    catch (const std::runtime_error &) { rejected=true; }
+    assert(rejected && ion_allocations.empty() && ion_shared_fds.empty());
+    request_failure.ion.fd=-1;
+  }
+  assert((reqbuf_releases==std::vector<uint32_t>{
+      V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE}));
+
+  // A partial DMA-BUF allocation failure after capture buffers were queued
+  // releases those buffers and both V4L2 reservations during stack teardown.
+  reqbuf_releases.clear();
+  fail_ion_alloc_on_call=ion_alloc_calls+7;
+  {
+    Device partial_pool; partial_pool.fd=-1; partial_pool.ion.fd=99; rejected=false;
+    try { partial_pool.check_driver(); partial_pool.configure(a); }
+    catch (const std::runtime_error &) { rejected=true; }
+    assert(rejected);
+    partial_pool.ion.fd=-1;
+  }
+  fail_ion_alloc_on_call=0;
+  assert(ion_allocations.empty() && ion_shared_fds.empty());
+  assert((reqbuf_releases==std::vector<uint32_t>{
+      V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE}));
+
+  // A kernel response above the pinned VIDEO_MAX_FRAME bound is rejected.
+  reqbuf_releases.clear();
+  fake_input_buffer_count=kMinInputBuffers; fake_capture_buffer_count=kMaxBuffersPerPort+1;
+  {
+    Device excessive_count; excessive_count.fd=-1; excessive_count.ion.fd=99; rejected=false;
+    try { excessive_count.check_driver(); excessive_count.configure(a); }
+    catch (const std::runtime_error &) { rejected=true; }
+    assert(rejected && ion_allocations.empty() && ion_shared_fds.empty());
+    excessive_count.ion.fd=-1;
+  }
+  assert((reqbuf_releases==std::vector<uint32_t>{V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE}));
+
+  // Even source-valid maximum counts cannot exceed the strict aggregate memory cap.
+  reqbuf_releases.clear();
+  fake_input_buffer_count=kMaxBuffersPerPort; fake_capture_buffer_count=kMaxBuffersPerPort;
+  {
+    Device over_budget; over_budget.fd=-1; over_budget.ion.fd=99; rejected=false;
+    try { over_budget.check_driver(); over_budget.configure(a); }
+    catch (const std::runtime_error &) { rejected=true; }
+    assert(rejected && ion_allocations.empty() && ion_shared_fds.empty());
+    over_budget.ion.fd=-1;
+  }
+  assert((reqbuf_releases==std::vector<uint32_t>{
+      V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE}));
+  fake_input_buffer_count=kMinInputBuffers; fake_capture_buffer_count=kMinCaptureBuffers;
 
   // Round-trip the CMRI fixed header through the same bounded reader used by
   // the executable (2x2 contiguous NV12 test bytes only).
