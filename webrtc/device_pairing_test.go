@@ -254,6 +254,85 @@ func TestDeviceSendLockIsPerViewerAndRevokeDrainsOnlyTargetViewer(t *testing.T) 
 	}
 }
 
+func TestDeviceFeedSendsAreConcurrentAndRevokeFencesThem(t *testing.T) {
+	registry := newTestDeviceRegistry(t)
+	device, _, err := registry.Pair(PairingGen5W)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.CompareAndSetScope(device.ID, "ui", 0, "road"); err != nil {
+		t.Fatal(err)
+	}
+
+	wideEntered := make(chan struct{})
+	releaseWide := make(chan struct{})
+	wideDone := make(chan error, 1)
+	go func() {
+		active, writeErr := registry.WithActiveFeed(device.ID, "wide", func() error {
+			close(wideEntered)
+			<-releaseWide
+			return nil
+		})
+		if !active && writeErr == nil {
+			writeErr = errors.New("Wide feed was denied")
+		}
+		wideDone <- writeErr
+	}()
+	<-wideEntered
+
+	// A blocked Wide track must not serialize the other tracks belonging to
+	// the same paired receiver. The road scope is explicit and still excludes
+	// the synthetic Driver path.
+	for _, feed := range []string{"ui", "narrow"} {
+		feed := feed
+		done := make(chan error, 1)
+		go func() {
+			active, writeErr := registry.WithActiveFeed(device.ID, feed, func() error { return nil })
+			if !active && writeErr == nil {
+				writeErr = errors.New("feed was denied")
+			}
+			done <- writeErr
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("%s send failed: %v", feed, err)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("slow Wide send blocked independent %s track", feed)
+		}
+	}
+	if active, err := registry.WithActiveFeed(device.ID, "driver", func() error { return nil }); active || err == nil {
+		t.Fatal("road permission admitted the synthetic Driver feed")
+	}
+
+	revokeDone := make(chan error, 1)
+	go func() {
+		revoked, revokeErr := registry.Revoke(device.ID)
+		if revokeErr == nil && !revoked {
+			revokeErr = errors.New("target device was not revoked")
+		}
+		revokeDone <- revokeErr
+	}()
+	select {
+	case err := <-revokeDone:
+		t.Fatalf("revoke crossed an in-flight Wide send: %v", err)
+	case <-time.After(25 * time.Millisecond):
+	}
+	close(releaseWide)
+	if err := <-wideDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-revokeDone; err != nil {
+		t.Fatal(err)
+	}
+	for _, feed := range []string{"ui", "wide", "narrow"} {
+		if active, err := registry.WithActiveFeed(device.ID, feed, func() error { return nil }); active || err == nil {
+			t.Fatalf("revoked %s feed crossed the send boundary", feed)
+		}
+	}
+}
+
 func TestDevicePolicyDefaultsPairsToUIAndOwnerCanTightenWithoutAffectingOtherViewer(t *testing.T) {
 	registry := newTestDeviceRegistry(t)
 	first, _, err := registry.Pair(PairingBrowser)

@@ -71,7 +71,10 @@ type DeviceRegistry struct {
 }
 
 type deviceAuthorization struct {
-	mu     sync.Mutex
+	// Sends on separate feed tracks for one paired viewer are independent.
+	// A read lock preserves the revoke/scope-change fence while allowing those
+	// writes to proceed concurrently; a Mutex here serialized every track.
+	mu     sync.RWMutex
 	active bool
 	scope  string
 }
@@ -332,8 +335,8 @@ func (r *DeviceRegistry) WithActiveFeed(id, feed string, fn func() error) (bool,
 	if !exists || authorization == nil {
 		return false, errors.New("device authorization revoked")
 	}
-	authorization.mu.Lock()
-	defer authorization.mu.Unlock()
+	authorization.mu.RLock()
+	defer authorization.mu.RUnlock()
 	if !authorization.active {
 		return false, errors.New("device authorization revoked")
 	}
@@ -360,8 +363,8 @@ func (r *DeviceRegistry) AllowsFeeds(id string, feeds []string) bool {
 	if !exists || authorization == nil {
 		return false
 	}
-	authorization.mu.Lock()
-	defer authorization.mu.Unlock()
+	authorization.mu.RLock()
+	defer authorization.mu.RUnlock()
 	if !authorization.active {
 		return false
 	}
