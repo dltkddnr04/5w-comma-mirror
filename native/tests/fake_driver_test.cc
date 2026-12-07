@@ -283,7 +283,10 @@ int main() {
 
   // A pending or slow V4L2 dequeue may not spin forever on EAGAIN.
   poll_hook=fake_poll;
-  Device timeout_device; timeout_device.fd=10; timeout_device.check_driver(); timeout_device.configure(a);
+  Device timeout_device; timeout_device.fd=10;
+  timeout_device.ion.fd=open("/dev/null",O_RDWR|O_CLOEXEC);
+  assert(timeout_device.ion.fd>=0);
+  timeout_device.check_driver(); timeout_device.configure(a);
   timeout_device.capture_timeout=std::chrono::milliseconds(3); timeout_device.start();
   InputFrame timeout_frame; timeout_frame.sequence=8; timeout_frame.captured_ns=9000000000ULL;
   timeout_frame.epoch="epoch"; timeout_frame.pixels.assign(640*360*3/2,128);
@@ -326,7 +329,10 @@ int main() {
   // The driver may return an equivalent exact rate as 2/40; any mismatch is
   // refused before buffer allocation rather than rounded/assumed.
   fake_rate_num=2; fake_rate_den=40;
-  Device equivalent_rate; equivalent_rate.fd=11; equivalent_rate.check_driver(); equivalent_rate.configure(a);
+  Device equivalent_rate; equivalent_rate.fd=11;
+  equivalent_rate.ion.fd=open("/dev/null",O_RDWR|O_CLOEXEC);
+  assert(equivalent_rate.ion.fd>=0);
+  equivalent_rate.check_driver(); equivalent_rate.configure(a);
   equivalent_rate.stop(); equivalent_rate.fd=-1;
   fake_rate_den=39;
   Device wrong_rate; wrong_rate.fd=12; wrong_rate.check_driver(); rejected=false;
