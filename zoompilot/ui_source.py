@@ -478,6 +478,7 @@ class UiFrameIpcWorker:
                             sink.close()
                         finally:
                             sink = None
+                        stop.wait(self.retry_seconds)
                         continue
                     stop.wait(self.idle_wait_seconds)
                     continue
@@ -491,6 +492,7 @@ class UiFrameIpcWorker:
                         sink.close()
                     finally:
                         sink = None
+                    stop.wait(self.retry_seconds)
         finally:
             self._connection_state(False)
             if sink is not None:
