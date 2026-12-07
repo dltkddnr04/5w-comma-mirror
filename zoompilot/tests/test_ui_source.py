@@ -213,73 +213,51 @@ class ConnectionStateTests(unittest.TestCase):
         thread.join(1)
         self.assertFalse(thread.is_alive())
 
-    def test_eof_disconnect_backoff_is_interrupted_by_stop(self):
-        mailbox = _FrameMailbox(max_age_ns=1_000_000_000,
-                                clock_ns=time.monotonic_ns)
-        stop = threading.Event()
-        closed = threading.Event()
-        factory_calls = []
+    def test_disconnect_backoff_can_be_interrupted_by_stop(self):
+        for with_frame in (False, True):
+            with self.subTest(with_frame=with_frame):
+                mailbox = _FrameMailbox(max_age_ns=1_000_000_000,
+                                        clock_ns=time.monotonic_ns)
+                if with_frame:
+                    self.assertTrue(mailbox.offer_rgba(b"rgba", width=1, height=1))
+                waiting = threading.Event()
+                events = []
 
-        class EofSink:
-            def connection_alive(self):
-                return False
+                class Stop(threading.Event):
+                    def wait(self, timeout=None):
+                        events.append(("wait", timeout))
+                        waiting.set()
+                        return super().wait(timeout)
 
-            def send_frame(self, frame):
-                raise AssertionError("an EOF sink must not receive a frame")
+                class FailedSink:
+                    def connection_alive(self):
+                        return False
 
-            def close(self):
-                closed.set()
+                    def send_frame(self, frame):
+                        raise OSError("peer closed during send")
 
-        def factory():
-            factory_calls.append(time.monotonic())
-            return EofSink()
+                    def close(self):
+                        events.append("close")
 
-        worker = UiFrameIpcWorker(mailbox, factory, retry_seconds=0.5,
-                                  idle_wait_seconds=0.001)
-        thread = threading.Thread(target=worker.run, args=(stop,), daemon=True)
-        thread.start()
-        self.assertTrue(closed.wait(1))
-        time.sleep(0.05)
-        self.assertEqual(len(factory_calls), 1, "EOF must not spin reconnect attempts")
+                stop = Stop()
+                def factory():
+                    events.append("connect")
+                    if len(events) > 1:
+                        stop.set()
+                        raise OSError("unexpected reconnect")
+                    return FailedSink()
 
-        stop.set()
-        thread.join(0.2)
-        self.assertFalse(thread.is_alive(), "retry wait must be interruptible by stop")
-
-    def test_send_failure_backoff_is_interrupted_by_stop(self):
-        mailbox = _FrameMailbox(max_age_ns=1_000_000_000,
-                                clock_ns=time.monotonic_ns)
-        self.assertTrue(mailbox.offer_rgba(b"rgba", width=1, height=1))
-        stop = threading.Event()
-        failed = threading.Event()
-        closed = threading.Event()
-        factory_calls = []
-
-        class BrokenSink:
-            def send_frame(self, frame):
-                failed.set()
-                raise OSError("peer closed during send")
-
-            def close(self):
-                closed.set()
-
-        def factory():
-            factory_calls.append(time.monotonic())
-            return BrokenSink()
-
-        worker = UiFrameIpcWorker(mailbox, factory, retry_seconds=0.5,
-                                  idle_wait_seconds=0.001)
-        thread = threading.Thread(target=worker.run, args=(stop,), daemon=True)
-        thread.start()
-        self.assertTrue(failed.wait(1))
-        self.assertTrue(closed.wait(1))
-        time.sleep(0.05)
-        self.assertEqual(len(factory_calls), 1, "send failure must not spin reconnect attempts")
-        self.assertEqual(mailbox.stats().send_errors, 1)
-
-        stop.set()
-        thread.join(0.2)
-        self.assertFalse(thread.is_alive(), "retry wait must be interruptible by stop")
+                worker = UiFrameIpcWorker(mailbox, factory, retry_seconds=10)
+                thread = threading.Thread(target=worker.run, args=(stop,), daemon=True)
+                thread.start()
+                try:
+                    self.assertTrue(waiting.wait(1))
+                    self.assertEqual(events, ["connect", "close", ("wait", 10)])
+                    self.assertEqual(mailbox.stats().send_errors, int(with_frame))
+                finally:
+                    stop.set()
+                    thread.join(1)
+                self.assertFalse(thread.is_alive())
 
 
 class UnixIpcTests(unittest.TestCase):
