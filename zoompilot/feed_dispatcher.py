@@ -1260,6 +1260,7 @@ class FeedDispatcher:
                 clock = state.raw_signature[-1]
                 if output.epoch != state.epochs[profile] or not self._fresh(output.captured_at_ns, clock):
                     self._close_encoder(feed_id, state, profile)
+                    self._schedule_profile_retry(feed_id, state, profile, time.monotonic() + 0.5)
                     self.last_errors[feed_id] = "stale_encoder_output"
                     continue
                 record = EncodedEnvelope(

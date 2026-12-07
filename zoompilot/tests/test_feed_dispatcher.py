@@ -22,6 +22,7 @@ from zoompilot.feed_dispatcher import (FeedDispatcher, LocalFrameTrace, Syntheti
                                        pack_nv12, secondary_size)
 from zoompilot.road_source import VisionIpcRoadSource
 from zoompilot.ffmpeg_backend import FFmpegBackendError, _EncodedOutput
+from zoompilot.native_v4l2_backend import NativeEncodedOutput
 
 
 def demand(*feeds):
@@ -314,12 +315,16 @@ class NativeAdmissionBackoffTests(unittest.TestCase):
     class NativeSession:
         instances = []
         fail_wide_start = False
+        stale_wide_once = False
 
         def __init__(self, **kwargs):
             self.feed_id = kwargs["feed_id"]
             self.started = False
             self.closed = False
             self.is_reaped = True
+            self.epoch = None
+            self.sample = None
+            self.delivered_stale = False
             self.instances.append(self)
 
         def start(self):
@@ -329,10 +334,20 @@ class NativeAdmissionBackoffTests(unittest.TestCase):
             self.started = True
             self.is_reaped = False
 
-        def submit_frame(self, _sample, *, epoch):
+        def submit_frame(self, sample, *, epoch):
+            self.sample = sample
+            self.epoch = epoch
             return True
 
         def read_latest(self):
+            if (self.feed_id == "wide" and type(self).stale_wide_once
+                    and self.epoch is not None and not self.delivered_stale):
+                self.delivered_stale = True
+                return NativeEncodedOutput(
+                    self.sample.sequence, time.monotonic_ns() - 1_000_000_000, self.epoch, "idr",
+                    b"\x00\x00\x00\x01\x67\x42\xe0\x1f\x00\x00\x00\x01\x68\xce\x06\xe2",
+                    b"\x00\x00\x00\x01\x65\x88",
+                )
             return None
 
         def close(self):
@@ -441,6 +456,44 @@ class NativeAdmissionBackoffTests(unittest.TestCase):
             dispatcher.dispatch_once()
             self.assertEqual([session.feed_id for session in self.NativeSession.instances],
                              ["wide", "ui", "wide"])
+            self.assertTrue(self.NativeSession.instances[-1].started)
+            self.assertLessEqual(dispatcher.admission_snapshot()["encoder_processes"], 1)
+            dispatcher.close()
+
+    def test_stale_encoder_output_backoff_yields_slot_to_healthy_primary(self):
+        clock = {"now": 300.0}
+        coordinator = FakeCoordinator({
+            "ui": [raw_ui(1), raw_ui(2)],
+            "wide": [raw_nv12("wide", 1), raw_nv12("wide", 2)],
+        })
+        dispatcher = self.make_dispatcher(coordinator)
+        demand_both = profile_demand(("wide", "primary", 8), ("ui", "primary", 1))
+        with (patch("zoompilot.feed_dispatcher.time.monotonic", side_effect=lambda: clock["now"]),
+              patch("zoompilot.feed_dispatcher.NativeV4L2Session", self.NativeSession)):
+            self.NativeSession.instances = []
+            self.NativeSession.fail_wide_start = False
+            self.NativeSession.stale_wide_once = True
+            dispatcher.reconcile(demand_both)
+            dispatcher.dispatch_once()  # Start Wide and submit its first sample.
+            dispatcher.dispatch_once()  # Reject the stale AU and retire Wide.
+            self.assertEqual(dispatcher.last_errors["wide"], "stale_encoder_output")
+            self.assertTrue(self.NativeSession.instances[0].closed)
+            self.assertEqual(dispatcher._profile_retry_after[("wide", PRIMARY)], 300.5)
+
+            clock["now"] = 300.1
+            dispatcher.reconcile(demand_both)
+            rows = self.decision_map(dispatcher)
+            self.assertEqual(rows[("wide", "primary")]["decision"], "retry_backoff")
+            self.assertEqual(rows[("ui", "primary")]["decision"], "selected")
+            dispatcher.dispatch_once()
+            self.assertEqual([session.feed_id for session in self.NativeSession.instances], ["wide", "ui"])
+            self.assertTrue(self.NativeSession.instances[-1].started)
+
+            clock["now"] = 300.6
+            dispatcher.reconcile(profile_demand(("wide", "primary", 8)))
+            self.assertNotIn(("wide", PRIMARY), dispatcher._profile_retry_after)
+            self.assertEqual(self.decision_map(dispatcher)[("wide", "primary")]["decision"], "selected")
+            dispatcher.dispatch_once()
             self.assertTrue(self.NativeSession.instances[-1].started)
             self.assertLessEqual(dispatcher.admission_snapshot()["encoder_processes"], 1)
             dispatcher.close()
@@ -1133,10 +1186,12 @@ class FeedDispatcherTests(unittest.TestCase):
 
 
     def test_stale_au_is_discarded_and_recovers_with_a_new_epoch(self):
+        clock = {"now": 1_000.0}
         coordinator = FakeCoordinator({"ui": [raw_ui()], "wide": []})
         publisher = FakePublisher()
         dispatcher = FeedDispatcher(coordinator, publisher, encoder="libx264", synthetic_test=True)
-        with patch("zoompilot.ffmpeg_backend.PersistentH264Session", FakePersistentSession):
+        with (patch("zoompilot.feed_dispatcher.time.monotonic", side_effect=lambda: clock["now"]),
+              patch("zoompilot.ffmpeg_backend.PersistentH264Session", FakePersistentSession)):
             dispatcher.reconcile(demand("ui", "wide"))
             dispatcher.dispatch_once()
             first, = FakePersistentSession.instances
@@ -1146,8 +1201,17 @@ class FeedDispatcherTests(unittest.TestCase):
             self.assertEqual(dispatcher.dispatch_once(), 1)
             self.assertEqual([unit.feed_id for unit in publisher.records], ["wide"])
             self.assertTrue(first.closed)
+            self.assertEqual(dispatcher._profile_retry_after[("ui", PRIMARY)], 1_000.5)
             coordinator.samples["ui"].append(raw_ui(2))
             dispatcher.active["ui"].last_submitted.clear()
+            dispatcher.dispatch_once()
+            dispatcher.dispatch_once()
+            self.assertEqual([unit.feed_id for unit in publisher.records], ["wide"],
+                             "stale output cooldown must not immediately restart the failed encoder")
+
+            clock["now"] = 1_000.6
+            dispatcher.reconcile(demand("ui", "wide"))
+            coordinator.samples["ui"].append(raw_ui(3))
             dispatcher.dispatch_once()
             dispatcher.dispatch_once()
             self.assertEqual((publisher.records[-1].feed_id, publisher.records[-1].kind), ("ui", "idr"))
