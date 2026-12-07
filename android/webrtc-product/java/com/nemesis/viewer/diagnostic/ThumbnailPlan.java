@@ -90,6 +90,40 @@ final class ThumbnailPlan {
     }
 
     /**
+     * Main-thread deadline for the next reconcile wake. A later feed retry
+     * must not postpone an earlier feed's already scheduled retry.
+     */
+    static final class RetryWake {
+        private long deadlineUptimeMs;
+
+        boolean schedule(long nowUptimeMs, long delayMs) {
+            if (nowUptimeMs < 0 || delayMs <= 0) {
+                throw new IllegalArgumentException("retry deadline must be positive");
+            }
+            long candidate = nowUptimeMs > Long.MAX_VALUE - delayMs
+                    ? Long.MAX_VALUE : nowUptimeMs + delayMs;
+            if (deadlineUptimeMs != 0 && deadlineUptimeMs <= candidate) return false;
+            deadlineUptimeMs = candidate;
+            return true;
+        }
+
+        long deadlineUptimeMs() { return deadlineUptimeMs; }
+
+        void clear() { deadlineUptimeMs = 0; }
+    }
+
+    enum RetryAction { MOUNT, DEFER_FEED, WAIT_FOR_STARTUP }
+
+    static RetryAction retryAction(long startupDelayMs, long feedRetryDelayMs) {
+        if (startupDelayMs < 0 || feedRetryDelayMs < 0) {
+            throw new IllegalArgumentException("retry delays cannot be negative");
+        }
+        if (startupDelayMs > 0) return RetryAction.WAIT_FOR_STARTUP;
+        if (feedRetryDelayMs > 0) return RetryAction.DEFER_FEED;
+        return RetryAction.MOUNT;
+    }
+
+    /**
      * Tracks decoder/Surface ownership across Activities. Call only from the
      * main thread. A feed remains leased after it is no longer
      * selected until its Surface target has actually been released and the

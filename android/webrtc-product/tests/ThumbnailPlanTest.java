@@ -30,6 +30,8 @@ public final class ThumbnailPlanTest {
         testMultiLeaseCapAndDuplicates();
         testStartupPacesOnlyNewThumbnails();
         testSurfaceRecoveryBackoff();
+        testEarlierRetryWakeIsNeverMovedLater();
+        testRetryDecisionPreservesStartupAndPerFeedScheduling();
         check(ThumbnailPlan.subscriptions("wide", true).equals(Arrays.asList("wide", "ui", "narrow")),
                 "moving Wide to primary preserves canonical thumbnail order");
         check(Arrays.equals(ProductConnection.fit(120, 64, 536, 240), new int[]{120, 53}),
@@ -119,6 +121,29 @@ public final class ThumbnailPlanTest {
         recovery.recovered();
         check(recovery.delay(now) == 0 && recovery.failed(now) == 250,
                 "a fresh texture update resets recovery backoff");
+    }
+
+    private static void testEarlierRetryWakeIsNeverMovedLater() {
+        ThumbnailPlan.RetryWake wake = new ThumbnailPlan.RetryWake();
+        check(wake.schedule(100, 1_000) && wake.deadlineUptimeMs() == 1_100,
+                "first feed schedules its retry deadline");
+        check(!wake.schedule(150, 5_000) && wake.deadlineUptimeMs() == 1_100,
+                "a later feed or repeated reconcile cannot postpone the pending wake");
+        check(wake.schedule(200, 300) && wake.deadlineUptimeMs() == 500,
+                "a newly discovered earlier retry replaces the later wake");
+        wake.clear();
+        check(wake.deadlineUptimeMs() == 0 && wake.schedule(400, 250)
+                        && wake.deadlineUptimeMs() == 650,
+                "explicit lifecycle cancellation allows a fresh retry schedule");
+    }
+
+    private static void testRetryDecisionPreservesStartupAndPerFeedScheduling() {
+        check(ThumbnailPlan.retryAction(250, 0) == ThumbnailPlan.RetryAction.WAIT_FOR_STARTUP,
+                "global startup pacing waits before mounting any thumbnail");
+        check(ThumbnailPlan.retryAction(0, 1_000) == ThumbnailPlan.RetryAction.DEFER_FEED,
+                "a local recovery deadline defers only its own feed");
+        check(ThumbnailPlan.retryAction(0, 0) == ThumbnailPlan.RetryAction.MOUNT,
+                "a ready feed can mount during another feed's local cooldown");
     }
 
     private static void check(boolean condition, String message) {

@@ -46,6 +46,33 @@ public final class ProductWindowContractTest {
                         && activity.contains("recoveryFor(selected).delay")
                         && activity.contains("recoveryFor(feed).delay"),
                 "decoded-but-unpresented or stalled frames must be covered and restarted");
+        int reconcileStart = activity.indexOf("private void reconcile() {");
+        int reconcileNow = activity.indexOf("private void reconcileNow() {");
+        int scheduleStart = activity.indexOf("private void scheduleReconcile(long delay) {");
+        int cancelStart = activity.indexOf("private void cancelScheduledReconcile() {");
+        int releaseLease = activity.indexOf("private void releaseLease(String feed) {");
+        require(reconcileStart >= 0 && reconcileNow > reconcileStart
+                        && scheduleStart > reconcileNow && cancelStart > scheduleStart
+                        && releaseLease > cancelStart,
+                "reconcile and retry scheduling methods must exist in order");
+        String reconcileWrapper = activity.substring(reconcileStart, reconcileNow);
+        require(reconcileWrapper.contains("reconcileNow();")
+                        && !reconcileWrapper.contains("cancelScheduledReconcile()")
+                        && !reconcileWrapper.contains("retryWake.clear()"),
+                "normal reconcile must preserve an earlier wake while retry work remains");
+        String retryScheduler = activity.substring(scheduleStart, cancelStart);
+        require(retryScheduler.contains("if (!retryWake.schedule(now, delay)) return;")
+                        && retryScheduler.contains("main.postAtTime(retryLease, retryWake.deadlineUptimeMs())"),
+                "new wake requests may replace the deadline only when earlier");
+        String reconcileLoop = activity.substring(reconcileNow, scheduleStart);
+        int startupGate = reconcileLoop.indexOf("if (retryAction == ThumbnailPlan.RetryAction.WAIT_FOR_STARTUP)");
+        int feedGate = reconcileLoop.indexOf("if (retryAction == ThumbnailPlan.RetryAction.DEFER_FEED)");
+        require(startupGate >= 0 && feedGate > startupGate
+                        && reconcileLoop.substring(startupGate, feedGate).contains("break;")
+                        && reconcileLoop.substring(feedGate).contains("continue;"),
+                "global startup pacing must stop the pass while a feed-local retry skips only that feed");
+        require(activity.contains("private void detachVideo() {\n        cancelScheduledReconcile();"),
+                "detach must cancel retry callbacks and clear the remembered wake");
         require(activity.contains("certificate.setVisibility(View.GONE)")
                         && activity.contains("Enter certificate manually"),
                 "first-use pairing must keep the large PEM editor out of the way while preserving an explicit fallback");

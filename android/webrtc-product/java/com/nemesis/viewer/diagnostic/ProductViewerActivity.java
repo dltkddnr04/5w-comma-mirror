@@ -95,9 +95,13 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
     private final Map<String, AtomicInteger> decodedHeight = new HashMap<>();
     private final Map<String, ThumbnailPlan.FreshnessRecovery> freshnessRecovery = new HashMap<>();
     private final ThumbnailPlan.Startup thumbnailStartup = new ThumbnailPlan.Startup();
+    private final ThumbnailPlan.RetryWake retryWake = new ThumbnailPlan.RetryWake();
     private static final ThumbnailPlan.Leases DECODER_LEASES = new ThumbnailPlan.Leases();
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final Runnable retryLease = this::reconcile;
+    private final Runnable retryLease = () -> {
+        retryWake.clear();
+        reconcile();
+    };
     private final Runnable playbackFreshness = this::checkPlaybackFreshness;
     private boolean liveThumbnails;
     private boolean multiviewSupported;
@@ -517,7 +521,10 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
     }
 
     private void reconcile() {
-        main.removeCallbacks(retryLease);
+        reconcileNow();
+    }
+
+    private void reconcileNow() {
         if (video == null) return;
         if (!videoVisible()) {
             detachVideo();
@@ -537,10 +544,19 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
             if (feed.equals(selected) || feed.equals(pendingPrimaryFeed)
                     || thumbnails.containsKey(feed)) continue;
             long now = SystemClock.uptimeMillis();
-            long delay = Math.max(thumbnailStartup.delay(now), recoveryFor(feed).delay(now));
-            if (delay > 0) {
-                scheduleReconcile(delay);
+            long startupDelay = thumbnailStartup.delay(now);
+            long feedRetryDelay = recoveryFor(feed).delay(now);
+            ThumbnailPlan.RetryAction retryAction =
+                    ThumbnailPlan.retryAction(startupDelay, feedRetryDelay);
+            if (retryAction == ThumbnailPlan.RetryAction.WAIT_FOR_STARTUP) {
+                scheduleReconcile(startupDelay);
                 break;
+            }
+            if (retryAction == ThumbnailPlan.RetryAction.DEFER_FEED) {
+                scheduleReconcile(feedRetryDelay);
+                // A retry gate applies to this feed. Keep evaluating the
+                // other public feeds so one stale decoder cannot starve them.
+                continue;
             }
             if (!DECODER_LEASES.acquire(feed)) {
                 waitForLease();
@@ -559,8 +575,15 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
     }
 
     private void scheduleReconcile(long delay) {
+        long now = SystemClock.uptimeMillis();
+        if (!retryWake.schedule(now, delay)) return;
         main.removeCallbacks(retryLease);
-        main.postDelayed(retryLease, delay);
+        main.postAtTime(retryLease, retryWake.deadlineUptimeMs());
+    }
+
+    private void cancelScheduledReconcile() {
+        main.removeCallbacks(retryLease);
+        retryWake.clear();
     }
 
     private void releaseLease(String feed) {
@@ -577,7 +600,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
     }
 
     private void detachVideo() {
-        main.removeCallbacks(retryLease);
+        cancelScheduledReconcile();
         detachThumbnails();
         detachPrimary();
     }
