@@ -730,6 +730,9 @@ class FeedDispatcher:
         self.last_errors: dict[str, str] = {}
         self._retry_after: dict[str, float] = {}
         self._retry_count: dict[str, int] = {}
+        # Preserve per-profile cooldowns if admission temporarily defers a
+        # failed encoder in favor of another eligible feed.
+        self._profile_retry_after: dict[tuple[str, object], float] = {}
         self._retiring_encoders: dict[tuple[str, object], object] = {}
         self._profile_decisions: dict[tuple[str, object], str] = {}
         self._profile_subscribers: dict[tuple[str, object], int] = {}
@@ -747,6 +750,16 @@ class FeedDispatcher:
         self._consume_bitrate_result()
         self._receiver_feedback = _parse_receiver_feedback(demand)
         requested = _parse_demand(demand)
+        requested_keys = {
+            (feed_id, profile)
+            for feed_id, profiles in requested.items()
+            for profile, count in profiles.items()
+            if count > 0
+        }
+        now = time.monotonic()
+        for key, retry_at in tuple(self._profile_retry_after.items()):
+            if key not in requested_keys or retry_at <= now:
+                self._profile_retry_after.pop(key, None)
         keyframe_requests = _parse_keyframe_requests(demand)
         admitted, decisions = self._plan_admission(requested)
         self._profile_decisions = decisions
@@ -769,8 +782,11 @@ class FeedDispatcher:
             }
             if not profiles:
                 self._release(feed_id)
-                self._retry_after.pop(feed_id, None)
-                self._retry_count.pop(feed_id, None)
+                # Source cooldowns survive temporary admission deferral, but
+                # disappear when viewers stop requesting this feed.
+                if not requested.get(feed_id):
+                    self._retry_after.pop(feed_id, None)
+                    self._retry_count.pop(feed_id, None)
                 continue
             lease_profile = PRIMARY if PRIMARY in profiles else SECONDARY
             current = self.active.get(feed_id)
@@ -1021,6 +1037,7 @@ class FeedDispatcher:
         primary: list[tuple[str, object, int]] = []
         secondary: list[tuple[str, object, int]] = []
         admitted: set[tuple[str, object]] = set()
+        now = time.monotonic()
 
         for feed_id in PUBLIC_FEEDS:
             for profile in PROFILE_PRIORITY:
@@ -1045,6 +1062,12 @@ class FeedDispatcher:
                 )
                 if not backend_available:
                     decisions[key] = "encoder_unavailable"
+                    continue
+                if (self._retry_after.get(feed_id, 0.0) > now
+                        or self._profile_retry_after.get(key, 0.0) > now):
+                    # A cooling candidate cannot consume scarce admission
+                    # capacity while its source/encoder is deliberately idle.
+                    decisions[key] = "retry_backoff"
                     continue
                 candidate = (feed_id, profile, count)
                 (primary if profile == PRIMARY else secondary).append(candidate)
@@ -1093,7 +1116,8 @@ class FeedDispatcher:
                 session = state.encoders.get(profile) if state is not None else None
                 if decision == "passive_h264":
                     encoder_state = "not_required"
-                elif decision in ("capacity_exhausted", "source_profile_unavailable", "encoder_unavailable"):
+                elif decision in ("capacity_exhausted", "source_profile_unavailable", "encoder_unavailable",
+                                  "retry_backoff"):
                     encoder_state = "not_admitted"
                 elif session is not None:
                     encoder_state = "running" if not session.reaped else "reaped"
@@ -1118,6 +1142,7 @@ class FeedDispatcher:
                         "capacity_exhausted": "capacity_deferred",
                         "source_profile_unavailable": "source_profile_unavailable",
                         "encoder_unavailable": "encoder_unavailable",
+                        "retry_backoff": "retry_backoff",
                         "passive_h264": "admitted_without_encoder",
                     }.get(decision, "unknown"),
                     "target_fps": profile.fps,
@@ -1223,13 +1248,13 @@ class FeedDispatcher:
                 except H264StreamError as exc:
                     self.last_errors[feed_id] = _error_name(exc)
                     self._close_encoder(feed_id, state, profile)
-                    state.profile_retry[profile] = time.monotonic() + 0.5
+                    self._schedule_profile_retry(feed_id, state, profile, time.monotonic() + 0.5)
                     continue
                 if output is None:
                     continue
                 if not matches_negotiated_profile(output.config):
                     self._close_encoder(feed_id, state, profile)
-                    state.profile_retry[profile] = time.monotonic() + 0.5
+                    self._schedule_profile_retry(feed_id, state, profile, time.monotonic() + 0.5)
                     self.last_errors[feed_id] = "encoder_profile_incompatible"
                     continue
                 clock = state.raw_signature[-1]
@@ -1247,6 +1272,7 @@ class FeedDispatcher:
                     self.performance.record("encoded_for_dispatch", feed_id, profile, output.epoch,
                                             output.sequence, output.captured_at_ns, clock, output.completed_at_ns)
                 self._publish_record(record)
+                self._profile_retry_after.pop((feed_id, profile), None)
                 state.last_sent[profile] = time.monotonic()
                 if output.kind == "idr":
                     state.ready_profiles.add(profile)
@@ -1355,7 +1381,7 @@ class FeedDispatcher:
                     except (H264StreamError, OSError, ValueError) as exc:
                         self.last_errors[feed_id] = _error_name(exc)
                         self._close_encoder(feed_id, state, profile)
-                        state.profile_retry[profile] = now + 0.5
+                        self._schedule_profile_retry(feed_id, state, profile, now + 0.5)
                         continue
                     state.last_submitted[profile] = now
                     continue
@@ -1429,6 +1455,10 @@ class FeedDispatcher:
         count = min(4, self._retry_count.get(feed_id, 0) + 1)
         self._retry_count[feed_id] = count
         self._retry_after[feed_id] = time.monotonic() + min(8.0, 0.5 * (2 ** (count - 1)))
+
+    def _schedule_profile_retry(self, feed_id: str, state: _ActiveFeed, profile, retry_at: float) -> None:
+        state.profile_retry[profile] = retry_at
+        self._profile_retry_after[(feed_id, profile)] = retry_at
 
     def _retire_after_fault(self, feed_id: str) -> None:
         self._release(feed_id)

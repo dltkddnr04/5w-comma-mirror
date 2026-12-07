@@ -310,6 +310,142 @@ class FakePersistentSession:
         return self.is_reaped
 
 
+class NativeAdmissionBackoffTests(unittest.TestCase):
+    class NativeSession:
+        instances = []
+        fail_wide_start = False
+
+        def __init__(self, **kwargs):
+            self.feed_id = kwargs["feed_id"]
+            self.started = False
+            self.closed = False
+            self.is_reaped = True
+            self.instances.append(self)
+
+        def start(self):
+            if self.feed_id == "wide" and type(self).fail_wide_start:
+                type(self).fail_wide_start = False
+                raise OSError("synthetic one-shot encoder start failure")
+            self.started = True
+            self.is_reaped = False
+
+        def submit_frame(self, _sample, *, epoch):
+            return True
+
+        def read_latest(self):
+            return None
+
+        def close(self):
+            self.closed = True
+            self.is_reaped = True
+
+        @property
+        def reaped(self):
+            return self.is_reaped
+
+    def make_dispatcher(self, coordinator):
+        return FeedDispatcher(
+            coordinator, FakePublisher(), encoder=None, encoder_backend="native-v4l2",
+            encoder_binary="/fake/msm-v4l2-encoder-helper",
+        )
+
+    @staticmethod
+    def decision_map(dispatcher):
+        return {(row["feed"], row["profile"]): row
+                for row in dispatcher.admission_snapshot()["profiles"]}
+
+    def test_source_retry_backoff_yields_single_slot_and_retries_after_cooldown(self):
+        clock = {"now": 100.0}
+
+        class OneShotWideAcquireFailure(FakeCoordinator):
+            failed = False
+
+            def acquire(self, feed, profile):
+                if feed == "wide" and not self.failed:
+                    self.failed = True
+                    raise OSError("synthetic source unavailable")
+                return super().acquire(feed, profile)
+
+        coordinator = OneShotWideAcquireFailure({
+            "ui": [raw_ui(1), raw_ui(2)],
+            "wide": [raw_nv12("wide", 1), raw_nv12("wide", 2)],
+        })
+        dispatcher = self.make_dispatcher(coordinator)
+        demand_both = profile_demand(("wide", "primary", 8), ("ui", "primary", 1))
+        with (patch("zoompilot.feed_dispatcher.time.monotonic", side_effect=lambda: clock["now"]),
+              patch("zoompilot.feed_dispatcher.NativeV4L2Session", self.NativeSession)):
+            self.NativeSession.instances = []
+            self.NativeSession.fail_wide_start = False
+            dispatcher.reconcile(demand_both)
+            self.assertEqual(dispatcher._retry_after["wide"], 100.5)
+
+            clock["now"] = 100.1
+            dispatcher.reconcile(demand_both)
+            rows = self.decision_map(dispatcher)
+            self.assertEqual(rows[("wide", "primary")]["decision"], "retry_backoff")
+            self.assertEqual(rows[("wide", "primary")]["admission_status"], "retry_backoff")
+            self.assertEqual(rows[("ui", "primary")]["decision"], "selected")
+            self.assertEqual(dispatcher._retry_after["wide"], 100.5,
+                             "temporary admission deferral must not reset the source cooldown")
+            dispatcher.dispatch_once()
+            self.assertEqual([session.feed_id for session in self.NativeSession.instances], ["ui"])
+            self.assertTrue(self.NativeSession.instances[0].started)
+
+            # Once the cooldown expires and UI demand leaves, Wide is eligible
+            # again and reuses the one bounded hardware slot.
+            clock["now"] = 100.6
+            dispatcher.reconcile(profile_demand(("wide", "primary", 8)))
+            rows = self.decision_map(dispatcher)
+            self.assertEqual(rows[("wide", "primary")]["decision"], "selected")
+            self.assertNotIn("wide", dispatcher._retry_after)
+            dispatcher.dispatch_once()
+            self.assertEqual([session.feed_id for session in self.NativeSession.instances], ["ui", "wide"])
+            self.assertTrue(self.NativeSession.instances[-1].started)
+            self.assertLessEqual(dispatcher.admission_snapshot()["encoder_processes"], 1)
+            dispatcher.close()
+
+    def test_encoder_retry_backoff_yields_slot_and_survives_profile_release(self):
+        clock = {"now": 200.0}
+        coordinator = FakeCoordinator({
+            "ui": [raw_ui(1), raw_ui(2)],
+            "wide": [raw_nv12("wide", 1), raw_nv12("wide", 2)],
+        })
+        dispatcher = self.make_dispatcher(coordinator)
+        demand_both = profile_demand(("wide", "primary", 8), ("ui", "primary", 1))
+        with (patch("zoompilot.feed_dispatcher.time.monotonic", side_effect=lambda: clock["now"]),
+              patch("zoompilot.feed_dispatcher.NativeV4L2Session", self.NativeSession)):
+            self.NativeSession.instances = []
+            self.NativeSession.fail_wide_start = True
+            dispatcher.reconcile(demand_both)
+            dispatcher.dispatch_once()
+            self.assertEqual(dispatcher._profile_retry_after[("wide", PRIMARY)], 200.5)
+            self.assertTrue(self.NativeSession.instances[0].closed)
+
+            clock["now"] = 200.1
+            dispatcher.reconcile(demand_both)
+            rows = self.decision_map(dispatcher)
+            self.assertEqual(rows[("wide", "primary")]["decision"], "retry_backoff")
+            self.assertEqual(rows[("ui", "primary")]["decision"], "selected")
+            self.assertEqual(dispatcher._profile_retry_after[("wide", PRIMARY)], 200.5,
+                             "releasing a cooling profile must preserve its deadline")
+            dispatcher.dispatch_once()
+            self.assertEqual([session.feed_id for session in self.NativeSession.instances], ["wide", "ui"])
+            self.assertTrue(self.NativeSession.instances[-1].started)
+
+            # Re-admission occurs after the bounded deadline once competing
+            # demand leaves, without changing the hardware session ceiling.
+            clock["now"] = 200.6
+            dispatcher.reconcile(profile_demand(("wide", "primary", 8)))
+            self.assertNotIn(("wide", PRIMARY), dispatcher._profile_retry_after)
+            self.assertEqual(self.decision_map(dispatcher)[("wide", "primary")]["decision"], "selected")
+            dispatcher.dispatch_once()
+            self.assertEqual([session.feed_id for session in self.NativeSession.instances],
+                             ["wide", "ui", "wide"])
+            self.assertTrue(self.NativeSession.instances[-1].started)
+            self.assertLessEqual(dispatcher.admission_snapshot()["encoder_processes"], 1)
+            dispatcher.close()
+
+
 class KeyframeFeedbackTests(unittest.TestCase):
     def test_parse_and_deliver_only_matching_public_feed_demand(self):
         self.assertEqual(_parse_keyframe_requests({"keyframe_requests": [
