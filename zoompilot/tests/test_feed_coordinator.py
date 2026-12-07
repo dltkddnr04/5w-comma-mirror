@@ -216,6 +216,21 @@ class FeedCoordinatorTests(unittest.TestCase):
         self.assertTrue(coordinator.stage(lease2, sample2))
         self.assertEqual(coordinator.take_latest(lease2).consent_epoch, epoch2)
 
+    def test_driver_payload_keeps_raw_unmirrored_visionipc_orientation(self):
+        driver = FakeDriver()
+        coordinator = FeedCoordinator(driver=driver)
+        coordinator.grant_driver(DriverConsent("raw-orientation-test"))
+        lease = coordinator.acquire("driver")
+        frame = own_nv12_frame(frame_id=7, captured_at_ns=999,
+                               width=2, height=2, stride=2, uv_offset=4,
+                               buffer=b"x" * 6)
+        driver.sample = DriverFeedSample(frame, None, "model_unavailable")
+
+        sample = coordinator.read(lease)
+
+        self.assertFalse(sample.driver_sample.frame.mirrored_horizontally)
+        self.assertEqual(sample.layout.orientation, "upstream_native")
+
     def test_ui_uses_unix_receiver_lifecycle_and_owned_m1_frames(self):
         from comma.media_contract import CapturedFrame
 

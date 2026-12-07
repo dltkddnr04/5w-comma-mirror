@@ -193,6 +193,7 @@ class DriverSourceTests(unittest.TestCase):
         source_bytes[0] = 255
         self.assertEqual(copied.payload[0], 0)
         self.assertEqual(len(copied.payload), 12)
+        self.assertFalse(copied.mirrored_horizontally)
         with self.assertRaises(ValueError):
             own_nv12_frame(frame_id=1, captured_at_ns=1,
                            width=4, height=2, stride=4, uv_offset=8,
@@ -293,6 +294,7 @@ class DriverSourceTests(unittest.TestCase):
         sample = reader.read_latest()
         self.assertEqual((sample.frame_id, sample.captured_at_ns), (23, 19_950_000_000))
         self.assertEqual(sample.payload, bytes(range(12)))
+        self.assertFalse(sample.mirrored_horizontally)
         reader.release()
         self.assertTrue(reader.logical_only_stop)
         self.assertTrue(reader.process_restart_required_to_unsubscribe)

@@ -5,8 +5,10 @@ Pinned source evidence (ZoomPilot commit 62258a0d7ca1cbcf2267013bf2f77319fddb3ba
 * [`CameraView`](https://github.com/zoompilot/zoompilot/blob/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0/openpilot/selfdrive/ui/onroad/cameraview.py#L31-L39)
   constructs `VisionIpcClient("camerad", stream, conflate=True)`, calls
   `recv(timeout_ms=0)` without waiting in render ([lines 113-123](https://github.com/zoompilot/zoompilot/blob/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0/openpilot/selfdrive/ui/onroad/cameraview.py#L113-L123)),
-  and flips the cabin image horizontally before NV12 display
+  and flips the cabin image horizontally at NV12 draw time
   ([lines 134-157](https://github.com/zoompilot/zoompilot/blob/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0/openpilot/selfdrive/ui/onroad/cameraview.py#L134-L157)).
+  That presentation flip does not modify the shared VisionIPC bytes copied by
+  this adapter; the owned payload therefore remains unmirrored.
 * [`VISION_STREAM_CABIN`](https://github.com/zoompilot/zoompilot/blob/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0/openpilot/cereal/visionipc.py#L4-L8)
   is stream id 1. The actual DM model process subscribes to that same
   `camerad` stream and passes the received buffer's frame id into
@@ -110,7 +112,8 @@ class OwnedCabinFrame:
     stride: int
     uv_offset: int
     payload: bytes
-    mirrored_horizontally: bool = True
+    # Describes the owned source pixels, not ZoomPilot's later display transform.
+    mirrored_horizontally: bool = False
     clock_domain: ClockDomain = BOOTTIME_NS
 
     def __post_init__(self) -> None:
@@ -304,8 +307,8 @@ class VisionIpcCabinReader:
             buf = self._client.recv(timeout_ms=0)
             if buf is None or not self._client.valid:
                 return None
-            # The binding returns a reference to ring-buffer memory. Copy before
-            # returning so subsequent receives cannot mutate the staged sample.
+            # The binding returns unmirrored ring-buffer memory. Copy before
+            # returning; CameraView applies its cabin mirror only at draw time.
             timestamp = int(self._client.timestamp_sof)
             return own_nv12_frame(
                 frame_id=int(self._client.frame_id),

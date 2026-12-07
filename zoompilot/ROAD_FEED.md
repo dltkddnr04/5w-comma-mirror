@@ -83,8 +83,12 @@ frame ID matches and timestamps are fresh. It does not run
 `CabinCameraDialog`: that dialog changes Params, alerts, and timeout state in
 [`cabin_camera_dialog.py`](https://github.com/zoompilot/zoompilot/blob/62258a0d7ca1cbcf2267013bf2f77319fddb3ba0/openpilot/selfdrive/ui/mici/onroad/cabin_camera_dialog.py#L42-L59).
 
-The existing Mici preview's 1.5 camera transform and model-to-display mapping
-do not prove that coordinates align with a separately presented raw stream.
+The pinned `CameraView` mirrors the cabin NV12 pixels only at draw time. The
+read-only source adapter preserves the unmirrored VisionIPC bytes and reports
+that payload orientation explicitly; any viewer that chooses a mirrored
+presentation must apply that transform itself. The existing Mici preview's
+1.5 camera scale, crop, and approximate model-to-display coordinate mapping do
+not prove that coordinates align with a separately presented raw stream.
 The adapter therefore reports `overlay_supported=False`; no face box, eye,
 DMoji, or warning overlay is drawn. Driver source acquisition is default-deny
 until an explicit consent grant. Revoke purges pending samples and stops reads.
