@@ -80,10 +80,12 @@ and evidence receipt hashes. The HMG-API launcher metadata is validated and
 bound by the existing evidence contract. Without the explicit launcher inputs
 below, the proposal records `hmgapi_launcher.status=not-included` and
 `product_completeness=incomplete_hmgapi_launcher_omitted`; it is not a complete
-product preview. The protected parked-test workflow only uploads the APK,
-Manager, USB and checksums. Its launcher tile metadata is not a deployable
-HMG-API module. The target is limited to `NEEV.KOR.` firmware `260902`; the map
-is mapped but not vehicle-verified.
+product preview. The protected parked-test workflow still uploads only the
+APK, Manager, USB and checksums by default. When explicitly requested for
+ARMv7, its separate [launcher job](../launcher/README.md#build-the-three-launcher-attachments)
+can upload a verified, pre-signed launcher attachment after APK signing. It
+does not publish a release or change this offline proposal's evidence checks.
+The target remains `NEEV.KOR.` firmware `260902`, mapped but not vehicle-verified.
 
 To prepare a proposal that includes the separate HMG launcher, explicitly add
 all four inputs below to the command above. The module SHA must come from the
