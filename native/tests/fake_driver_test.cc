@@ -242,7 +242,7 @@ int main() {
   // The first source input carries a single contiguous USERPTR+reserved-fd
   // descriptor as in the pinned V4LEncoder contract.
   d.queue(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,d.inputs[0],0,1,d.in_bytes,123456789000ULL,1,true);
-  assert(std::count(seen.begin(), seen.end(), VIDIOC_QBUF) == 4);
+  assert(std::count(seen.begin(), seen.end(), VIDIOC_QBUF) == kMinCaptureBuffers + 1);
   auto capture_sfmt=std::find(seen.begin(),seen.end(),VIDIOC_S_FMT);
   assert(capture_sfmt!=seen.end() && std::distance(capture_sfmt,std::find(capture_sfmt,seen.end(),VIDIOC_S_PARM))==1);
   auto rate=std::find(seen.begin(),seen.end(),VIDIOC_S_PARM);
