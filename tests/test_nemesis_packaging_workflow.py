@@ -52,9 +52,18 @@ class NemesisPackagingWorkflowTests(unittest.TestCase):
 
     def test_protected_candidate_artifact_does_not_claim_an_hmg_launcher_module(self):
         signed = (ROOT / ".github/workflows/webrtc-signed-candidate.yml").read_text(encoding="utf-8")
+        dispatch = signed.split("permissions:", 1)[0]
+        self.assertIn("source_run_id:", dispatch)
+        self.assertIn("abi:", dispatch)
+        self.assertRegex(dispatch, r"(?s)include_hmgapi_launcher:.*?default: false.*?type: boolean")
+        self.assertNotIn("hmgapi_artifact_id:", dispatch.lower())
+        self.assertNotIn("hmgapi_module_sha256:", dispatch.lower())
+        self.assertNotIn("hmgapi_url:", dispatch.lower())
         marker = "name: webrtc-signed-parked-test-api19-${{ inputs.abi }}"
         self.assertEqual(signed.count(marker), 1)
-        upload = signed[signed.index(marker):]
+        upload_start = signed.index(marker)
+        upload_end = signed.index("  launcher_attachments:", upload_start)
+        upload = signed[upload_start:upload_end]
         uploaded_paths = re.findall(
             r"comma-signed-parked-test/([A-Za-z0-9._-]+)", upload
         )
@@ -62,8 +71,23 @@ class NemesisPackagingWorkflowTests(unittest.TestCase):
             "CommaMirror.apk", "comma.mirror.zip", "comma.mirror-usb.zip", "SHA256SUMS",
         })
         self.assertNotIn("hmgapi-", upload)
+        self.assertNotIn("COMMA_MIRROR_SIGNED_HMGAPI_MOD", signed)
+        self.assertNotIn("COMMA_MIRROR_HMGAPI_AUTHOR_UUID", signed)
         assembly = (ROOT / "docs/webrtc-prerelease-assembly.md").read_text(encoding="utf-8")
         self.assertIn("hmgapi_launcher.status=not-included", assembly)
+
+    def test_no_launcher_default_has_no_trusted_artifact_intake(self):
+        signed = (ROOT / ".github/workflows/webrtc-signed-candidate.yml").read_text(encoding="utf-8")
+        self.assertIn("HMGAPI_SIGNED_MOD_ARTIFACT_ID", signed)
+        self.assertIn("HMGAPI_SIGNED_MOD_SHA256", signed)
+        self.assertIn("inputs.include_hmgapi_launcher == true", signed)
+        self.assertIn("needs.sign.result == 'success'", signed)
+        self.assertIn("comma-signed-parked-test/CommaMirror.apk", signed)
+        self.assertIn("comma-signed-parked-test/comma.mirror.zip", signed)
+        readme = (ROOT / "launcher/README.md").read_text(encoding="utf-8")
+        self.assertIn("No current repository workflow produces the required HMG 0.1.2 source", readme)
+        self.assertIn("cannot accept a module file", readme)
+        self.assertIn("workflow-dispatch", readme)
 
 
 if __name__ == "__main__":

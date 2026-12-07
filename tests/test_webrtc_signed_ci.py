@@ -1,4 +1,5 @@
 import hashlib
+import io
 from pathlib import Path
 import tempfile
 import unittest
@@ -11,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SHA = "a" * 40
 RUN_ID = 44
 REPO_ID = 77
+HMG_ARTIFACT_ID = 92
 
 
 class SignedWorkflowTests(unittest.TestCase):
@@ -28,6 +30,30 @@ class SignedWorkflowTests(unittest.TestCase):
     def gate(self, run=None, items=None, total=1):
         return signed.provenance(run or self.run, {"total_count": total, "artifacts": items or [self.artifact]},
                                  run_id=RUN_ID, repo_id=REPO_ID, sha=SHA, abi="x86")
+
+    def hmg_source(self, *, module=b"synthetic-envelope-only", extra=None):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr(signed.HMG_MODULE_MEMBER, module)
+            for name, payload in (extra or {}).items():
+                archive.writestr(name, payload)
+        data = buffer.getvalue()
+        artifact = {
+            "id": HMG_ARTIFACT_ID, "name": signed.HMG_ARTIFACT_NAME,
+            "size_in_bytes": len(data), "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
+            "expired": False,
+            "workflow_run": {
+                "id": RUN_ID, "repository_id": REPO_ID, "head_repository_id": REPO_ID,
+                "head_branch": "main", "head_sha": SHA,
+            },
+        }
+        run = {
+            "id": RUN_ID, "event": "push", "head_branch": "main", "head_sha": SHA,
+            "status": "completed", "conclusion": "success",
+            "repository": {"id": REPO_ID, "full_name": signed.REPOSITORY},
+            "head_repository": {"id": REPO_ID, "full_name": signed.REPOSITORY},
+        }
+        return artifact, run, data, module
 
     def test_exact_run_and_artifact_only(self):
         self.assertEqual(self.gate(), (22, SHA + "b" * 24))
@@ -91,6 +117,112 @@ class SignedWorkflowTests(unittest.TestCase):
                         self.assertEqual((dest / "lib/x86/libcomma_receiver.so").read_bytes(), b"fixture\n")
             self.assertFalse((root / "outside").exists())
 
+    def test_hmg_source_artifact_requires_same_repo_successful_main_run(self):
+        artifact, run, _, _ = self.hmg_source()
+        self.assertEqual(signed.hmg_artifact_run_id(artifact, artifact_id=HMG_ARTIFACT_ID,
+                                                    repo_id=REPO_ID), RUN_ID)
+        for artifact_id, repo_id in ((0, REPO_ID), (HMG_ARTIFACT_ID, 0)):
+            with self.subTest(artifact_id=artifact_id, repo_id=repo_id), self.assertRaises(ValueError):
+                signed.hmg_artifact_run_id(artifact, artifact_id=artifact_id, repo_id=repo_id)
+        bad_artifacts = (
+            {**artifact, "id": HMG_ARTIFACT_ID + 1},
+            {**artifact, "name": "other-artifact"},
+            {**artifact, "expired": True},
+            {**artifact, "digest": "sha256:not-a-digest"},
+            {**artifact, "workflow_run": {**artifact["workflow_run"], "repository_id": REPO_ID + 1}},
+            {**artifact, "workflow_run": {**artifact["workflow_run"], "head_repository_id": REPO_ID + 1}},
+            {**artifact, "workflow_run": {**artifact["workflow_run"], "head_branch": "feature"}},
+        )
+        for bad in bad_artifacts:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                signed.hmg_artifact_run_id(bad, artifact_id=HMG_ARTIFACT_ID, repo_id=REPO_ID)
+        bad_runs = (
+            {**run, "status": "in_progress"},
+            {**run, "conclusion": "failure"},
+            {**run, "event": "pull_request"},
+            {**run, "head_branch": "feature"},
+            {**run, "head_sha": "b" * 40},
+            {**run, "repository": {"id": REPO_ID + 1, "full_name": signed.REPOSITORY}},
+            {**run, "head_repository": {"id": REPO_ID + 1, "full_name": "fork/mirror"}},
+        )
+        for bad in bad_runs:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                signed.extract_hmg_module(
+                    artifact, bad, Path("unused"), artifact_id=HMG_ARTIFACT_ID, repo_id=REPO_ID,
+                    expected_module_sha256="a" * 64, destination=Path("unused-out"),
+                )
+
+    def test_hmg_exact_member_outer_and_inner_hashes(self):
+        artifact, run, outer, module = self.hmg_source()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            archive = root / "source.zip"
+            archive.write_bytes(outer)
+            output = root / "module"
+            self.assertEqual(signed.extract_hmg_module(
+                artifact, run, archive, artifact_id=HMG_ARTIFACT_ID, repo_id=REPO_ID,
+                expected_module_sha256=hashlib.sha256(module).hexdigest(), destination=output,
+            ), signed.HMG_MODULE_MEMBER)
+            self.assertEqual((output / signed.HMG_MODULE_MEMBER).read_bytes(), module)
+            self.assertEqual(output.stat().st_mode & 0o777, 0o700)
+            self.assertEqual((output / signed.HMG_MODULE_MEMBER).stat().st_mode & 0o777, 0o600)
+
+            wrong_outer = root / "wrong-outer.zip"
+            wrong_outer.write_bytes(outer + b"x")
+            with self.assertRaisesRegex(ValueError, "outer artifact SHA-256"):
+                signed.extract_hmg_module(
+                    artifact, run, wrong_outer, artifact_id=HMG_ARTIFACT_ID, repo_id=REPO_ID,
+                    expected_module_sha256=hashlib.sha256(module).hexdigest(), destination=root / "bad-outer",
+                )
+            with self.assertRaisesRegex(ValueError, "maintainer-pinned digest"):
+                signed.extract_hmg_module(
+                    artifact, run, archive, artifact_id=HMG_ARTIFACT_ID, repo_id=REPO_ID,
+                    expected_module_sha256="0" * 64, destination=root / "bad-inner",
+                )
+            with self.assertRaisesRegex(ValueError, "maintainer-pinned HMG module SHA-256"):
+                signed.extract_hmg_module(
+                    artifact, run, archive, artifact_id=HMG_ARTIFACT_ID, repo_id=REPO_ID,
+                    expected_module_sha256="", destination=root / "missing-digest",
+                )
+            self.assertFalse((root / "missing-digest").exists())
+
+    def test_hmg_zip_rejects_extra_duplicate_unsafe_and_oversized_entries(self):
+        module = b"fixture"
+        cases = (
+            self.hmg_source(extra={"extra.txt": b"x"}),
+            self.hmg_source(extra={"../escape": b"x"}),
+            self.hmg_source(module=b"x" * (signed.HMG_MODULE_LIMIT + 1)),
+        )
+        for index, (_, run, outer, payload) in enumerate(cases):
+            artifact, _, _, _ = cases[index]
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                archive = root / "source.zip"
+                archive.write_bytes(outer)
+                with self.subTest(index=index), self.assertRaises(ValueError):
+                    signed.extract_hmg_module(
+                        artifact, run, archive, artifact_id=HMG_ARTIFACT_ID, repo_id=REPO_ID,
+                        expected_module_sha256=hashlib.sha256(payload).hexdigest(),
+                        destination=root / "output",
+                    )
+                self.assertFalse((root / "output").exists())
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            archive = root / "duplicate.zip"
+            with zipfile.ZipFile(archive, "w") as output:
+                output.writestr(signed.HMG_MODULE_MEMBER, b"first")
+                output.writestr(signed.HMG_MODULE_MEMBER, b"second")
+            artifact, run, _, _ = self.hmg_source()
+            artifact = {**artifact, "digest": "sha256:" + hashlib.sha256(archive.read_bytes()).hexdigest()}
+            with self.assertRaisesRegex(ValueError, "exactly the named module ZIP"):
+                signed.extract_hmg_module(
+                    artifact, run, archive, artifact_id=HMG_ARTIFACT_ID, repo_id=REPO_ID,
+                    expected_module_sha256=hashlib.sha256(b"first").hexdigest(),
+                    destination=root / "output",
+                )
+            self.assertFalse((root / "output").exists())
+
     def test_workflow_no_secrets_before_review_and_verify(self):
         text = (ROOT / ".github/workflows/webrtc-signed-candidate.yml").read_text()
         self.assertIn("on:\n  workflow_dispatch:", text)
@@ -106,6 +238,26 @@ class SignedWorkflowTests(unittest.TestCase):
         self.assertNotIn("gh release", text)
         self.assertNotIn("git push", text)
         self.assertNotIn("secrets.", text.split("actions/upload-artifact@", 1)[1])
+
+    def test_optional_hmg_job_is_explicit_default_off_and_after_protected_sign(self):
+        text = (ROOT / ".github/workflows/webrtc-signed-candidate.yml").read_text()
+        self.assertIn("include_hmgapi_launcher:", text)
+        self.assertRegex(text, r"(?s)include_hmgapi_launcher:.*?default: false.*?type: boolean")
+        self.assertNotRegex(text, r"(?m)^\s+(?:hmgapi_artifact_id|hmgapi_module_sha256|hmgapi_url):")
+        self.assertEqual(signed.HMG_ARTIFACT_NAME, "hmgapi-signed-mod-0.1.2")
+        self.assertEqual(signed.HMG_MODULE_MEMBER, "comma-mirror-0.1.2.zip")
+        attachments = text[text.index("  launcher_attachments:"):]
+        self.assertIn("needs: sign", attachments)
+        self.assertIn("inputs.include_hmgapi_launcher == true", attachments)
+        self.assertIn("needs.sign.result == 'success'", attachments)
+        self.assertIn("vars.HMGAPI_SIGNED_MOD_ARTIFACT_ID", attachments)
+        self.assertIn("vars.HMGAPI_SIGNED_MOD_SHA256", attachments)
+        self.assertIn("independently reviewed module SHA-256 repository variables", attachments)
+        self.assertIn('[[ "$ABI" == \'armeabi-v7a\' ]] ', attachments)
+        self.assertIn("scripts.webrtc_signed_ci hmg-extract", attachments)
+        self.assertIn("launcher/package.py", attachments)
+        self.assertNotIn("secrets.", attachments)
+        self.assertNotIn("gh release", attachments)
 
 
 if __name__ == "__main__":

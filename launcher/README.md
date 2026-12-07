@@ -101,12 +101,42 @@ packager using `COMMA_MIRROR_SIGNED_HMGAPI_MOD`,
 `COMMA_MIRROR_HMGAPI_SDK_ARCHIVE`, `COMMA_MIRROR_HMGAPI_AUTHOR_UUID`, and
 `COMMA_MIRROR_SIGNED_HMGAPI_MOD_SHA256`. The source module digest is external
 to the module and is required whenever the module path is supplied.
-The current protected GitHub parked-test workflow does not provide those HMG
-inputs and uploads only the APK, Manager, USB and checksum files. It therefore
-does not distribute the OEM launcher module. The offline prerelease proposal
-records `hmgapi_launcher.status=not-included`; it does not claim that the
-viewer packages add a tile. All four inputs must be present for the local
-packager to add the HMG archives; partial input fails. With all four omitted,
-output remains the viewer APK/Manager/USB set without HMG attachments. A tile still requires a
+The protected GitHub parked-test workflow now has a separate, default-off
+`include_hmgapi_launcher` dispatch option. It accepts no module ID, digest or
+URL from dispatch. When explicitly enabled for ARMv7, the optional job reads
+the nonsecret repository variables `HMGAPI_SIGNED_MOD_ARTIFACT_ID` and
+`HMGAPI_SIGNED_MOD_SHA256`, checks the GitHub artifact/run metadata and outer
+archive digest, and accepts exactly one `comma-mirror-0.1.2.zip` member whose
+bytes match the independently pinned module digest. The existing package
+wrapper then validates the current checked-in module inventory and signature
+against the pinned author UUID and official SDK. After the existing protected
+APK signing job succeeds, a separate packaging job with no Android signing
+secrets performs these checks and uploads the three HMG/NEMESIS ZIPs and their
+checksum as a short-lived Actions artifact; it does not publish a GitHub
+Release. With the option off, the existing APK/Manager/USB signing path and
+artifact remain unchanged. The offline prerelease proposal records
+`hmgapi_launcher.status=not-included` unless all launcher checks are supplied
+locally; it never interprets the APK-only artifact as adding a tile.
+
+No current repository workflow produces the required HMG 0.1.2 source
+artifact, and no approved 0.1.2 module/digest is available yet. Keep both
+variables unset until a maintainer-controlled successful same-repository main
+run uploads an artifact named `hmgapi-signed-mod-0.1.2` with exactly that one
+module ZIP, and its independent byte digest is reviewed. The workflow checks
+the run is successful, from this repository's `main`, and not from a fork. The
+published 0.1.1 digest above is historical provenance only; never configure it
+for 0.1.2. A missing or partial configuration fails closed only when the
+option is explicitly enabled. All four local packager inputs remain required
+when using the local packager; with all omitted, output remains the viewer
+APK/Manager/USB set without HMG attachments. A tile still requires a
 head unit with the supported HMG-API hook/map, and the `NEEV.KOR.260902` map
 has not been vehicle-verified by this project.
+
+The protected workflow-dispatch provides the explicit opt-in, source run ID
+and ABI; it does not provide signer credentials, artifact ID/digest or module
+bytes, and it cannot accept a module file as an input. The artifact ID and
+independently reviewed digest come only from repository variables. The
+available 0.1.1 published asset is not a valid source for this module. Until
+a protected main-run producer emits the exact 0.1.2 module as the bounded
+named artifact above, the workflow remains APK-only and must not claim the
+launcher tile was packaged.

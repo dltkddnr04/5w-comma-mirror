@@ -11,6 +11,11 @@ on:
         required: true
         type: choice
         options: [armeabi-v7a, x86]
+      include_hmgapi_launcher:
+        description: Include the separately verified HMG-API 0.1.2 launcher artifact (ARMv7 only)
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -134,3 +139,68 @@ jobs:
             ${{ runner.temp }}/comma-signed-parked-test/SHA256SUMS
           if-no-files-found: error
           retention-days: 3
+
+  launcher_attachments:
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'dltkddnr04/5w-comma-mirror' && inputs.include_hmgapi_launcher == true && needs.sign.result == 'success' }}
+    needs: sign
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      HMG_ARTIFACT_ID: ${{ vars.HMGAPI_SIGNED_MOD_ARTIFACT_ID }}
+      HMG_MODULE_SHA256: ${{ vars.HMGAPI_SIGNED_MOD_SHA256 }}
+      ABI: ${{ inputs.abi }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '17.0.17+10'
+      - name: Re-fetch, re-verify and package launcher only after APK signing succeeded
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$ABI" == 'armeabi-v7a' ]] || { echo 'HMG launcher packaging is supported only for ARMv7'; exit 2; }
+          [[ "$HMG_ARTIFACT_ID" =~ ^[1-9][0-9]{0,18}$ && "$HMG_MODULE_SHA256" =~ ^[0-9a-f]{64}$ ]] || {
+            echo 'Configure the immutable HMG artifact ID and independently reviewed module SHA-256 repository variables'; exit 2;
+          }
+          stage="$(mktemp -d "$RUNNER_TEMP/comma-hmg-attachments.XXXXXX")"
+          trap 'rm -rf -- "$stage"' EXIT
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$HMG_ARTIFACT_ID" > "$stage/artifact.json"
+          source_run_id="$(python3 -m scripts.webrtc_signed_ci hmg-run-id \
+            "$stage/artifact.json" "$HMG_ARTIFACT_ID" "$GITHUB_REPOSITORY_ID")"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$source_run_id" > "$stage/run.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$HMG_ARTIFACT_ID/zip" > "$stage/source.zip"
+          python3 -m scripts.webrtc_signed_ci hmg-extract \
+            "$stage/artifact.json" "$stage/run.json" "$stage/source.zip" \
+            "$HMG_ARTIFACT_ID" "$GITHUB_REPOSITORY_ID" "$HMG_MODULE_SHA256" "$stage/module"
+          curl --fail --location --silent --show-error --retry 3 --proto '=https' --tlsv1.2 \
+            'https://github.com/Open-HMG/HMG-API/releases/download/v1.1.0/hmgapi-mod-sdk-1.1.0.zip' \
+            --output "$stage/hmgapi-mod-sdk-1.1.0.zip"
+          printf '%s  %s\n' \
+            '2e4eba9f370b5536d1e38bdf12cba5436fdb2c784505842e1ccd6660e9d5ef8f' \
+            "$stage/hmgapi-mod-sdk-1.1.0.zip" | sha256sum --check --status
+          author_uuid="$(python3 -c 'from launcher.package import AUTHOR_UUID; print(AUTHOR_UUID)')"
+          python3 launcher/package.py \
+            --sdk-archive "$stage/hmgapi-mod-sdk-1.1.0.zip" \
+            --signed-mod "$stage/module/comma-mirror-0.1.2.zip" \
+            --signed-mod-sha256 "$HMG_MODULE_SHA256" \
+            --author-uuid "$author_uuid" --out "$RUNNER_TEMP/comma-hmg-output-$GITHUB_RUN_ID"
+          (cd "$RUNNER_TEMP/comma-hmg-output-$GITHUB_RUN_ID" && sha256sum --strict -c SHA256SUMS)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hmgapi-launcher-verified-api19-armv7-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/comma-hmg-output-${{ github.run_id }}/comma-mirror-0.1.2.zip
+            ${{ runner.temp }}/comma-hmg-output-${{ github.run_id }}/comma-mirror-0.1.2-nemesis-package.zip
+            ${{ runner.temp }}/comma-hmg-output-${{ github.run_id }}/comma-mirror-0.1.2-nemesis.zip
+            ${{ runner.temp }}/comma-hmg-output-${{ github.run_id }}/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 3
+      - name: Remove temporary launcher packages
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/comma-hmg-output-$GITHUB_RUN_ID"
