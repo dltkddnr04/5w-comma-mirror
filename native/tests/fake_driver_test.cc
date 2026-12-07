@@ -23,6 +23,21 @@ std::array<unsigned long,kBuffers> capture_userptrs{};
 std::vector<uint8_t> recovery_config, recovery_idr;
 bool emit_recovery_idr=false;
 unsigned int recovery_output_index=0;
+uint32_t format_width=640, format_height=360;
+bool bad_nv12_readback=false;
+uint32_t align_up(uint32_t value, uint32_t alignment) {
+  return (value + alignment - 1) / alignment * alignment;
+}
+uint32_t fake_venus_nv12_size(uint32_t width, uint32_t height) {
+  const uint32_t stride=align_up(width,128);
+  const uint32_t y_scanlines=align_up(height,32);
+  const uint32_t uv_scanlines=align_up(height/2,16);
+  uint32_t size=stride*y_scanlines + stride*uv_scanlines + 4096 +
+                std::max(16u*1024u,8*stride);
+  size=align_up(size,4096);
+  size+=align_up(width,512)*512;
+  return align_up(size,4096);
+}
 int fake_ioctl(int, unsigned long req, void *arg) {
   seen.push_back(req);
   if (req == kIonIocAlloc) {
@@ -67,14 +82,25 @@ int fake_ioctl(int, unsigned long req, void *arg) {
     auto *f = static_cast<v4l2_format *>(arg);
     assert(f->fmt.pix_mp.num_planes == 1);
     assert(f->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_NV12 || f->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_H264);
-    assert(f->fmt.pix_mp.width == 640 && f->fmt.pix_mp.height == 360);
+    assert(f->fmt.pix_mp.width == format_width && f->fmt.pix_mp.height == format_height);
     // Accept only exact source/coded dimensions. Deliberately no mock scaling.
     if (f->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_NV12) {
-      f->fmt.pix_mp.plane_fmt[0].bytesperline = 640;
-      f->fmt.pix_mp.plane_fmt[0].sizeimage = 640*360*3/2;
+      // Pinned msm_venc_s_fmt returns VENUS_BUFFER_SIZE but leaves stride and
+      // scanlines for the subsequent VIDIOC_G_FMT readback.
+      f->fmt.pix_mp.plane_fmt[0].sizeimage = fake_venus_nv12_size(format_width,format_height);
     } else {
       f->fmt.pix_mp.plane_fmt[0].sizeimage = 1024*1024;
     }
+  } else if (req == VIDIOC_G_FMT) {
+    auto *f=static_cast<v4l2_format *>(arg);
+    assert(f->type==V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+    f->fmt.pix_mp.width=format_width;
+    f->fmt.pix_mp.height=format_height;
+    f->fmt.pix_mp.pixelformat=V4L2_PIX_FMT_NV12;
+    f->fmt.pix_mp.num_planes=1;
+    f->fmt.pix_mp.plane_fmt[0].bytesperline=align_up(format_width,128);
+    f->fmt.pix_mp.plane_fmt[0].reserved[0]=bad_nv12_readback?format_height-1:align_up(format_height,32);
+    f->fmt.pix_mp.plane_fmt[0].sizeimage=fake_venus_nv12_size(format_width,format_height);
   } else if (req == VIDIOC_S_PARM) {
     auto *p = static_cast<v4l2_streamparm *>(arg);
     assert(p->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
@@ -164,6 +190,7 @@ int main() {
   d.start();
   assert(seen.front() == VIDIOC_QUERYCAP);
   assert(std::count(seen.begin(), seen.end(), VIDIOC_S_FMT) == 2);
+  assert(std::count(seen.begin(), seen.end(), VIDIOC_G_FMT) == 1);
   assert(std::count(seen.begin(), seen.end(), VIDIOC_REQBUFS) == 2);
   assert(std::count(seen.begin(), seen.end(), VIDIOC_QBUF) == 3); // capture buffers prequeued
   assert(std::count(seen.begin(), seen.end(), kIonIocAlloc) == 6);
@@ -205,6 +232,43 @@ int main() {
   d.inputs.clear(); d.outputs.clear();
   assert(ion_allocations.empty() && ion_shared_fds.empty());
   d.ion.fd=-1; // do not close the synthetic descriptor
+
+  // Exercise the actual UI geometry: MSM VIDC returns stride and Y scanlines
+  // only through G_FMT, while sizeimage includes its padded Venus allocation.
+  // The former tight `stride * visible_height` assumption rejected this S_FMT.
+  format_width=536; format_height=240; seen.clear(); bad_nv12_readback=false;
+  Args ui_args=a; ui_args.feed="ui"; ui_args.format=Format::kRgba;
+  ui_args.width=format_width; ui_args.height=format_height; ui_args.stride=format_width*4;
+  ui_args.uv_offset=0; ui_args.out_width=format_width; ui_args.out_height=format_height;
+  Device ui_device; ui_device.fd=-1; ui_device.ion.fd=99;
+  ui_device.check_driver(); ui_device.configure(ui_args);
+  assert(ui_device.in_stride==640 && ui_device.in_scanlines==256);
+  assert(ui_device.in_uv==640u*256u);
+  assert(ui_device.in_bytes==fake_venus_nv12_size(536,240));
+  assert(ui_device.in_bytes>ui_device.in_uv+640u*120u);
+  assert(std::count(seen.begin(),seen.end(),VIDIOC_G_FMT)==1);
+  InputFrame ui_frame; ui_frame.pixels.resize(size_t(536)*240*4);
+  for(size_t i=0;i<ui_frame.pixels.size();i+=4) {
+    ui_frame.pixels[i]=255; ui_frame.pixels[i+1]=0; ui_frame.pixels[i+2]=0; ui_frame.pixels[i+3]=255;
+  }
+  Buffer &ui_input=ui_device.inputs[0];
+  memset(ui_input.map,0xee,ui_device.in_bytes);
+  pack_input(ui_device,ui_args,ui_frame,ui_input.map);
+  assert(ui_input.map[0]!=16 && ui_input.map[536]==16);
+  assert(ui_input.map[ui_device.in_uv-1]==16);
+  assert(ui_input.map[ui_device.in_uv]!=0xee && ui_input.map[ui_device.in_uv+640-1]==128);
+  assert(ui_input.map[ui_device.in_bytes-1]==0);
+  ui_device.inputs.clear(); ui_device.outputs.clear();
+  assert(ion_allocations.empty() && ion_shared_fds.empty());
+  ui_device.ion.fd=-1;
+  bad_nv12_readback=true;
+  Device bad_ui; bad_ui.fd=-1; bad_ui.ion.fd=-1;
+  bool rejected_bad_readback=false;
+  try { bad_ui.check_driver(); bad_ui.configure(ui_args); }
+  catch(const std::runtime_error &) { rejected_bad_readback=true; }
+  assert(rejected_bad_readback);
+  assert(ion_allocations.empty() && ion_shared_fds.empty());
+  bad_nv12_readback=false; format_width=640; format_height=360;
   // A silent hardware clamp followed by a failed restore is not acknowledged:
   // the caller observes helper termination and retires only this encoder.
   Device unrestoreable; unrestoreable.fd=15; unrestoreable.ion.fd=98; unrestoreable.check_driver(); unrestoreable.configure(a);

@@ -350,7 +350,7 @@ struct Device {
   // Declared before the pools so exported fds/ION handles are released before
   // the client fd closes during Device destruction.
   IonAllocator ion;
-  uint32_t in_stride = 0, in_uv = 0;
+  uint32_t in_stride = 0, in_scanlines = 0, in_uv = 0;
   size_t in_bytes = 0, out_bytes = 0, cap_bytes = 0;
   std::vector<Buffer> inputs, outputs;
   bool streaming = false;
@@ -381,6 +381,15 @@ struct Device {
     if (m.width != w || m.height != h || m.pixelformat != pix || m.num_planes != planes) fail("driver changed requested V4L2 format/dimensions");
     for (uint32_t i = 0; i < planes; ++i) pf[i] = m.plane_fmt[i];
   }
+  void get_format(uint32_t type, uint32_t pix, uint32_t w, uint32_t h, uint32_t planes,
+                  std::vector<v4l2_plane_pix_format> &pf) {
+    v4l2_format f{}; f.type = type;
+    if (!ioctl_retry(fd, VIDIOC_G_FMT, &f)) fail("VIDIOC_G_FMT failed after format negotiation");
+    auto &m = f.fmt.pix_mp;
+    if (m.width != w || m.height != h || m.pixelformat != pix || m.num_planes != planes)
+      fail("driver changed readback V4L2 format/dimensions");
+    for (uint32_t i = 0; i < planes; ++i) pf[i] = m.plane_fmt[i];
+  }
   void configure(const Args &a) {
     // Match the pinned MSM VIDC call order: coded CAPTURE format, frame rate,
     // then single-plane contiguous NV12 OUTPUT format.
@@ -396,9 +405,20 @@ struct Device {
     in_pf[0].bytesperline = a.width; in_pf[0].sizeimage = a.width * a.height * 3 / 2;
     format(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, V4L2_PIX_FMT_NV12, a.width, a.height, 1, in_pf,
            V4L2_COLORSPACE_470_SYSTEM_BG);
-    in_stride = in_pf[0].bytesperline; in_uv = in_stride * a.height;
+    // MSM VIDC's S_FMT returns the full padded allocation size, but does not
+    // populate bytesperline/Y scanlines. Its G_FMT readback does both. For
+    // NV12, UV begins after the driver-reported Y scanlines, not visible height.
+    get_format(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, V4L2_PIX_FMT_NV12,
+               a.width, a.height, 1, in_pf);
+    in_stride = in_pf[0].bytesperline;
+    in_scanlines = in_pf[0].reserved[0];
+    const uint64_t y_bytes = uint64_t(in_stride) * in_scanlines;
+    const uint64_t min_uv_bytes = uint64_t(in_stride) * (a.height / 2);
     if (in_stride < a.width || (in_stride & 1) || in_stride > a.width + 4096 ||
-        in_pf[0].sizeimage != in_uv + in_uv / 2) fail("driver negotiated ambiguous NV12 stride/sizeimage layout");
+        in_scanlines < a.height || in_scanlines > a.height + 4096 ||
+        y_bytes > kMaxRaw || y_bytes > UINT32_MAX || y_bytes + min_uv_bytes > in_pf[0].sizeimage)
+      fail("driver negotiated unsupported NV12 stride/scanlines/sizeimage layout");
+    in_uv = uint32_t(y_bytes);
     in_bytes = in_pf[0].sizeimage;
     cap_bytes = out_pf[0].sizeimage;
     if (!in_bytes || in_bytes > kMaxRaw || !cap_bytes || cap_bytes > kMaxAu) fail("driver requested unsupported raw/encoded buffer size");
@@ -506,6 +526,27 @@ void rgba_to_nv12(const InputFrame &f, uint32_t width, uint32_t height, uint32_t
     size_t pos = uv + size_t(y / 2) * stride + x;
     dst[pos] = uint8_t(std::clamp(us / 4, 16, 240)); dst[pos + 1] = uint8_t(std::clamp(vs / 4, 16, 240));
   }
+}
+
+void pack_input(const Device &d, const Args &a, const InputFrame &f, uint8_t *dst) {
+  if (!dst || d.in_bytes < d.in_uv || f.pixels.empty()) fail("invalid native input buffer");
+  // Reused ION allocations may contain an older frame in padding; initialize
+  // the entire driver-sized buffer before writing visible pixels.
+  memset(dst, 0, d.in_bytes);
+  if (a.format == Format::kRgba) {
+    rgba_to_nv12(f, a.width, a.height, d.in_stride, d.in_uv, a.stride, dst);
+    return;
+  }
+  if (a.format != Format::kNv12) fail("unsupported native input format");
+  memset(dst, 16, d.in_uv);
+  const size_t visible_uv_bytes = size_t(d.in_stride) * (a.height / 2);
+  if (d.in_uv + visible_uv_bytes > d.in_bytes) fail("negotiated NV12 buffer is shorter than visible planes");
+  memset(dst + d.in_uv, 128, visible_uv_bytes);
+  for (uint32_t y = 0; y < a.height; ++y)
+    memcpy(dst + size_t(y) * d.in_stride, f.pixels.data() + size_t(y) * a.stride, a.width);
+  for (uint32_t y = 0; y < a.height / 2; ++y)
+    memcpy(dst + d.in_uv + size_t(y) * d.in_stride,
+           f.pixels.data() + a.uv_offset + size_t(y) * a.stride, a.width);
 }
 
 bool parse_annexb(const uint8_t *data, size_t size, bool &idr, bool &pframe,
@@ -729,12 +770,7 @@ bool capture_one(Device &d, const Args &a, Buffer &in, uint32_t in_index,
     v4l2_control ctrl{}; ctrl.id=V4L2_CID_MPEG_VIDC_VIDEO_REQUEST_IFRAME; ctrl.value=1;
     if (!ioctl_retry(d.fd,VIDIOC_S_CTRL,&ctrl)) fail("hardware keyframe request failed");
   }
-  uint32_t uv=d.in_uv;
-  if (a.format==Format::kRgba) rgba_to_nv12(f,a.width,a.height,d.in_stride,d.in_uv,a.stride,in.map);
-  else {
-    for(uint32_t y=0;y<a.height;++y) memcpy(in.map+size_t(y)*d.in_stride, f.pixels.data()+size_t(y)*a.stride,a.width);
-    for(uint32_t y=0;y<a.height/2;++y) memcpy(in.map+uv+size_t(y)*d.in_stride,f.pixels.data()+a.uv_offset+size_t(y)*a.stride,a.width);
-  }
+  pack_input(d,a,f,in.map);
   d.queue(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,in,in_index,1,d.in_bytes,f.captured_ns,f.sequence,true);
   bool got_frame=false;
   auto deadline=std::chrono::steady_clock::now()+d.capture_timeout;

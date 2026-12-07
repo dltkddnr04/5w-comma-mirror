@@ -55,9 +55,11 @@ owned input frame are capped at 64 MiB per helper process. UI RGBA is R,G,B,A
 and is converted to NV12 with the BT.601 limited-range integer transform off
 the renderer thread.
 Road NV12 must already be packed to the visible crop with exact visible width
-and height; rows are copied honoring stride and UV offset into the driver
-reported single-plane NV12 stride. Other crop/layout forms are rejected by the
-parent before CMRI submission.
+and height. The helper reads the MSM VIDC NV12 `bytesperline` and Y scanline
+count back with `VIDIOC_G_FMT`; it places UV after the reported Y scanlines and
+copies visible rows honoring source stride and UV offset. The driver-reported
+`sizeimage` is the padded allocation size, not `stride * visible_height * 3/2`.
+Other crop/layout forms are rejected by the parent before CMRI submission.
 
 Stdout is a sequence of 4-byte big-endian length-prefixed CMRO bodies. Each
 fixed body is `!4sBBBBIIQQHII` (42 bytes): magic `CMRO`, version 1, kind (0
