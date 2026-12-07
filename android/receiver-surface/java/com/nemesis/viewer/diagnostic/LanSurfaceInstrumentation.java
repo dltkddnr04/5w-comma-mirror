@@ -7,6 +7,7 @@ import android.content.Intent;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.util.Base64;
+import com.nemesis.viewer.Discovery;
 import com.nemesis.viewer.LanOfferClient;
 import com.nemesis.viewer.LanPairingClient;
 import java.io.ByteArrayInputStream;
@@ -38,6 +39,8 @@ public final class LanSurfaceInstrumentation extends Instrumentation {
             String pairingEndpoint = config.getString("pairing_endpoint");
             String pairingPin = config.getString("pairing_pin");
             String wrongPin = config.getString("wrong_pairing_pin");
+            Discovery.NetworkRoute pairingRoute = Discovery.routeForHost(
+                    new java.net.URL(pairingEndpoint).getHost());
             KeyStore trust = trust(config.getString("cert"));
             KeyStore unrelated = trust(config.getString("unrelated_cert"));
             Intent intent = new Intent(context, ReceiverSurfaceActivity.class);
@@ -47,14 +50,14 @@ public final class LanSurfaceInstrumentation extends Instrumentation {
             ReceiverSurfaceActivity screen = activity;
 
             phase = "untrusted certificate rejection";
-            rejectedPair(pairingEndpoint, unrelated, pairingPin, 0);
+            rejectedPair(pairingEndpoint, unrelated, pairingRoute, pairingPin, 0);
             noFrames(screen);
 
             phase = "wrong one-time PIN rejection";
-            rejectedPair(pairingEndpoint, trust, wrongPin, 401);
+            rejectedPair(pairingEndpoint, trust, pairingRoute, wrongPin, 401);
 
             phase = "successful one-time pairing";
-            LanPairingClient.Result paired = new LanPairingClient(pairingEndpoint, trust).pair(pairingPin);
+            LanPairingClient.Result paired = new LanPairingClient(pairingEndpoint, trust, pairingRoute).pair(pairingPin);
 
             phase = "wrong enrolled credential rejection";
             String wrongCredential = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -119,9 +122,10 @@ public final class LanSurfaceInstrumentation extends Instrumentation {
         return trust;
     }
 
-    private static void rejectedPair(String endpoint, KeyStore trust, String pin, int expectedStatus) throws Exception {
+    private static void rejectedPair(String endpoint, KeyStore trust, Discovery.NetworkRoute route,
+                                     String pin, int expectedStatus) throws Exception {
         try {
-            new LanPairingClient(endpoint, trust).pair(pin);
+            new LanPairingClient(endpoint, trust, route).pair(pin);
         } catch (LanPairingClient.PairingRejectedException rejected) {
             if (rejected.status == expectedStatus) return;
             throw new AssertionError("Pairing returned an unexpected HTTP status");

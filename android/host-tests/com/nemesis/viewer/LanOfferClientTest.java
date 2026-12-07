@@ -4,6 +4,8 @@ import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsServer;
 import com.nemesis.viewer.LanPairingClient;
 import java.io.IOException;
+import java.net.Inet4Address;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Paths;
@@ -55,6 +57,7 @@ public final class LanOfferClientTest {
         AtomicInteger hits = new AtomicInteger();
         AtomicInteger pairHits = new AtomicInteger();
         AtomicInteger sourceBoundHits = new AtomicInteger();
+        AtomicInteger pairSourceBoundHits = new AtomicInteger();
         server.createContext("/v1/offer", exchange -> {
             hits.incrementAndGet();
             try {
@@ -80,6 +83,9 @@ public final class LanOfferClientTest {
         server.createContext("/v1/pair", exchange -> {
             pairHits.incrementAndGet();
             try {
+                if ("127.0.0.1".equals(exchange.getRemoteAddress().getAddress().getHostAddress())) {
+                    pairSourceBoundHits.incrementAndGet();
+                }
                 String body = new String(exchange.getRequestBody().readAllBytes(), "UTF-8");
                 byte[] answer = "{\"schema\":1,\"device_id\":\"AAAAAAAAAAAAAAAAAAAAAA\",\"credential\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"client_type\":\"gen5w\"}"
                         .getBytes("UTF-8");
@@ -126,23 +132,65 @@ public final class LanOfferClientTest {
             rejects(IOException.class, () -> staleRouteClient.postOffer(sdp, "ui", "primary"));
             if (hits.get() != 2) throw new AssertionError("Mismatched route sent an offer");
             if (hits.get() != 2) throw new AssertionError("Wrong canonical bearer did not reach server");
-            LanPairingClient pairing = new LanPairingClient(origin + "/v1/pair", trust);
+            Discovery.NetworkRoute loopbackRoute = loopbackRoute("127.0.0.1");
+            LanPairingClient pairing = pairing(origin + "/v1/pair", trust, loopbackRoute,
+                    (host, name) -> loopbackRoute);
             LanPairingClient.Result paired = pairing.pair("4827-9163");
             if (!"AAAAAAAAAAAAAAAAAAAAAA".equals(paired.deviceId) ||
                     !"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".equals(paired.credential) || pairHits.get() != 1) {
                 throw new AssertionError("PIN pairing response did not pass canonical validation");
             }
             rejects(java.io.IOException.class, () -> pairing.pair("1234-56x8"));
-            rejects(IllegalArgumentException.class, () -> new LanPairingClient(origin + "/v1/offer", trust));
-            rejects(IllegalArgumentException.class, () -> new LanPairingClient(origin + "/v1/pair", null));
-            rejects(SSLHandshakeException.class, () -> new LanPairingClient(origin + "/v1/pair", otherTrust)
-                    .pair("48279163"));
-            rejects(IllegalArgumentException.class, () -> new LanPairingClient(origin.replace("127.0.0.1", "localhost")
-                    + "/v1/pair", trust));
+            rejects(IllegalArgumentException.class, () -> pairing(origin + "/v1/offer", trust,
+                    loopbackRoute, (host, name) -> loopbackRoute));
+            rejects(IllegalArgumentException.class, () -> pairing(origin + "/v1/pair", null,
+                    loopbackRoute, (host, name) -> loopbackRoute));
+            rejects(IllegalArgumentException.class, () -> new LanPairingClient(origin + "/v1/pair", trust, null));
+            rejects(SSLHandshakeException.class, () -> pairing(origin + "/v1/pair", otherTrust,
+                    loopbackRoute, (host, name) -> loopbackRoute).pair("48279163"));
+            rejects(IllegalArgumentException.class, () -> pairing(origin.replace("127.0.0.1", "localhost")
+                    + "/v1/pair", trust, loopbackRoute, (host, name) -> loopbackRoute));
             if (pairHits.get() != 1) throw new AssertionError("Untrusted pairing request reached the handler");
+            if (pairSourceBoundHits.get() != pairHits.get()) {
+                throw new AssertionError("PIN exchange did not bind to the selected local route");
+            }
+
+            Discovery.NetworkRoute changedRoute = loopbackRoute("127.0.0.2");
+            int beforeChangedRoute = pairHits.get();
+            LanPairingClient staleRoutePairing = pairing(origin + "/v1/pair", trust, loopbackRoute,
+                    (host, name) -> changedRoute);
+            rejects(IOException.class, () -> staleRoutePairing.pair("48279163"));
+            if (pairHits.get() != beforeChangedRoute) {
+                throw new AssertionError("Changed route sent a PIN request");
+            }
+
+            AtomicInteger routeChecks = new AtomicInteger();
+            LanPairingClient movedDuringPairing = pairing(origin + "/v1/pair", trust, loopbackRoute,
+                    (host, name) -> routeChecks.incrementAndGet() == 1 ? loopbackRoute : changedRoute);
+            int beforeResponseRouteChange = pairHits.get();
+            rejects(IOException.class, () -> movedDuringPairing.pair("48279163"));
+            if (pairHits.get() != beforeResponseRouteChange + 1) {
+                throw new AssertionError("Expected one authenticated local request before post-response route check");
+            }
+            if (routeChecks.get() != 2) throw new AssertionError("Pairing did not recheck route after the response");
+            if (pairSourceBoundHits.get() != pairHits.get()) {
+                throw new AssertionError("PIN exchange escaped its bound local address");
+            }
             System.out.println("LanOfferClientTest: PASS");
         } finally {
             server.stop(0);
         }
+    }
+
+    private static LanPairingClient pairing(String endpoint, KeyStore trust,
+                                            Discovery.NetworkRoute route,
+                                            LanPairingClient.RouteResolver resolver) throws Exception {
+        return new LanPairingClient(endpoint, trust, route, resolver);
+    }
+
+    private static Discovery.NetworkRoute loopbackRoute(String address) throws Exception {
+        Inet4Address local = (Inet4Address) InetAddress.getByName(address);
+        Inet4Address broadcast = (Inet4Address) InetAddress.getByName("127.255.255.255");
+        return new Discovery.NetworkRoute("lo-test", local, broadcast, 8);
     }
 }

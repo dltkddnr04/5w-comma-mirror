@@ -1132,6 +1132,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         fields.addView(discover, new LinearLayout.LayoutParams(-1, -2));
         Button useSuggestion = new Button(this);
         final String[] enrolledRouteInterface = new String[]{""};
+        final Discovery.NetworkRoute[] selectedPairingRoute = new Discovery.NetworkRoute[]{null};
         useSuggestion.setText("Use suggested address");
         useSuggestion.setVisibility(View.GONE);
         fields.addView(useSuggestion, new LinearLayout.LayoutParams(-1, -2));
@@ -1170,6 +1171,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
                                             host.setText(found.host);
                                             port.setText(Integer.toString(found.port));
                                             enrolledRouteInterface[0] = route.interfaceName();
+                                            selectedPairingRoute[0] = route;
                                             useSuggestion.setVisibility(View.GONE);
                                             discoveryStatus.setText("Verify the sender certificate and credential before connecting.");
                                         });
@@ -1214,13 +1216,18 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
                     String error = null;
                     try {
                         String routeInterface = enrolledRouteInterface[0];
+                        Discovery.NetworkRoute pairingRoute;
                         try {
-                            if (routeInterface.isEmpty()) {
-                                routeInterface = Discovery.routeForHost(address).interfaceName();
-                            } else {
-                                // The selected route must still contain the entered endpoint at pairing time.
-                                Discovery.routeForHost(address, routeInterface);
+                            // Bind the PIN exchange to the exact route chosen during discovery, or
+                            // resolve one unambiguous route for a manually entered private address.
+                            pairingRoute = Discovery.routeForHost(address,
+                                    routeInterface.isEmpty() ? null : routeInterface);
+                            if (selectedPairingRoute[0] != null &&
+                                    !selectedPairingRoute[0].sameRoute(pairingRoute)) {
+                                throw new IOException("Selected route changed before pairing");
                             }
+                            if (selectedPairingRoute[0] != null) pairingRoute = selectedPairingRoute[0];
+                            routeInterface = pairingRoute.interfaceName();
                         } catch (IOException | SecurityException noEligibleRoute) {
                             error = "Select an active private route that contains the sender address";
                             throw new PairingRouteException();
@@ -1230,7 +1237,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
                             throw new PairingRouteException();
                         }
                         LanPairingClient.Result paired = new LanPairingClient(
-                                ProductConnection.pairingEndpoint(address, portText), trust)
+                                ProductConnection.pairingEndpoint(address, portText), trust, pairingRoute)
                                 .pair(normalizedPin);
                         credentialVault.save(address, portText, pem, paired.deviceId, paired.credential,
                                 routeInterface);

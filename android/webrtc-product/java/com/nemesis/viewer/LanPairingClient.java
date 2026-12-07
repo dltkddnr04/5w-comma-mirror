@@ -1,16 +1,12 @@
 package com.nemesis.viewer;
 
 import javax.net.ssl.HttpsURLConnection;
-import javax.net.ssl.SSLContext;
-import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
-import javax.net.ssl.TrustManagerFactory;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.Proxy;
-import java.net.Socket;
 import java.net.URL;
 import java.security.KeyStore;
 import java.util.HashMap;
@@ -22,24 +18,49 @@ public final class LanPairingClient {
     private static final String CLIENT_TYPE = "gen5w";
     private final URL endpoint;
     private final SSLSocketFactory sockets;
+    private final Discovery.NetworkRoute selectedRoute;
+    private final RouteResolver routeResolver;
 
-    public LanPairingClient(String endpoint, KeyStore enrolledTrust) throws Exception {
+    public LanPairingClient(String endpoint, KeyStore enrolledTrust,
+                            Discovery.NetworkRoute selectedRoute) throws Exception {
+        this(endpoint, enrolledTrust, requireEligibleRoute(endpoint, selectedRoute),
+                (host, interfaceName) -> Discovery.routeForHost(host, interfaceName));
+    }
+
+    /** Route resolver injection is package-private for localhost tests; product callers use the OS route table. */
+    LanPairingClient(String endpoint, KeyStore enrolledTrust, Discovery.NetworkRoute selectedRoute,
+                     RouteResolver routeResolver) throws Exception {
         URL parsed = new URL(endpoint);
         if (!"https".equals(parsed.getProtocol()) || parsed.getUserInfo() != null ||
                 parsed.getQuery() != null || parsed.getRef() != null || !"/v1/pair".equals(parsed.getPath()) ||
-                enrolledTrust == null || !privateIPv4OrLoopback(parsed.getHost())) {
-            throw new IllegalArgumentException("Private HTTPS pairing endpoint and enrolled trust are required");
+                enrolledTrust == null || !privateIPv4OrLoopback(parsed.getHost()) || selectedRoute == null ||
+                routeResolver == null) {
+            throw new IllegalArgumentException(
+                    "Private HTTPS pairing endpoint, enrolled trust, and selected route are required");
         }
-        TrustManagerFactory trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-        trust.init(enrolledTrust);
-        SSLContext context = SSLContext.getInstance("TLS");
-        context.init(null, trust.getTrustManagers(), null);
-        sockets = new Tls12Sockets(context.getSocketFactory());
+        sockets = LanOfferClient.boundTlsSocketFactory(enrolledTrust, selectedRoute.localAddress());
+        this.selectedRoute = selectedRoute;
+        this.routeResolver = routeResolver;
         this.endpoint = parsed;
+    }
+
+    private static Discovery.NetworkRoute requireEligibleRoute(String endpoint,
+                                                                Discovery.NetworkRoute selectedRoute)
+            throws Exception {
+        URL parsed = new URL(endpoint);
+        if (selectedRoute == null || !selectedRoute.eligible() || !selectedRoute.containsHost(parsed.getHost())) {
+            throw new IllegalArgumentException("Select an active private route containing the sender");
+        }
+        return selectedRoute;
+    }
+
+    interface RouteResolver {
+        Discovery.NetworkRoute routeForHost(String host, String interfaceName) throws IOException;
     }
 
     public Result pair(String pin) throws IOException {
         byte[] body = pairingRequest(pin);
+        requireSelectedRoute();
         HttpsURLConnection connection = (HttpsURLConnection) endpoint.openConnection(Proxy.NO_PROXY);
         connection.setSSLSocketFactory(sockets);
         connection.setInstanceFollowRedirects(false);
@@ -59,9 +80,19 @@ public final class LanPairingClient {
             if (contentType == null || !"application/json".equalsIgnoreCase(contentType.split(";", 2)[0].trim())) {
                 throw new IOException("pairing response type is invalid");
             }
-            return parsePairingResponse(readBounded(connection.getInputStream()));
+            byte[] response = readBounded(connection.getInputStream());
+            requireSelectedRoute();
+            return parsePairingResponse(response);
         } finally {
             connection.disconnect();
+        }
+    }
+
+    private void requireSelectedRoute() throws IOException {
+        Discovery.NetworkRoute current = routeResolver.routeForHost(endpoint.getHost(), selectedRoute.interfaceName());
+        if (current == null || !selectedRoute.sameRoute(current) ||
+                !selectedRoute.localAddress().equals(current.localAddress())) {
+            throw new IOException("Selected private route changed; pairing was not sent on another interface");
         }
     }
 
@@ -194,24 +225,4 @@ public final class LanPairingClient {
         PairingRejectedException(int status) { super("sender rejected pairing"); this.status = status; }
     }
 
-    private static final class Tls12Sockets extends SSLSocketFactory {
-        private final SSLSocketFactory delegate;
-        Tls12Sockets(SSLSocketFactory delegate) { this.delegate = delegate; }
-        private static Socket configure(Socket socket) throws IOException {
-            SSLSocket ssl = (SSLSocket) socket;
-            boolean supported = false;
-            for (String protocol : ssl.getSupportedProtocols()) supported |= "TLSv1.2".equals(protocol);
-            if (!supported) { socket.close(); throw new IOException("TLS 1.2 is required"); }
-            ssl.setEnabledProtocols(new String[]{"TLSv1.2"});
-            return ssl;
-        }
-        @Override public String[] getDefaultCipherSuites() { return delegate.getDefaultCipherSuites(); }
-        @Override public String[] getSupportedCipherSuites() { return delegate.getSupportedCipherSuites(); }
-        @Override public Socket createSocket() throws IOException { return configure(delegate.createSocket()); }
-        @Override public Socket createSocket(Socket s, String h, int p, boolean close) throws IOException { return configure(delegate.createSocket(s, h, p, close)); }
-        @Override public Socket createSocket(String h, int p) throws IOException { return configure(delegate.createSocket(h, p)); }
-        @Override public Socket createSocket(String h, int p, java.net.InetAddress l, int lp) throws IOException { return configure(delegate.createSocket(h, p, l, lp)); }
-        @Override public Socket createSocket(java.net.InetAddress h, int p) throws IOException { return configure(delegate.createSocket(h, p)); }
-        @Override public Socket createSocket(java.net.InetAddress h, int p, java.net.InetAddress l, int lp) throws IOException { return configure(delegate.createSocket(h, p, l, lp)); }
-    }
 }
