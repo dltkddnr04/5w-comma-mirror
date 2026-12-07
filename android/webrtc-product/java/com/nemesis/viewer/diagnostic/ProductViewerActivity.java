@@ -521,10 +521,6 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
     }
 
     private void reconcile() {
-        reconcileNow();
-    }
-
-    private void reconcileNow() {
         if (video == null) return;
         if (!videoVisible()) {
             detachVideo();
