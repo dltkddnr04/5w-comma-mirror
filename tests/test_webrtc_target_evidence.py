@@ -65,6 +65,72 @@ class ReadOnlyTargetEvidenceTests(unittest.TestCase):
                     with collector._local_probe_guard(helper):
                         self.fail("a probe ran with the Sender approval marker")
 
+    def test_ion_preflight_checks_exact_node_and_effective_open_without_allocating(self):
+        gpu_gid = 44
+        node = SimpleNamespace(st_mode=collector.stat.S_IFCHR | 0o660, st_uid=0,
+                               st_gid=gpu_gid, st_dev=1, st_ino=2, st_rdev=3)
+        with patch.object(collector.grp, "getgrnam", return_value=SimpleNamespace(gr_gid=gpu_gid)), \
+                patch.object(collector.os, "lstat", return_value=node), \
+                patch.object(collector.os, "open", return_value=17) as open_file, \
+                patch.object(collector.os, "fstat", return_value=node), \
+                patch.object(collector.os, "close") as close_file:
+            self.assertIsNone(collector.probe_ion_device_access())
+        self.assertEqual(open_file.call_args.args[0], "/dev/ion")
+        flags = open_file.call_args.args[1]
+        self.assertTrue(flags & os.O_RDWR)
+        self.assertTrue(flags & getattr(os, "O_CLOEXEC", 0))
+        self.assertTrue(flags & getattr(os, "O_NOFOLLOW", 0))
+        close_file.assert_called_once_with(17)
+
+    def test_ion_preflight_rejects_missing_or_wrong_node_before_open(self):
+        with patch.object(collector.grp, "getgrnam", return_value=SimpleNamespace(gr_gid=44)), \
+                patch.object(collector.os, "lstat", side_effect=FileNotFoundError), \
+                patch.object(collector.os, "open") as open_file:
+            with self.assertRaisesRegex(ValueError, "/dev/ion is missing"):
+                collector.probe_ion_device_access()
+            open_file.assert_not_called()
+
+        wrong_nodes = (
+            ("not a character device", SimpleNamespace(st_mode=collector.stat.S_IFREG | 0o660,
+                                                       st_uid=0, st_gid=44)),
+            ("not a character device", SimpleNamespace(st_mode=collector.stat.S_IFLNK | 0o660,
+                                                       st_uid=0, st_gid=44)),
+            ("root:gpu with mode 0660", SimpleNamespace(st_mode=collector.stat.S_IFCHR | 0o660,
+                                                         st_uid=1000, st_gid=44)),
+            ("root:gpu with mode 0660", SimpleNamespace(st_mode=collector.stat.S_IFCHR | 0o660,
+                                                         st_uid=0, st_gid=1000)),
+            ("root:gpu with mode 0660", SimpleNamespace(st_mode=collector.stat.S_IFCHR | 0o600,
+                                                         st_uid=0, st_gid=44)),
+            ("root:gpu with mode 0660", SimpleNamespace(st_mode=collector.stat.S_IFCHR | 0o666,
+                                                         st_uid=0, st_gid=44)),
+        )
+        for message, node in wrong_nodes:
+            with self.subTest(message=message, info=node), \
+                    patch.object(collector.grp, "getgrnam", return_value=SimpleNamespace(gr_gid=44)), \
+                    patch.object(collector.os, "lstat", return_value=node), \
+                    patch.object(collector.os, "open") as open_file:
+                with self.assertRaisesRegex(ValueError, message):
+                    collector.probe_ion_device_access()
+                open_file.assert_not_called()
+
+    def test_ion_preflight_reports_dac_denial_and_detects_replaced_node(self):
+        node = SimpleNamespace(st_mode=collector.stat.S_IFCHR | 0o660, st_uid=0,
+                               st_gid=44, st_dev=1, st_ino=2, st_rdev=3)
+        common = (patch.object(collector.grp, "getgrnam", return_value=SimpleNamespace(gr_gid=44)),
+                  patch.object(collector.os, "lstat", return_value=node))
+        with common[0], common[1], patch.object(collector.os, "open", side_effect=PermissionError):
+            with self.assertRaisesRegex(ValueError, "effective O_RDWR access.*denied"):
+                collector.probe_ion_device_access()
+
+        replaced = SimpleNamespace(st_mode=collector.stat.S_IFCHR | 0o660, st_uid=0,
+                                   st_gid=44, st_dev=1, st_ino=9, st_rdev=3)
+        with common[0], common[1], patch.object(collector.os, "open", return_value=17), \
+                patch.object(collector.os, "fstat", return_value=replaced), \
+                patch.object(collector.os, "close") as close_file:
+            with self.assertRaisesRegex(ValueError, "changed or has unexpected ownership"):
+                collector.probe_ion_device_access()
+            close_file.assert_called_once_with(17)
+
     def test_supervised_probe_uses_one_three_frame_session_and_waits_for_idr(self):
         from scripts import stage_webrtc_sender as stager
         from scripts import verify_webrtc_sender_bundle as verifier
@@ -79,6 +145,15 @@ class ReadOnlyTargetEvidenceTests(unittest.TestCase):
         stdout += self._cmro(2, captured=captured[1], epoch=epoch, sequence=2, payload=pframe)
         stdout += self._cmro(2, captured=captured[2], epoch=epoch, sequence=3, payload=pframe)
         calls = []
+        probe_order = []
+
+        def ion_preflight():
+            probe_order.append("ion")
+
+        def activation_probes(_report):
+            probe_order.append("v4l2-and-other-probes")
+            return {"v4l2": {"driver": "msm_vidc_driver", "card": "msm_vidc_venc",
+                             "input_format": "NV12", "output_format": "H264"}}
 
         def fake_run(command, **kwargs):
             calls.append((command, kwargs))
@@ -111,9 +186,8 @@ class ReadOnlyTargetEvidenceTests(unittest.TestCase):
             return SimpleNamespace(returncode=0, stdout=stdout)
 
         with patch.object(collector, "collect", return_value=self._target_report()), \
-                patch.object(collector, "_live_activation_probes", return_value={
-                    "v4l2": {"driver": "msm_vidc_driver", "card": "msm_vidc_venc",
-                             "input_format": "NV12", "output_format": "H264"}}), \
+                patch.object(collector, "probe_ion_device_access", side_effect=ion_preflight), \
+                patch.object(collector, "_live_activation_probes", side_effect=activation_probes), \
                 patch.object(collector.platform, "system", return_value="Linux"), \
                 patch.object(collector.platform, "machine", return_value="aarch64"), \
                 patch.object(collector.os, "geteuid", return_value=1000), \
@@ -131,6 +205,7 @@ class ReadOnlyTargetEvidenceTests(unittest.TestCase):
                 confirm_no_other_encoder_session=True)
 
         self.assertEqual(len(calls), 1)
+        self.assertEqual(probe_order, ["ion", "v4l2-and-other-probes"])
         self.assertEqual(observation["encoder"]["sps_profile"], "ConstrainedBaseline")
         self.assertEqual(observation["encoder"]["entropy"], "CAVLC")
         self.assertTrue(observation["encoder"]["one_session_output_verified"])
@@ -153,7 +228,8 @@ class ReadOnlyTargetEvidenceTests(unittest.TestCase):
                   patch.object(stager, "validate_encoder_binary"),
                   patch.object(native_v4l2_backend, "validate_helper_runtime", return_value=Path("/data/5w-comma-mirror-webrtc/bin/msm-v4l2-encoder-helper")),
                   patch.object(collector, "_sha256_file", return_value="a" * 64),
-                  patch.object(collector, "_local_probe_guard", side_effect=lambda _helper: nullcontext()))
+                  patch.object(collector, "_local_probe_guard", side_effect=lambda _helper: nullcontext()),
+                  patch.object(collector, "probe_ion_device_access"))
         with patch.object(collector.subprocess, "run") as run:
             with self.assertRaisesRegex(ValueError, "confirmations"):
                 collector.run_single_synthetic_encoder_session(
@@ -169,6 +245,7 @@ class ReadOnlyTargetEvidenceTests(unittest.TestCase):
                 patch.object(collector.platform, "machine", return_value="aarch64"), \
                 patch.object(collector.os, "geteuid", return_value=1000), \
                 patch.object(collector.os, "getegid", return_value=44), \
+                patch.object(collector, "probe_ion_device_access"), \
                 patch.object(collector.subprocess, "run") as run:
             with self.assertRaisesRegex(ValueError, "does not match the pinned encoder"):
                 collector.run_single_synthetic_encoder_session(
@@ -176,14 +253,14 @@ class ReadOnlyTargetEvidenceTests(unittest.TestCase):
                     confirm_no_other_encoder_session=True)
             run.assert_not_called()
 
-        with common[0], common[1], common[2], common[3], common[4], common[5], common[6], common[7], common[8], common[9], common[10], \
+        with common[0], common[1], common[2], common[3], common[4], common[5], common[6], common[7], common[8], common[9], common[10], common[11], \
                 patch.object(collector.subprocess, "run", return_value=SimpleNamespace(returncode=2, stdout=b"")):
             with self.assertRaisesRegex(ValueError, "rejected"):
                 collector.run_single_synthetic_encoder_session(
                     "b" * 64, reviewed_agnos_release="20.6", confirm_parked=True,
                     confirm_no_other_encoder_session=True)
 
-        with common[0], common[1], common[2], common[3], common[4], common[5], common[6], common[7], common[8], common[9], common[10], \
+        with common[0], common[1], common[2], common[3], common[4], common[5], common[6], common[7], common[8], common[9], common[10], common[11], \
                 patch.object(collector.subprocess, "run", side_effect=subprocess.TimeoutExpired("helper", 8)):
             with self.assertRaisesRegex(ValueError, "eight-second deadline"):
                 collector.run_single_synthetic_encoder_session(
@@ -197,7 +274,7 @@ class ReadOnlyTargetEvidenceTests(unittest.TestCase):
             epoch="probe-0123456789abcdef",
             config=b"\x00\x00\x00\x01\x67\x42\xe0\x1f\x01\x00\x00\x00\x01\x68\xce")
         captured_values = (1_234_567_890_000, 1_234_617_890_000, 1_234_667_890_000)
-        with common[0], common[1], common[2], common[3], common[4], common[5], common[6], common[7], common[8], common[9], common[10], \
+        with common[0], common[1], common[2], common[3], common[4], common[5], common[6], common[7], common[8], common[9], common[10], common[11], \
                 patch.object(collector.time, "monotonic_ns", side_effect=captured_values), \
                 patch.object(collector.time, "sleep"), \
                 patch.object(collector.uuid, "uuid4", return_value=SimpleNamespace(hex="0123456789abcdef")), \
@@ -206,6 +283,23 @@ class ReadOnlyTargetEvidenceTests(unittest.TestCase):
                 collector.run_single_synthetic_encoder_session(
                     "b" * 64, reviewed_agnos_release="20.6", confirm_parked=True,
                     confirm_no_other_encoder_session=True)
+
+    def test_supervised_probe_stops_before_v4l2_or_session_when_ion_preflight_fails(self):
+        with patch.object(collector, "collect", return_value=self._target_report()), \
+                patch.object(collector.platform, "system", return_value="Linux"), \
+                patch.object(collector.platform, "machine", return_value="aarch64"), \
+                patch.object(collector.os, "geteuid", return_value=1000), \
+                patch.object(collector.os, "getegid", return_value=44), \
+                patch.object(collector, "probe_ion_device_access",
+                             side_effect=ValueError("AGNOS ION preflight: missing")), \
+                patch.object(collector, "_live_activation_probes") as later_probes, \
+                patch.object(collector.subprocess, "run") as helper_run:
+            with self.assertRaisesRegex(ValueError, "AGNOS ION preflight: missing"):
+                collector.run_single_synthetic_encoder_session(
+                    "b" * 64, reviewed_agnos_release="20.6", confirm_parked=True,
+                    confirm_no_other_encoder_session=True)
+            later_probes.assert_not_called()
+            helper_run.assert_not_called()
 
     def _fixture(self, base):
         root = Path(base)

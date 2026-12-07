@@ -68,6 +68,7 @@ V4L2_BUF_TYPE_CAPTURE_MPLANE = 9
 V4L2_BUF_TYPE_OUTPUT_MPLANE = 10
 V4L2_NV12 = int.from_bytes(b"NV12", "little")
 V4L2_H264 = int.from_bytes(b"H264", "little")
+ION_DEVICE = "/dev/ion"
 
 
 def _entry(status: str, reason: str, value=None, **details) -> dict:
@@ -310,6 +311,54 @@ def probe_v4l2_readonly() -> dict:
             raise ValueError("pinned V4L2 node lacks required NV12/H264 multi-planar formats")
         return {"driver": driver, "card": card, "input_format": "NV12", "output_format": "H264",
                 "read_only_query_succeeded": True}
+    finally:
+        os.close(fd)
+
+
+def probe_ion_device_access() -> None:
+    """Require the pinned AGNOS ION node to be safely openable, without allocating.
+
+    AGNOS 20.6 provisions /dev/ion as root:gpu 0660. This is only an early DAC
+    and node-identity check; the later native helper's real ION allocation and
+    encode remains the capability gate.
+    """
+    try:
+        gpu_gid = grp.getgrnam("gpu").gr_gid
+    except KeyError as exc:
+        raise ValueError("AGNOS ION preflight: expected gpu group is unavailable") from exc
+
+    try:
+        before = os.lstat(ION_DEVICE)
+    except FileNotFoundError as exc:
+        raise ValueError("AGNOS ION preflight: /dev/ion is missing") from exc
+    except OSError as exc:
+        raise ValueError("AGNOS ION preflight: cannot inspect /dev/ion") from exc
+
+    def expected_node(info):
+        return (stat.S_ISCHR(info.st_mode) and info.st_uid == 0
+                and info.st_gid == gpu_gid and stat.S_IMODE(info.st_mode) == 0o660)
+
+    if not stat.S_ISCHR(before.st_mode):
+        raise ValueError("AGNOS ION preflight: /dev/ion is not a character device")
+    if before.st_uid != 0 or before.st_gid != gpu_gid or stat.S_IMODE(before.st_mode) != 0o660:
+        raise ValueError("AGNOS ION preflight: /dev/ion must be owned by root:gpu with mode 0660")
+
+    flags = os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(ION_DEVICE, flags)
+    except PermissionError as exc:
+        raise ValueError("AGNOS ION preflight: effective O_RDWR access to /dev/ion is denied") from exc
+    except OSError as exc:
+        raise ValueError("AGNOS ION preflight: /dev/ion cannot be opened O_RDWR") from exc
+    try:
+        try:
+            opened = os.fstat(fd)
+        except OSError as exc:
+            raise ValueError("AGNOS ION preflight: cannot verify opened /dev/ion") from exc
+        identity_before = (before.st_dev, before.st_ino, before.st_rdev)
+        identity_opened = (opened.st_dev, opened.st_ino, opened.st_rdev)
+        if identity_opened != identity_before or not expected_node(opened):
+            raise ValueError("AGNOS ION preflight: /dev/ion changed or has unexpected ownership")
     finally:
         os.close(fd)
 
@@ -664,6 +713,7 @@ def run_single_synthetic_encoder_session(bundle_manifest_sha256: str, *,
         raise ValueError("target is not the pinned comma/AGNOS sender environment")
     if os.geteuid() != measured("service_uid") or os.getegid() != measured("service_gid"):
         raise ValueError("one-session probe must run as the measured comma service account")
+    probe_ion_device_access()
     probes = _live_activation_probes(report)
     if (probes["v4l2"].get("driver") != EXPECTED_ENCODER["driver"]
             or probes["v4l2"].get("card") != EXPECTED_ENCODER["card"]

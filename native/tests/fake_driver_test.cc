@@ -8,10 +8,15 @@
 namespace {
 std::vector<unsigned long> seen;
 std::map<uint32_t, int32_t> controls;
+std::map<int32_t, size_t> ion_allocations;
+std::map<int32_t, int> ion_shared_fds;
+std::vector<int> exported_dma_buf_fds;
+int32_t next_ion_handle=1;
 unsigned int poll_calls=0, capture_eagain=0;
 uint32_t fake_rate_num=2, fake_rate_den=40;
 uint32_t fake_buffer_count=3;
 bool clamp_bitrate_control=false;
+bool fail_ion_alloc=false, fail_ion_share=false;
 uint32_t reject_bitrate_value=0, clamp_runtime_bitrate_value=0, fail_bitrate_value=0;
 unsigned int iframe_control_writes=0, bitrate_control_writes=0;
 std::array<unsigned long,kBuffers> capture_userptrs{};
@@ -20,7 +25,40 @@ bool emit_recovery_idr=false;
 unsigned int recovery_output_index=0;
 int fake_ioctl(int, unsigned long req, void *arg) {
   seen.push_back(req);
-  if (req == VIDIOC_QUERYCAP) {
+  if (req == kIonIocAlloc) {
+    auto *a=static_cast<IonAllocationData *>(arg);
+    assert(a->len && a->len <= kMaxSessionMemory);
+    assert(a->align == 4096);
+    assert(a->heap_id_mask == kIonSystemHeapMask);
+    assert(a->flags == kIonFlagCached);
+    if (fail_ion_alloc) { errno=ENODEV; return -1; }
+    a->handle=next_ion_handle++;
+    ion_allocations[a->handle]=a->len;
+  } else if (req == kIonIocShare) {
+    auto *s=static_cast<IonFdData *>(arg);
+    auto allocation=ion_allocations.find(s->handle);
+    assert(allocation!=ion_allocations.end());
+    if (fail_ion_share) { errno=ENOTTY; return -1; }
+    char path[]="/tmp/cmirror-fake-ion-XXXXXX";
+    int shared_fd=mkstemp(path);
+    assert(shared_fd>=0);
+    assert(unlink(path)==0);
+    assert(ftruncate(shared_fd,off_t(allocation->second))==0);
+    s->fd=shared_fd;
+    ion_shared_fds[s->handle]=shared_fd;
+    exported_dma_buf_fds.push_back(shared_fd);
+  } else if (req == kIonIocFree) {
+    auto *h=static_cast<IonHandleData *>(arg);
+    auto allocation=ion_allocations.find(h->handle);
+    assert(allocation!=ion_allocations.end());
+    auto shared=ion_shared_fds.find(h->handle);
+    if (shared!=ion_shared_fds.end()) {
+      errno=0;
+      assert(fcntl(shared->second,F_GETFD)==-1 && errno==EBADF);
+      ion_shared_fds.erase(shared);
+    }
+    ion_allocations.erase(allocation);
+  } else if (req == VIDIOC_QUERYCAP) {
     auto *c = static_cast<v4l2_capability *>(arg);
     strcpy(reinterpret_cast<char *>(c->driver), "msm_vidc_driver");
     strcpy(reinterpret_cast<char *>(c->card), "msm_vidc_venc");
@@ -68,6 +106,8 @@ int fake_ioctl(int, unsigned long req, void *arg) {
     assert(b->length == 1);
     assert(b->m.planes[0].m.userptr != 0);
     assert(b->m.planes[0].reserved[0] > 0);
+    assert(std::find(exported_dma_buf_fds.begin(),exported_dma_buf_fds.end(),
+                     int(b->m.planes[0].reserved[0]))!=exported_dma_buf_fds.end());
     if (b->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
       assert(b->index < capture_userptrs.size());
       capture_userptrs[b->index]=b->m.planes[0].m.userptr;
@@ -118,6 +158,7 @@ int main() {
   a.width=640; a.height=360; a.stride=640; a.uv_offset=640*360;
   a.out_width=640; a.out_height=360; a.fps=20; a.bitrate=1000000;
   Device d; d.fd=9;
+  d.ion.fd=99; // injected ION client descriptor; no target /dev/ion access
   d.check_driver();
   d.configure(a);
   d.start();
@@ -125,6 +166,8 @@ int main() {
   assert(std::count(seen.begin(), seen.end(), VIDIOC_S_FMT) == 2);
   assert(std::count(seen.begin(), seen.end(), VIDIOC_REQBUFS) == 2);
   assert(std::count(seen.begin(), seen.end(), VIDIOC_QBUF) == 3); // capture buffers prequeued
+  assert(std::count(seen.begin(), seen.end(), kIonIocAlloc) == 6);
+  assert(std::count(seen.begin(), seen.end(), kIonIocShare) == 6);
   assert(std::count(seen.begin(), seen.end(), VIDIOC_STREAMON) == 2);
   assert(controls[V4L2_CID_MPEG_VIDEO_H264_PROFILE] == V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE);
   assert(controls[V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE] == V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CAVLC);
@@ -159,14 +202,35 @@ int main() {
   auto rate=std::find(seen.begin(),seen.end(),VIDIOC_S_PARM);
   assert(rate!=seen.end() && std::distance(rate,std::find(rate,seen.end(),VIDIOC_S_FMT))==1);
   d.stop(); d.fd=-1;
+  d.inputs.clear(); d.outputs.clear();
+  assert(ion_allocations.empty() && ion_shared_fds.empty());
+  d.ion.fd=-1; // do not close the synthetic descriptor
   // A silent hardware clamp followed by a failed restore is not acknowledged:
   // the caller observes helper termination and retires only this encoder.
-  Device unrestoreable; unrestoreable.fd=15; unrestoreable.check_driver(); unrestoreable.configure(a);
+  Device unrestoreable; unrestoreable.fd=15; unrestoreable.ion.fd=98; unrestoreable.check_driver(); unrestoreable.configure(a);
   clamp_runtime_bitrate_value=2500000; fail_bitrate_value=a.bitrate;
   bool restore_rejected=false;
   try { unrestoreable.set_bitrate(2500000,observed_rate); } catch (const std::runtime_error &) { restore_rejected=true; }
   assert(restore_rejected && unrestoreable.bitrate==a.bitrate);
   clamp_runtime_bitrate_value=0; fail_bitrate_value=0; unrestoreable.fd=-1;
+  unrestoreable.inputs.clear(); unrestoreable.outputs.clear();
+  assert(ion_allocations.empty() && ion_shared_fds.empty());
+  unrestoreable.ion.fd=-1;
+
+  // The existing fake driver verifies the real helper's ION request/ownership
+  // path and that failed DMA-BUF export releases the originating ION handle.
+  IonAllocator failed_allocation; failed_allocation.fd=97;
+  fail_ion_alloc=true;
+  bool allocation_rejected=false;
+  try { (void)failed_allocation.allocate(4096); } catch (const std::runtime_error &) { allocation_rejected=true; }
+  fail_ion_alloc=false;
+  assert(allocation_rejected && ion_allocations.empty());
+  fail_ion_share=true;
+  bool export_rejected=false;
+  try { (void)failed_allocation.allocate(4096); } catch (const std::runtime_error &) { export_rejected=true; }
+  fail_ion_share=false;
+  assert(export_rejected && ion_allocations.empty() && ion_shared_fds.empty());
+  failed_allocation.fd=-1;
   InputFrame black; black.pixels.assign(16, 0);
   uint8_t yuv[6]{}; rgba_to_nv12(black,2,2,2,4,8,yuv);
   assert(yuv[0]==16 && yuv[1]==16 && yuv[2]==16 && yuv[3]==16 && yuv[4]==128 && yuv[5]==128);

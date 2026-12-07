@@ -85,6 +85,34 @@ enum class Format : uint8_t { kRgba = 1, kNv12 = 2 };
 enum class Profile : uint8_t { kPrimary = 0, kSecondary = 1 };
 enum class OutKind : uint8_t { kConfig = 0, kIdr = 1, kP = 2 };
 
+// AGNOS 20.6's pinned MSM VIDC importer requires a DMA-BUF file descriptor in
+// plane.reserved[0]. POSIX shm_open() produces an ordinary tmpfs fd and cannot
+// pass that import. Use the target's pinned Android ION UAPI to allocate from
+// its non-secure system heap and export a DMA-BUF fd with ION_IOC_SHARE.
+// ABI definitions below match drivers/staging/android/uapi/ion.h and
+// drivers/staging/android/uapi/msm_ion.h at kernel e88ac80c; keeping these
+// minimal definitions here avoids depending on an unpinned libion package.
+struct IonAllocationData {
+  size_t len;
+  size_t align;
+  uint32_t heap_id_mask;
+  uint32_t flags;
+  int32_t handle;
+};
+struct IonFdData { int32_t handle; int32_t fd; };
+struct IonHandleData { int32_t handle; };
+static_assert(sizeof(void *) == 8 && sizeof(IonAllocationData) == 32 &&
+              sizeof(IonFdData) == 8 && sizeof(IonHandleData) == 4,
+              "ION ioctl layout must match the pinned 64-bit AGNOS ABI");
+constexpr unsigned long kIonIocAlloc = _IOWR('I', 0, IonAllocationData);
+constexpr unsigned long kIonIocFree = _IOWR('I', 1, IonHandleData);
+constexpr unsigned long kIonIocShare = _IOWR('I', 4, IonFdData);
+// MSM's allocation mask is indexed by heap ID, not generic ION heap type.
+constexpr uint32_t kIonSystemHeapId = 25;
+constexpr uint32_t kIonSystemHeapMask = uint32_t(1) << kIonSystemHeapId;
+// The pinned VIDC QBUF/DQBUF path performs the matching ION cache operations.
+constexpr uint32_t kIonFlagCached = 1;
+
 struct Args {
   std::string device = "/dev/v4l/by-path/platform-aa00000.qcom_vidc-video-index1";
   std::string feed;
@@ -105,29 +133,6 @@ struct InputCommand {
   enum class Kind { kFrame, kSetBitrate } kind = Kind::kFrame;
   InputFrame frame;
   BitrateControl control;
-};
-
-struct Buffer {
-  int fd = -1;
-  uint8_t *map = nullptr;
-  size_t size = 0;
-  Buffer() = default;
-  Buffer(const Buffer &) = delete;
-  Buffer &operator=(const Buffer &) = delete;
-  Buffer(Buffer &&other) noexcept { *this = std::move(other); }
-  Buffer &operator=(Buffer &&other) noexcept {
-    if (this != &other) {
-      reset(); fd = other.fd; map = other.map; size = other.size;
-      other.fd = -1; other.map = nullptr; other.size = 0;
-    }
-    return *this;
-  }
-  ~Buffer() { reset(); }
-  void reset() {
-    if (map && size) munmap(map, size);
-    if (fd >= 0) close(fd);
-    fd = -1; map = nullptr; size = 0;
-  }
 };
 
 uint16_t be16(const uint8_t *p) { return (uint16_t(p[0]) << 8) | p[1]; }
@@ -174,6 +179,85 @@ bool ioctl_retry(int fd, unsigned long request, void *arg) {
   do { rc = ioctl_hook(fd, request, arg); } while (rc < 0 && errno == EINTR);
   return rc == 0;
 }
+
+struct Buffer {
+  // fd is the exported DMA-BUF, not the ION client fd or opaque ION handle.
+  int fd = -1;
+  int ion_client_fd = -1;  // borrowed from Device::ion; Device outlives buffers
+  int32_t ion_handle = -1; // owned by this Buffer through ION_IOC_FREE
+  uint8_t *map = nullptr;
+  size_t size = 0;
+  Buffer() = default;
+  Buffer(const Buffer &) = delete;
+  Buffer &operator=(const Buffer &) = delete;
+  Buffer(Buffer &&other) noexcept { *this = std::move(other); }
+  Buffer &operator=(Buffer &&other) noexcept {
+    if (this != &other) {
+      reset();
+      fd = other.fd; ion_client_fd = other.ion_client_fd;
+      ion_handle = other.ion_handle; map = other.map; size = other.size;
+      other.fd = -1; other.ion_client_fd = -1; other.ion_handle = -1;
+      other.map = nullptr; other.size = 0;
+    }
+    return *this;
+  }
+  ~Buffer() { reset(); }
+  void reset() {
+    if (map && size) munmap(map, size);
+    if (fd >= 0) close(fd);
+    fd = -1; map = nullptr; size = 0;
+    if (ion_client_fd >= 0 && ion_handle >= 0) {
+      IonHandleData data{ion_handle};
+      // The exported dma-buf reference was closed above; release the
+      // originating client handle after V4L2 streams have been stopped.
+      (void)ioctl_retry(ion_client_fd, kIonIocFree, &data);
+    }
+    ion_client_fd = -1; ion_handle = -1;
+  }
+};
+
+[[noreturn]] void fail(const std::string &message);
+
+struct IonAllocator {
+  int fd = -1;
+  IonAllocator() = default;
+  IonAllocator(const IonAllocator &) = delete;
+  IonAllocator &operator=(const IonAllocator &) = delete;
+  ~IonAllocator() { if (fd >= 0) close(fd); }
+
+  void open_if_needed() {
+    if (fd >= 0) return;
+    fd = open("/dev/ion", O_RDWR | O_CLOEXEC);
+    if (fd < 0) fail("cannot open the pinned MSM ION allocator");
+  }
+
+  Buffer allocate(size_t size) {
+    if (!size || size > kMaxSessionMemory) fail("invalid ION buffer size");
+    open_if_needed();
+    Buffer b;
+    b.ion_client_fd = fd;
+    IonAllocationData allocation{};
+    allocation.len = size;
+    allocation.align = 4096;
+    allocation.heap_id_mask = kIonSystemHeapMask;
+    allocation.flags = kIonFlagCached;
+    allocation.handle = -1;
+    if (!ioctl_retry(fd, kIonIocAlloc, &allocation) || allocation.handle < 0)
+      fail("ION system-heap allocation failed");
+    b.ion_handle = allocation.handle;
+
+    IonFdData share{allocation.handle, -1};
+    if (!ioctl_retry(fd, kIonIocShare, &share) || share.fd < 0)
+      fail("ION DMA-BUF export failed");
+    b.fd = share.fd;
+
+    void *p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, b.fd, 0);
+    if (p == MAP_FAILED) fail("cannot map the exported ION DMA-BUF");
+    b.map = static_cast<uint8_t *>(p);
+    b.size = size;
+    return b;
+  }
+};
 
 [[noreturn]] void fail(const std::string &message) { throw std::runtime_error(message); }
 
@@ -261,20 +345,11 @@ InputCommand read_command(const Args &a, bool &eof) {
   fail("unknown native input record magic");
 }
 
-Buffer make_buffer(size_t size) {
-  static uint64_t serial = 0;
-  char name[64]; snprintf(name, sizeof(name), "/cmirror-%ld-%llu", long(getpid()), (unsigned long long)++serial);
-  Buffer b; b.fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-  if (b.fd < 0) fail("cannot allocate private shared buffer");
-  shm_unlink(name);
-  if (ftruncate(b.fd, off_t(size)) < 0) fail("cannot size shared buffer");
-  void *p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, b.fd, 0);
-  if (p == MAP_FAILED) fail("cannot map shared buffer");
-  b.map = static_cast<uint8_t *>(p); b.size = size; return b;
-}
-
 struct Device {
   int fd = -1;
+  // Declared before the pools so exported fds/ION handles are released before
+  // the client fd closes during Device destruction.
+  IonAllocator ion;
   uint32_t in_stride = 0, in_uv = 0;
   size_t in_bytes = 0, out_bytes = 0, cap_bytes = 0;
   std::vector<Buffer> inputs, outputs;
@@ -353,7 +428,7 @@ struct Device {
   void allocate(uint32_t type, size_t size, std::vector<Buffer> &buffers, uint32_t planes) {
     v4l2_requestbuffers req{}; req.type = type; req.memory = V4L2_MEMORY_USERPTR; req.count = kBuffers;
     if (!ioctl_retry(fd, VIDIOC_REQBUFS, &req) || req.count < 2 || req.count > kBuffers) fail("USERPTR buffer count exceeds bounded session pool");
-    for (uint32_t i = 0; i < req.count; ++i) buffers.push_back(make_buffer(size));
+    for (uint32_t i = 0; i < req.count; ++i) buffers.push_back(ion.allocate(size));
     if (type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
       for (uint32_t i = 0; i < buffers.size(); ++i) queue(type, buffers[i], i, planes, size, 0, 0, false);
     }

@@ -21,8 +21,9 @@ Build on the intended Linux sysroot with `native/build_v4l2_encoder.sh`. The
 source uses system Linux UAPI headers; C++ runtimes are linked statically and
 remaining ELF dependencies are checked and printed. A Linux fake-driver test is
 `native/run_fake_driver_test.sh`; it injects ioctl results, checks the ioctl
-order, and inspects USERPTR plus `plane.reserved[0]`. It does not model the
-Qualcomm kernel and is not hardware acceptance.
+order, models ION allocate/share/free ownership, and checks USERPTR plus
+`plane.reserved[0]` carries the exported descriptor. It does not model the
+Qualcomm kernel or act as a DMA-BUF exporter and is not hardware acceptance.
 
 ## Process protocol
 
@@ -32,7 +33,7 @@ is opened by this helper. One input is in flight; the helper does not discard
 dependent H.264 pictures. Signal `SIGUSR1` coalesces a keyframe request and
 issues `V4L2_CID_MPEG_VIDC_VIDEO_REQUEST_IFRAME` at the next input boundary.
 `SIGTERM`, `SIGINT`, or stdin EOF stop streams and release the V4L2 fd and
-private shared-memory buffers.
+exported DMA-BUF fds, ION handles, and the ION client fd.
 
 Invocation:
 
@@ -71,10 +72,24 @@ The helper compares V4L2's microsecond `timeval` echo with the input capture
 time (delta under 1 microsecond) and emits the original nanosecond timestamp,
 not a reconstructed timestamp. This follows the pinned caller's
 `timestamp_eof/1000` input and echo assertion. The Qualcomm `reserved[0]`
-file-descriptor convention and one-plane USERPTR lifetime follow the pinned
-V4LEncoder, while actual supported formats, downscaling, controls, profile,
-keyframe response, multi-session limits, and recorder coexistence still
-require a parked test on the target AGNOS/kernel.
+fd-import convention and one-plane USERPTR lifetime were checked against
+AGNOS 20.6 kernel commit
+[`e88ac80cc893f8d1808be58affdfc8c638e6b898`](https://github.com/commaai/agnos-kernel-sdm845/tree/e88ac80cc893f8d1808be58affdfc8c638e6b898).
+The pinned VIDC importer requires a DMA-BUF fd, so POSIX `shm_open` is not a
+compatible backing fd. The helper uses the kernel's ION allocation/share UAPI
+on non-secure system heap ID 25. This is source-backed, not live target
+validation: `/dev/ion` node presence/permissions, actual allocation success,
+supported formats, downscaling, controls, profile, keyframe response,
+multi-session limits, and recorder coexistence still require a parked test on
+the target AGNOS/kernel. AGNOS 20.6's pinned boot setup assigns `/dev/ion` to
+`gpu:0660`, and its `comma` account is configured in the `gpu` supplementary
+group. The explicit one-session encoder-proof command checks that expected node
+metadata and the current `comma` process's O_RDWR permission before V4L2
+session setup; it does not change permissions or allocate through the preflight.
+The subsequent synthetic helper run remains the only check of actual ION
+allocation and VIDC import. The existing fake-driver test models ION
+allocate/share/free and fd lifetime; it is not a DMA-BUF exporter or Qualcomm
+driver emulator.
 
 This helper is used only by the WebRTC sender package. The helper itself does
 not install or activate a service. No Driver feed or remote input is supported.
