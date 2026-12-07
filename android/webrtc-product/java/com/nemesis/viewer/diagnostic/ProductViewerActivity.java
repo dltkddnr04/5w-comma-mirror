@@ -1210,23 +1210,24 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
             dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(false);
             discoveryStatus.setText("Pairing over verified HTTPS…");
+            final String routeInterfaceAtClick = enrolledRouteInterface[0];
+            final Discovery.NetworkRoute routeAtClick = selectedPairingRoute[0];
             try {
                 pairingWorker.execute(() -> {
                     ProductConnection enrolled = null;
                     String error = null;
                     try {
-                        String routeInterface = enrolledRouteInterface[0];
+                        String routeInterface = routeInterfaceAtClick;
                         Discovery.NetworkRoute pairingRoute;
                         try {
                             // Bind the PIN exchange to the exact route chosen during discovery, or
                             // resolve one unambiguous route for a manually entered private address.
                             pairingRoute = Discovery.routeForHost(address,
                                     routeInterface.isEmpty() ? null : routeInterface);
-                            if (selectedPairingRoute[0] != null &&
-                                    !selectedPairingRoute[0].sameRoute(pairingRoute)) {
+                            if (routeAtClick != null && !routeAtClick.sameRoute(pairingRoute)) {
                                 throw new IOException("Selected route changed before pairing");
                             }
-                            if (selectedPairingRoute[0] != null) pairingRoute = selectedPairingRoute[0];
+                            if (routeAtClick != null) pairingRoute = routeAtClick;
                             routeInterface = pairingRoute.interfaceName();
                         } catch (IOException | SecurityException noEligibleRoute) {
                             error = "Select an active private route that contains the sender address";
