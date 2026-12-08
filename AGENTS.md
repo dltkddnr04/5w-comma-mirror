@@ -1,7 +1,9 @@
-# 5W Comma Mirror
+# naru mirror
 
-Preserve the final ZoomPilot render in an unprivileged Android viewer for parked evaluation. Keep transport and encoding out of the UI thread. Keep frame queues and retry work bounded. Only display fresh frames. Do not alter driving models, vehicle control, Panda, CAN, vehicle UI priorities or display restrictions. Do not implement remote input or modify stock system files.
+정차 상태 검증을 위한 비특권 Android 뷰어에서 ZoomPilot의 최종 렌더링 결과를 보존합니다. 전송과 인코딩은 UI 스레드에서 분리하고 프레임 큐 및 재시도 작업량을 제한합니다. 최신 프레임만 표시합니다. 주행 모델, 차량 제어, Panda, CAN, 차량 UI 우선순위 및 디스플레이 제한을 변경하지 않습니다. 원격 입력을 구현하거나 순정 시스템 파일을 수정하지 않습니다.
 
-Use the checked-in workflow for Java/Android builds and APK verification. Run `python3 -m unittest discover -s tests -v` for the transport checks. Build the archives with `python3 scripts/package.py <signed-apk>`.
+Java/Android 빌드와 APK 검증에는 저장소의 워크플로를 사용합니다. 전송 검사는 `python3 -m unittest discover -s tests -v`로 실행합니다. 아카이브는 `python3 scripts/package.py <signed-apk>`로 빌드합니다.
 
-Treat software acceptance and hardware acceptance as independent gates. Software acceptance requires a built, verified APK and Manager archive, automated protocol and emulator checks and a downloadable CI artifact. Hardware acceptance requires parked tests on the named devices, including OEM UI priority and rollback.
+소프트웨어 인수와 실기기 인수를 독립적인 검증 단계로 취급합니다. 소프트웨어 인수에는 빌드 및 검증된 APK와 Manager 아카이브, 자동화된 프로토콜·에뮬레이터 검사 및 다운로드 가능한 CI 산출물이 필요합니다. 실기기 인수에는 명시된 기기에서의 정차 시험이 필요하며 순정 UI 우선순위 및 롤백도 포함합니다.
+
+자체 작성 README 및 기술 문서의 기본 언어는 한국어입니다. 명령어, 코드 식별자, 경로, 외부 출처와 라이선스 원문은 보존하고 구현 상태와 검증 근거를 번역 과정에서 변경하지 않습니다.
