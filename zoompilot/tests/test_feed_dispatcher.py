@@ -419,6 +419,40 @@ class NativeAdmissionBackoffTests(unittest.TestCase):
             self.assertLessEqual(dispatcher.admission_snapshot()["encoder_processes"], 1)
             dispatcher.close()
 
+    def test_available_slot_starts_one_primary_while_other_primary_waits(self):
+        class SlowReapSession(self.NativeSession):
+            instances = []
+
+            def close(self):
+                self.closed = True
+
+        coordinator = FakeCoordinator({
+            "ui": [raw_ui(1)],
+            "wide": [raw_nv12("wide", 1)],
+            "narrow": [raw_nv12("narrow", 1), raw_nv12("narrow", 2)],
+        })
+        dispatcher = self.make_dispatcher(coordinator)
+        self.addCleanup(dispatcher.close)
+        with (patch.object(dispatcher, "_encoder_capacity", return_value=2),
+              patch("zoompilot.feed_dispatcher.NativeV4L2Session", SlowReapSession)):
+            dispatcher.reconcile(profile_demand(("ui", "primary", 1)))
+            dispatcher.dispatch_once()
+            previous = SlowReapSession.instances[0]
+
+            dispatcher.reconcile(profile_demand(("wide", "primary", 1), ("narrow", "primary", 1)))
+            self.assertTrue(previous.closed)
+            self.assertFalse(previous.reaped)
+            dispatcher.dispatch_once()
+            self.assertEqual([s.feed_id for s in SlowReapSession.instances], ["ui", "wide"])
+            self.assertEqual(dispatcher.admission_snapshot()["encoder_processes"], 2)
+            self.assertEqual(self.decision_map(dispatcher)[("narrow", "primary")]["encoder_state"],
+                             "waiting_for_reap")
+
+            previous.is_reaped = True
+            dispatcher.dispatch_once()
+            self.assertEqual([s.feed_id for s in SlowReapSession.instances], ["ui", "wide", "narrow"])
+            self.assertEqual(dispatcher.admission_snapshot()["encoder_processes"], 2)
+
     def test_startup_pli_is_satisfied_by_first_idr_before_signalling_helper(self):
         class StartupSession(self.NativeSession):
             instances = []

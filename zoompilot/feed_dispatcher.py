@@ -1135,8 +1135,6 @@ class FeedDispatcher:
                     encoder_state = "waiting_for_primary"
                 elif process_count >= capacity:
                     encoder_state = "waiting_for_reap"
-                elif process_count + pending_primaries > capacity:
-                    encoder_state = "waiting_for_reap"
                 else:
                     encoder_state = "pending"
                 profiles.append({
@@ -1317,11 +1315,10 @@ class FeedDispatcher:
                             if retire_key in self._retiring_encoders:
                                 continue
                             count = self._encoder_process_count()
-                            pending_primaries = self._pending_primary_slots()
-                            other_pending_primaries = pending_primaries - (profile == PRIMARY)
-                            if count + 1 + other_pending_primaries > self._encoder_capacity():
-                                # Selected but not-yet-running primaries reserve
-                                # their slots before any secondary can start.
+                            reserved = self._pending_primary_slots() if profile == SECONDARY else 0
+                            if count + 1 + reserved > self._encoder_capacity():
+                                # Reserve slots against secondaries, not against
+                                # another primary ready to use a free slot.
                                 # Retiring processes count until actually reaped.
                                 continue
                         if self.encoder_backend == "native-v4l2":
