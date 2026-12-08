@@ -1,78 +1,35 @@
-# Local NEMESIS packaging rehearsal
+# 로컬 NEMESIS 패키징 리허설
 
-Run the synthetic, offline packaging rehearsal with:
+다음 명령으로 합성 오프라인 패키징 리허설을 실행합니다.
 
 ```sh
 python3 -m unittest tests.test_nemesis_packaging_rehearsal -v
 ```
 
-The tests create a fabricated APK and NEMESIS Manager/USB archives under a
-temporary directory, verify the exact nested archive layout and SHA-256 file,
-then remove the temporary tree. They generate disposable OpenSSL test
-certificates; private test keys are deleted with the temporary directory and
-are never APK or release signing keys. Android SDK signing tools are not
-available in the local environment, so `apksigner`, `aapt2`, and
-`apkanalyzer` results are simulated in the release-gate tests. The production
-preflight code is exercised with the temporary test certificate as an
-isolated test pin; a different temporary certificate is rejected. No
-production signer is accepted by this rehearsal.
+테스트는 임시 디렉터리에 가상의 APK와 NEMESIS Manager/USB 아카이브를 생성하고 정확한 중첩 아카이브 구조와 SHA-256 파일을 검증한 뒤 임시 파일 트리를 제거합니다. 일회용 OpenSSL 테스트 인증서를 생성하며 개인 테스트 키는 임시 디렉터리와 함께 삭제됩니다. 이 키는 APK 또는 릴리스 서명 키로 사용하지 않습니다. 로컬 환경에는 Android SDK 서명 도구가 없으므로 릴리스 검증 테스트에서는 `apksigner`, `aapt2`, `apkanalyzer` 결과를 모의합니다. 제품 사전 검사 코드는 격리된 테스트 고정값으로 임시 테스트 인증서를 사용해 실행하며 다른 임시 인증서는 거부합니다. 이 리허설에서는 제품 서명자를 허용하지 않습니다.
 
-Covered negative cases include a tampered inner Manager descriptor, an ABI
-mismatch, a lower NEMESIS package version, and a candidate signed by a
-different temporary certificate. Synthetic APK metadata and tool responses
-are not evidence of an Android build, cryptographic APK signature, NEMESIS
-installation, or device compatibility. Results are test-only and never
-release-grade.
+부정 사례에는 변조된 내부 Manager 설명자, ABI 불일치, 더 낮은 NEMESIS 패키지 버전, 다른 임시 인증서로 서명된 후보가 포함됩니다. 합성 APK 메타데이터 및 도구 응답은 Android 빌드, 암호학적 APK 서명, NEMESIS 설치 또는 기기 호환성의 근거가 아닙니다. 결과는 테스트 전용이며 릴리스 수준의 근거가 아닙니다.
 
-## Parked hardware handoff checklist
+## 정차 상태 실기기 인계 체크리스트
 
-- [ ] Capture static Gen5W Android API level and ABI from an operator-provided
-  non-secret export; compare against the exact candidate ABI and API floor.
-- [ ] Capture static comma four AGNOS release, architecture, init system,
-  service account, ZoomPilot root, Python executable, and encoder capability.
-- [ ] Review each item as observed, missing, or conflicting. Do not infer a
-  service layout or encoder from a software fixture.
-- [ ] Only after a separately authorized parked test, use real signed
-  candidate artifacts and the pinned production certificate with the full
-  Android toolchain preflight. Confirm NEMESIS Manager update in place,
-  launcher identity, settings retention, OEM warning/rear-camera priority,
-  and rollback.
-- [ ] Keep hardware acceptance open until those observations are recorded.
+- [ ] 작업자가 제공한 비밀 정보 없는 내보내기 자료에서 Gen5W Android API 수준과 ABI를 정적으로 수집하고 정확한 후보 ABI 및 최소 API와 비교합니다.
+- [ ] comma four의 AGNOS 릴리스, 아키텍처, 초기화 시스템, 서비스 계정, ZoomPilot 루트, Python 실행 파일 및 인코더 능력을 정적으로 수집합니다.
+- [ ] 각 항목을 관측·누락·충돌로 분류하여 검토합니다. 소프트웨어 픽스처로 서비스 구조나 인코더를 추정하지 않습니다.
+- [ ] 별도로 승인된 정차 시험에서만 실제 서명 후보 산출물과 고정 제품 인증서를 전체 Android 도구 체인 사전 검사에 사용합니다. NEMESIS Manager 제자리 업데이트, 런처 식별자, 설정 유지, 순정 경고·후방 카메라 우선순위 및 롤백을 확인합니다.
+- [ ] 해당 관측 결과가 기록될 때까지 실기기 인수를 완료하지 않습니다.
 
-This checklist is read-only guidance. The rehearsal does not contact a device,
-install an archive, start a service, or alter OEM behavior.
+이 체크리스트는 읽기 전용 지침입니다. 리허설은 기기에 접속하거나 아카이브를 설치하거나 서비스를 시작하거나 순정 동작을 변경하지 않습니다.
 
-## Inputs for a real signed parked test
+## 실제 서명 정차 시험 입력
 
-The current WebRTC Actions lanes deliberately produce unsigned artifacts. A
-future signed parked candidate needs all of the following before the existing
-release gate can run against real files:
+현재 WebRTC Actions 경로는 의도적으로 미서명 산출물을 생성합니다. 향후 서명된 정차 시험 후보에 기존 릴리스 검사를 실제 파일로 실행하려면 다음이 모두 필요합니다.
 
-- A reviewed source commit and product version/version-code above the already
-  installed app, plus the actual installed APK and its NEMESIS package version.
-- A signed product APK produced by the existing protected signing process,
-  using the established project key and certificate pin. Keep the key in its
-  existing protected store; never place it in this repository or rehearsal.
-- The actual Gen5W API level and ABI from a static non-secret export, and a
-  candidate native library built for that exact ABI with API 19 compatibility.
-- Android SDK Build Tools providing `apksigner`, `aapt2` and
-  `apkanalyzer`; pass their real paths to
-  `scripts/preflight_webrtc_manager_package.py`.
-- Manager and USB archives generated from that exact signed APK by
-  `scripts/package.py`, the matching HMG-API launcher module and its day/night
-  icons, and `SHA256SUMS` verified from the same build.
-- The existing public signing-certificate fingerprint, previous app/package
-  version, and release-evidence binding for the commit, APK hash, launcher
-  metadata hash, ABI and version numbers.
-- A separately authorized parked Gen5W/comma four run for install-in-place,
-  settings retention, actual video, OEM warning and rear-camera priority, and
-  rollback evidence. Keep unobserved results open; synthetic receipts cannot
-  satisfy this gate.
+- 검토된 소스 커밋, 이미 설치된 앱보다 높은 제품 버전·버전 코드, 실제 설치된 APK 및 NEMESIS 패키지 버전.
+- 기존 보호된 서명 절차로 생성한 제품 APK 및 기존 프로젝트 키·인증서 고정값. 키는 기존 보호 저장소에 보관하고 이 저장소나 리허설에 넣지 않습니다.
+- 비밀 정보 없는 정적 내보내기의 실제 Gen5W API 수준 및 ABI, 해당 ABI와 API 19 호환성에 맞게 빌드된 후보 네이티브 라이브러리.
+- `apksigner`, `aapt2`, `apkanalyzer`를 제공하는 Android SDK Build Tools. 실제 경로를 `scripts/preflight_webrtc_manager_package.py`에 전달합니다.
+- 동일한 서명 APK로 `scripts/package.py`가 생성한 Manager 및 USB 아카이브, 대응 HMG-API 런처 모듈과 주간·야간 아이콘, 같은 빌드에서 검증한 `SHA256SUMS`.
+- 기존 공개 서명 인증서 지문, 이전 앱·패키지 버전 및 커밋, APK 해시, 런처 메타데이터 해시, ABI와 버전 번호를 연결하는 릴리스 근거.
+- 제자리 설치, 설정 유지, 실제 영상, 순정 경고·후방 카메라 우선순위 및 롤백 근거를 위한 별도로 승인된 정차 상태 Gen5W/comma four 실행. 관측되지 않은 결과는 미완료로 유지하며 합성 결과는 이 검증을 충족할 수 없습니다.
 
-The old JPEG workflow and app build have been removed. The read-only
-`.github/workflows/webrtc-jni-validation.yml` workflow builds the maintained
-JNI diagnostic, API 19 product candidates and synthetic host evidence; the
-synthetic packaging rehearsal runs in its `host-acceptance` job. Protected
-signing remains separate in `webrtc-signed-candidate.yml`, and no CI job
-publishes a release. Actual signed package intake and parked hardware
-acceptance remain distinct gates.
+기존 JPEG 워크플로와 앱 빌드는 제거했습니다. 읽기 전용 `.github/workflows/webrtc-jni-validation.yml` 워크플로는 유지보수 중인 JNI 진단, API 19 제품 후보 및 합성 호스트 근거를 빌드합니다. 합성 패키징 리허설은 `host-acceptance` 작업에서 실행합니다. 보호된 서명은 `webrtc-signed-candidate.yml`로 분리되어 있으며 어떤 CI 작업도 릴리스를 게시하지 않습니다. 실제 서명 패키지 인수와 정차 상태 실기기 인수는 별개입니다.
