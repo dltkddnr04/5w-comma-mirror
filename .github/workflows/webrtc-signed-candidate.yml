@@ -27,7 +27,7 @@ concurrency:
 
 jobs:
   provenance:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'dltkddnr04/5w-comma-mirror'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'narupilot/mirror' && github.repository_id == '1480218178'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -61,7 +61,7 @@ jobs:
             "$SOURCE_RUN_ID" "$GITHUB_REPOSITORY_ID" "$GITHUB_SHA" "$ABI" >> "$GITHUB_OUTPUT"
 
   sign:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'dltkddnr04/5w-comma-mirror'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'narupilot/mirror' && github.repository_id == '1480218178'
     needs: provenance
     environment: android-release
     runs-on: ubuntu-24.04
@@ -141,7 +141,7 @@ jobs:
           retention-days: 3
 
   launcher_attachments:
-    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'dltkddnr04/5w-comma-mirror' && inputs.include_hmgapi_launcher == true && needs.sign.result == 'success' }}
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'narupilot/mirror' && github.repository_id == '1480218178' && inputs.include_hmgapi_launcher == true && needs.sign.result == 'success' }}
     needs: sign
     runs-on: ubuntu-24.04
     timeout-minutes: 10

@@ -12,7 +12,8 @@ import zipfile
 
 from scripts.intake_webrtc_product_candidate import digest as file_digest, inventory, verify_checksums
 
-REPOSITORY = "dltkddnr04/5w-comma-mirror"
+REPOSITORY = "narupilot/mirror"
+REPOSITORY_ID = 1480218178
 WORKFLOW_ID = 440267118
 WORKFLOW_PATH = ".github/workflows/webrtc-jni-validation.yml"
 ENVIRONMENT = "android-release"
@@ -41,7 +42,7 @@ def environment_policy(value):
 
 
 def provenance(run, artifacts, *, run_id, repo_id, sha, abi):
-    require(integer(run_id) and integer(repo_id) and re.fullmatch(r"[0-9a-f]{40}", sha)
+    require(integer(run_id) and repo_id == REPOSITORY_ID and re.fullmatch(r"[0-9a-f]{40}", sha)
             and abi in ABIS, "invalid trusted provenance inputs")
     require(run.get("id") == run_id and run.get("workflow_id") == WORKFLOW_ID
             and run.get("path") == WORKFLOW_PATH and run.get("event") == "push"
@@ -104,7 +105,8 @@ def extract(archive, destination, digest, abi):
 
 def hmg_artifact_run_id(artifact, *, artifact_id, repo_id):
     """Validate the configured immutable source artifact before using its run ID."""
-    require(integer(artifact_id) and integer(repo_id), "invalid HMG artifact/repository ID")
+    require(integer(artifact_id) and repo_id == REPOSITORY_ID,
+            "invalid HMG artifact/repository ID")
     require(artifact.get("id") == artifact_id and artifact.get("name") == HMG_ARTIFACT_NAME
             and artifact.get("expired") is False and integer(artifact.get("size_in_bytes"))
             and artifact["size_in_bytes"] <= HMG_ARTIFACT_LIMIT

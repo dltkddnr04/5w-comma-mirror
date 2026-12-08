@@ -42,7 +42,7 @@ class WebRTCSenderCIArtifactTests(unittest.TestCase):
         job = _job(workflow, "sender-stage")
 
         self.assertRegex(workflow, r"(?m)^permissions:\n  contents: read\s*$")
-        self.assertIn("if: github.repository == 'dltkddnr04/5w-comma-mirror' && github.event_name == 'push' && github.ref == 'refs/heads/main'", job)
+        self.assertIn("if: github.repository == 'narupilot/mirror' && github.repository_id == '1480218178' && github.event_name == 'push' && github.ref == 'refs/heads/main'", job)
         self.assertIn("persist-credentials: false", job)
         self.assertRegex(job, r"(?s)GOOS=linux\s+GOARCH=arm64\s+CGO_ENABLED=0\s+go build")
         self.assertIn("./cmd/mirror-integration", job)

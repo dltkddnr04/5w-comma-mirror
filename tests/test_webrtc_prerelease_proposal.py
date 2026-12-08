@@ -235,7 +235,7 @@ class PreviewProposalTests(unittest.TestCase):
     def test_sender_provenance_binds_successful_main_run_and_unique_artifact(self):
         with tempfile.TemporaryDirectory(prefix="comma-preview-provenance-") as temp:
             root = Path(temp)
-            repo = {"id": 1234, "full_name": signed_ci.REPOSITORY}
+            repo = {"id": signed_ci.REPOSITORY_ID, "full_name": signed_ci.REPOSITORY}
             run = {
                 "id": 47200000000, "workflow_id": signed_ci.WORKFLOW_ID,
                 "path": signed_ci.WORKFLOW_PATH, "event": "push",
@@ -272,6 +272,20 @@ class PreviewProposalTests(unittest.TestCase):
                         run_path, artifacts_path, run_id=str(run["id"]), source_sha=SOURCE_SHA,
                         artifact_digest=digest,
                     )
+            wrong_id = signed_ci.REPOSITORY_ID + 1
+            wrong_repo = {**repo, "id": wrong_id}
+            wrong_run = {**run, "repository": wrong_repo, "head_repository": wrong_repo}
+            wrong_artifact = {**artifact, "workflow_run": {
+                **artifact["workflow_run"], "repository_id": wrong_id,
+                "head_repository_id": wrong_id,
+            }}
+            run_path.write_text(json.dumps(wrong_run), encoding="utf-8")
+            artifacts_path.write_text(json.dumps({"artifacts": [wrong_artifact]}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "successful trusted main push"):
+                proposal.validate_sender_run_provenance(
+                    run_path, artifacts_path, run_id=str(run["id"]), source_sha=SOURCE_SHA,
+                    artifact_digest=digest,
+                )
             run_path.write_text(json.dumps(run), encoding="utf-8")
             artifacts_path.write_text(json.dumps({"artifacts": [artifact, artifact]}), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "one sender-stage artifact"):

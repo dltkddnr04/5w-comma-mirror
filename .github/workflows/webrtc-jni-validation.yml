@@ -85,7 +85,7 @@ jobs:
 
   sender-stage:
     name: Linux ARM64 unsigned sender stage
-    if: github.repository == 'dltkddnr04/5w-comma-mirror' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.repository == 'narupilot/mirror' && github.repository_id == '1480218178' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [host-acceptance]
     runs-on: ubuntu-24.04
     timeout-minutes: 15

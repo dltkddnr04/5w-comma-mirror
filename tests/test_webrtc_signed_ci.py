@@ -1,6 +1,7 @@
 import hashlib
 import io
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from copy import deepcopy
@@ -11,7 +12,7 @@ from scripts import webrtc_signed_ci as signed
 ROOT = Path(__file__).resolve().parents[1]
 SHA = "a" * 40
 RUN_ID = 44
-REPO_ID = 77
+REPO_ID = signed.REPOSITORY_ID
 HMG_ARTIFACT_ID = 92
 
 
@@ -61,7 +62,9 @@ class SignedWorkflowTests(unittest.TestCase):
                            ("event", "pull_request"), ("event", "workflow_dispatch"),
                            ("head_branch", "development"), ("head_sha", "b" * 40),
                            ("status", "in_progress"), ("conclusion", "failure"),
-                           ("head_repository", {"id": 77, "full_name": "fork/mirror"}),
+                           ("head_repository", {"id": REPO_ID, "full_name": "fork/mirror"}),
+                           ("repository", {"id": REPO_ID, "full_name": "dltkddnr04/5w-comma-mirror"}),
+                           ("head_repository", {"id": REPO_ID, "full_name": "dltkddnr04/5w-comma-mirror"}),
                            ("repository", {"id": 999, "full_name": signed.REPOSITORY})):
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 self.gate(run={**self.run, key: value})
@@ -71,6 +74,35 @@ class SignedWorkflowTests(unittest.TestCase):
                 self.gate(items=[{**self.artifact, key: value}])
         with self.assertRaises(ValueError):
             self.gate(items=[self.artifact, self.artifact], total=2)
+        for untrusted_id in (77, REPO_ID + 1):
+            with self.subTest(repo_id=untrusted_id), self.assertRaisesRegex(ValueError, "provenance inputs"):
+                signed.provenance(self.run, {"total_count": 1, "artifacts": [self.artifact]},
+                                  run_id=RUN_ID, repo_id=untrusted_id, sha=SHA, abi="x86")
+
+    def test_workflow_jobs_are_bound_to_transferred_canonical_repository(self):
+        signed_workflow = (ROOT / ".github/workflows/webrtc-signed-candidate.yml").read_text()
+        sender_workflow = (ROOT / ".github/workflows/webrtc-jni-validation.yml").read_text()
+        self.assertEqual((signed.REPOSITORY, signed.REPOSITORY_ID, signed.WORKFLOW_ID),
+                         ("narupilot/mirror", 1480218178, 440267118))
+        for name in ("provenance", "sign", "launcher_attachments"):
+            job = re.search(rf"(?ms)^  {name}:\n(.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)",
+                            signed_workflow).group(1)
+            self.assertIn("github.repository == 'narupilot/mirror'", job)
+            self.assertIn("github.repository_id == '1480218178'", job)
+            self.assertIn("github.event_name == 'workflow_dispatch'", job)
+            self.assertIn("github.ref == 'refs/heads/main'", job)
+            guard = re.search(r"(?m)^\s+if: (.*)$", job).group(1)
+            self.assertNotIn("dltkddnr04/5w-comma-mirror", guard)
+        sender_job = re.search(
+            r"(?ms)^  sender-stage:\n(.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)",
+            sender_workflow).group(1)
+        self.assertIn("github.repository == 'narupilot/mirror'", sender_job)
+        self.assertIn("github.repository_id == '1480218178'", sender_job)
+        self.assertIn("github.event_name == 'push'", sender_job)
+        self.assertIn("github.ref == 'refs/heads/main'", sender_job)
+        sender_guard = re.search(r"(?m)^\s+if: (.*)$", sender_job).group(1)
+        self.assertNotIn("dltkddnr04/5w-comma-mirror", sender_guard)
+        self.assertIn("github.com/dltkddnr04/5w-comma-mirror/webrtc/cmd/mirror-integration", sender_job)
 
     def test_environment_must_have_reviewers(self):
         with self.assertRaises(ValueError):
@@ -121,7 +153,8 @@ class SignedWorkflowTests(unittest.TestCase):
         artifact, run, _, _ = self.hmg_source()
         self.assertEqual(signed.hmg_artifact_run_id(artifact, artifact_id=HMG_ARTIFACT_ID,
                                                     repo_id=REPO_ID), RUN_ID)
-        for artifact_id, repo_id in ((0, REPO_ID), (HMG_ARTIFACT_ID, 0)):
+        for artifact_id, repo_id in ((0, REPO_ID), (HMG_ARTIFACT_ID, 0),
+                                     (HMG_ARTIFACT_ID, 77), (HMG_ARTIFACT_ID, REPO_ID + 1)):
             with self.subTest(artifact_id=artifact_id, repo_id=repo_id), self.assertRaises(ValueError):
                 signed.hmg_artifact_run_id(artifact, artifact_id=artifact_id, repo_id=repo_id)
         bad_artifacts = (
@@ -144,6 +177,8 @@ class SignedWorkflowTests(unittest.TestCase):
             {**run, "head_sha": "b" * 40},
             {**run, "repository": {"id": REPO_ID + 1, "full_name": signed.REPOSITORY}},
             {**run, "head_repository": {"id": REPO_ID + 1, "full_name": "fork/mirror"}},
+            {**run, "repository": {"id": REPO_ID, "full_name": "dltkddnr04/5w-comma-mirror"}},
+            {**run, "head_repository": {"id": REPO_ID, "full_name": "dltkddnr04/5w-comma-mirror"}},
         )
         for bad in bad_runs:
             with self.subTest(bad=bad), self.assertRaises(ValueError):

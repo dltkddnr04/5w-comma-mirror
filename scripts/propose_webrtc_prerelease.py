@@ -545,7 +545,7 @@ def validate_sender_run_provenance(run_path: Path, artifacts_path: Path, *, run_
             or run.get("status") != "completed" or run.get("conclusion") != "success"
             or repo.get("full_name") != signed_ci.REPOSITORY
             or head_repo.get("full_name") != signed_ci.REPOSITORY
-            or not signed_ci.integer(repo.get("id"))
+            or repo.get("id") != signed_ci.REPOSITORY_ID
             or head_repo.get("id") != repo.get("id")):
         raise ValueError("Sender source must be a successful trusted main push for the exact SHA")
 
