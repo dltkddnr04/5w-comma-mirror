@@ -64,6 +64,9 @@ ENCODER_OBSERVATION_SCHEMA = "com.dltkddnr04.webrtc-encoder-observation/v1"
 V4L2_DEVICE = EXPECTED_ENCODER["device_path"]
 V4L2_CAP_VIDEO_M2M_MPLANE = 0x00004000
 V4L2_CAP_STREAMING = 0x04000000
+V4L2_CAP_VIDEO_CAPTURE_MPLANE = 0x00001000
+V4L2_CAP_VIDEO_OUTPUT_MPLANE = 0x00002000
+V4L2_CAP_DEVICE_CAPS = 0x80000000
 V4L2_BUF_TYPE_CAPTURE_MPLANE = 9
 V4L2_BUF_TYPE_OUTPUT_MPLANE = 10
 V4L2_NV12 = int.from_bytes(b"NV12", "little")
@@ -266,6 +269,20 @@ VIDIOC_QUERYCAP = _ioctl_code(2, 0, 104)
 VIDIOC_ENUM_FMT = _ioctl_code(3, 2, 64)
 
 
+def _validate_pinned_v4l2_capabilities(driver: str, card: str, capabilities: int) -> None:
+    if driver != EXPECTED_ENCODER["driver"] or card != EXPECTED_ENCODER["card"]:
+        raise ValueError("pinned V4L2 node has unexpected MSM VIDC identity")
+    queues = V4L2_CAP_VIDEO_OUTPUT_MPLANE | V4L2_CAP_VIDEO_CAPTURE_MPLANE
+    mplane_encoder = bool(capabilities & V4L2_CAP_VIDEO_M2M_MPLANE) or (
+        capabilities & queues) == queues
+    if not (capabilities & V4L2_CAP_STREAMING) or not mplane_encoder:
+        raise ValueError("pinned V4L2 node lacks streaming multi-planar encoder capability")
+
+
+def _effective_v4l2_capabilities(capabilities: int, device_caps: int) -> int:
+    return device_caps if capabilities & V4L2_CAP_DEVICE_CAPS else capabilities
+
+
 def probe_v4l2_readonly() -> dict:
     """Open only the pinned node read-only; query caps and bounded format lists."""
     link = Path(V4L2_DEVICE)
@@ -283,12 +300,9 @@ def probe_v4l2_readonly() -> dict:
         fcntl.ioctl(fd, VIDIOC_QUERYCAP, cap, True)
         driver = bytes(cap[0:16]).split(b"\0", 1)[0].decode("ascii", "strict")
         card = bytes(cap[16:48]).split(b"\0", 1)[0].decode("ascii", "strict")
-        capabilities = struct.unpack_from("=I", cap, 84)[0]
-        if capabilities & 0x80000000:
-            capabilities = struct.unpack_from("=I", cap, 88)[0]
-        if (capabilities & (V4L2_CAP_VIDEO_M2M_MPLANE | V4L2_CAP_STREAMING)
-                != (V4L2_CAP_VIDEO_M2M_MPLANE | V4L2_CAP_STREAMING)):
-            raise ValueError("pinned V4L2 node lacks streaming multi-planar encoder capability")
+        capabilities = _effective_v4l2_capabilities(
+            struct.unpack_from("=I", cap, 84)[0], struct.unpack_from("=I", cap, 88)[0])
+        _validate_pinned_v4l2_capabilities(driver, card, capabilities)
 
         formats = {}
         for buffer_type, label in ((V4L2_BUF_TYPE_OUTPUT_MPLANE, "output"),

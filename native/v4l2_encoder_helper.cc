@@ -376,7 +376,10 @@ struct Device {
     std::string card(reinterpret_cast<char *>(cap.card),strnlen(reinterpret_cast<char *>(cap.card),sizeof(cap.card)));
     if (driver != "msm_vidc_driver" || card != "msm_vidc_venc") fail("unexpected MSM VIDC node identity");
     uint32_t c = cap.capabilities & V4L2_CAP_DEVICE_CAPS ? cap.device_caps : cap.capabilities;
-    if (!(c & V4L2_CAP_STREAMING) || !(c & V4L2_CAP_VIDEO_M2M_MPLANE)) fail("MSM VIDC streaming M2M MPLANE capability unavailable");
+    const uint32_t queues = V4L2_CAP_VIDEO_OUTPUT_MPLANE | V4L2_CAP_VIDEO_CAPTURE_MPLANE;
+    const bool mplane_encoder = (c & V4L2_CAP_VIDEO_M2M_MPLANE) != 0 || (c & queues) == queues;
+    if (!(c & V4L2_CAP_STREAMING) || !mplane_encoder)
+      fail("MSM VIDC streaming multi-planar encoder capability unavailable");
   }
   void format(uint32_t type, uint32_t pix, uint32_t w, uint32_t h, uint32_t planes,
               std::vector<v4l2_plane_pix_format> &pf, uint32_t colorspace=V4L2_COLORSPACE_DEFAULT) {

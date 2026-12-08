@@ -27,6 +27,32 @@ INSTALL_FIELDS = {
 
 
 class ReadOnlyTargetEvidenceTests(unittest.TestCase):
+    def test_pinned_v4l2_accepts_exact_qualcomm_split_queue_caps_only(self):
+        # AGNOS MSM VIDC reports OUTPUT_MPLANE|CAPTURE_MPLANE|STREAMING as
+        # device_caps instead of the combined M2M_MPLANE bit.
+        collector._validate_pinned_v4l2_capabilities(
+            "msm_vidc_driver", "msm_vidc_venc", 0x04203000)
+        self.assertEqual(collector._effective_v4l2_capabilities(
+            collector.V4L2_CAP_DEVICE_CAPS, 0x04203000), 0x04203000)
+        self.assertEqual(collector._effective_v4l2_capabilities(
+            collector.V4L2_CAP_STREAMING, 0x04203000), collector.V4L2_CAP_STREAMING)
+        collector._validate_pinned_v4l2_capabilities(
+            "msm_vidc_driver", "msm_vidc_venc",
+            collector.V4L2_CAP_STREAMING | collector.V4L2_CAP_VIDEO_M2M_MPLANE)
+        for caps in (
+            collector.V4L2_CAP_STREAMING | collector.V4L2_CAP_VIDEO_OUTPUT_MPLANE,
+            collector.V4L2_CAP_STREAMING | collector.V4L2_CAP_VIDEO_CAPTURE_MPLANE,
+            collector.V4L2_CAP_VIDEO_OUTPUT_MPLANE | collector.V4L2_CAP_VIDEO_CAPTURE_MPLANE,
+        ):
+            with self.subTest(caps=hex(caps)), self.assertRaisesRegex(ValueError, "capability"):
+                collector._validate_pinned_v4l2_capabilities(
+                    "msm_vidc_driver", "msm_vidc_venc", caps)
+        for driver, card in (("other_driver", "msm_vidc_venc"),
+                             ("msm_vidc_driver", "other_card")):
+            with self.subTest(driver=driver, card=card), self.assertRaisesRegex(ValueError, "identity"):
+                collector._validate_pinned_v4l2_capabilities(
+                    driver, card, 0x04203000)
+
     @staticmethod
     def _cmro(kind, *, captured, epoch, sequence=1, config=b"", payload=b""):
         width, height = 536, 240

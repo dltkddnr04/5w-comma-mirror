@@ -3,8 +3,9 @@
 `v4l2_encoder_helper.cc` is a new Linux V4L2 UAPI implementation. It does not
 reuse ZoomPilot source. It opens only the reported path
 `/dev/v4l/by-path/platform-aa00000.qcom_vidc-video-index1`, requires exact
-`msm_vidc_driver` / `msm_vidc_venc` identity and streaming M2M multi-planar
-capability, and fails closed unless the driver accepts single-plane contiguous
+`msm_vidc_driver` / `msm_vidc_venc` identity and streaming multi-planar encoder
+capability (either the combined M2M bit or both direction queue bits), and
+fails closed unless the driver accepts single-plane contiguous
 NV12 input, H.264 output at exact requested dimensions, Baseline/CAVLC/Level
 3.1, zero MSM VIDC B frames, USERPTR buffers, separate codec config, explicit
 bitrate, and the MSM VIDC I-frame request control. The emitted SPS is parsed;

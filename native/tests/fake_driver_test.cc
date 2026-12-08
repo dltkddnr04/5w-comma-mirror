@@ -13,6 +13,9 @@ std::map<int32_t, int> ion_shared_fds;
 std::vector<int> exported_dma_buf_fds;
 int32_t next_ion_handle=1;
 unsigned int poll_calls=0, capture_eagain=0;
+uint32_t fake_query_capabilities=V4L2_CAP_DEVICE_CAPS;
+uint32_t fake_query_device_caps=0x04203000; // pinned QUERYCAP observed MSM mask
+std::string fake_query_driver="msm_vidc_driver", fake_query_card="msm_vidc_venc";
 uint32_t fake_rate_num=2, fake_rate_den=40;
 uint32_t fake_input_buffer_count=kMinInputBuffers;
 uint32_t fake_capture_buffer_count=kMinCaptureBuffers;
@@ -81,9 +84,10 @@ int fake_ioctl(int, unsigned long req, void *arg) {
     ion_allocations.erase(allocation);
   } else if (req == VIDIOC_QUERYCAP) {
     auto *c = static_cast<v4l2_capability *>(arg);
-    strcpy(reinterpret_cast<char *>(c->driver), "msm_vidc_driver");
-    strcpy(reinterpret_cast<char *>(c->card), "msm_vidc_venc");
-    c->capabilities = V4L2_CAP_STREAMING | V4L2_CAP_VIDEO_M2M_MPLANE;
+    strcpy(reinterpret_cast<char *>(c->driver), fake_query_driver.c_str());
+    strcpy(reinterpret_cast<char *>(c->card), fake_query_card.c_str());
+    c->capabilities = fake_query_capabilities;
+    c->device_caps = fake_query_device_caps;
   } else if (req == VIDIOC_S_FMT) {
     auto *f = static_cast<v4l2_format *>(arg);
     assert(f->fmt.pix_mp.num_planes == 1);
@@ -195,6 +199,28 @@ int fake_poll(pollfd *fds, nfds_t count, int) {
 
 int main() {
   ioctl_hook = fake_ioctl;
+  // The pinned Qualcomm encoder reports the two MPLANE queue interfaces
+  // separately, under DEVICE_CAPS: effective device_caps is exactly 0x04203000.
+  auto querycap_accepts = [] {
+    Device probe; probe.fd=-1;
+    try { probe.check_driver(); return true; }
+    catch (const std::runtime_error &) { return false; }
+  };
+  assert(fake_query_device_caps==0x04203000 && querycap_accepts());
+  fake_query_capabilities=V4L2_CAP_STREAMING | V4L2_CAP_VIDEO_M2M_MPLANE;
+  assert(querycap_accepts()); // combined M2M MPLANE remains supported
+  fake_query_capabilities=V4L2_CAP_DEVICE_CAPS;
+  fake_query_device_caps=V4L2_CAP_STREAMING | V4L2_CAP_VIDEO_OUTPUT_MPLANE;
+  assert(!querycap_accepts()); // one direction cannot identify an encoder
+  fake_query_device_caps=V4L2_CAP_VIDEO_OUTPUT_MPLANE | V4L2_CAP_VIDEO_CAPTURE_MPLANE;
+  assert(!querycap_accepts()); // both queues without streaming are insufficient
+  fake_query_device_caps=0x04203000;
+  fake_query_driver="other_driver";
+  assert(!querycap_accepts());
+  fake_query_driver="msm_vidc_driver"; fake_query_card="other_card";
+  assert(!querycap_accepts());
+  fake_query_card="msm_vidc_venc";
+  fake_query_capabilities=V4L2_CAP_DEVICE_CAPS;
   Args a; a.feed="wide"; a.format=Format::kNv12; a.profile=Profile::kPrimary;
   a.width=640; a.height=360; a.stride=640; a.uv_offset=640*360;
   a.out_width=640; a.out_height=360; a.fps=20; a.bitrate=1000000;
