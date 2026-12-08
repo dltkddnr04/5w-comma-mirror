@@ -1,36 +1,11 @@
-# ZoomPilot read-only capture integration
+# ZoomPilot 읽기 전용 캡처 연동
 
-The sender's optional UI source hook is pinned to ZoomPilot commit
-`62258a0d7ca1cbcf2267013bf2f77319fddb3ba0` and renderer blob
-`0b3c774c82152b03f26c207a959e5562953b5363`. It captures the final Raylib CPU
-framebuffer immediately before `rl.end_drawing()` and copies bounded owned
-RGBA data to the fixed private Unix socket
-`/data/5w-comma-mirror-webrtc/private/ui.sock`. The callback performs no network
-I/O, JPEG work, or blocking wait. The raw hook is opt-in through the exact
-owner-only activation marker and is not enabled by ordinary placement.
+송신기의 선택적 UI 소스 훅은 ZoomPilot 커밋 `62258a0d7ca1cbcf2267013bf2f77319fddb3ba0`와 렌더러 블롭 `0b3c774c82152b03f26c207a959e5562953b5363`에 고정되어 있습니다. `rl.end_drawing()` 직전에 최종 Raylib CPU 프레임버퍼를 캡처하고 크기가 제한된 소유 RGBA 데이터를 고정 비공개 Unix 소켓 `/data/5w-comma-mirror-webrtc/private/ui.sock`으로 복사합니다. 콜백은 네트워크 I/O, JPEG 처리 또는 블로킹 대기를 수행하지 않습니다. 원시 훅은 정확한 소유자 전용 활성화 마커를 통해 선택적으로 활성화하며 일반 파일 배치에서는 활성화하지 않습니다.
 
-No JPEG/HTTP publisher, Pillow dependency, or legacy capture branch is part of
-this project. Removing or installing the hook only touches the exact pinned
-renderer patch and the helper files owned by this package. It does not alter
-ZoomPilot's renderer output, models, vehicle controls, CAN, safety behavior,
-recording pipeline, or other services. The installer does not restart the UI
-process; any required UI lifecycle action must use the platform's supported
-parked procedure.
+JPEG/HTTP 송신기, Pillow 의존성 또는 레거시 캡처 분기는 이 프로젝트에 포함되지 않습니다. 훅의 제거·설치는 정확히 고정된 렌더러 패치와 패키지가 소유한 헬퍼 파일에만 영향을 줍니다. ZoomPilot 렌더러 출력, 모델, 차량 제어, CAN, 안전 동작, 녹화 파이프라인 및 다른 서비스를 변경하지 않습니다. 설치기는 UI 프로세스를 재시작하지 않으며 필요한 UI 생명주기 작업은 플랫폼이 지원하는 정차 상태 절차를 사용해야 합니다.
 
-Use the bundled sender installation flow in
-[the installation guide](../docs/webrtc-sender-installation.md). Do not apply
-the hook manually or enable its marker outside an explicitly approved parked
-test. Compatibility, capture, frame orientation, V4L2 encoding, recording
-coexistence, and display remain target-hardware acceptance items.
+[설치 가이드](../docs/webrtc-sender-installation.md)의 번들 송신기 설치 절차를 사용합니다. 명시적으로 승인된 정차 시험 외부에서는 훅을 수동 적용하거나 마커를 활성화하지 않습니다. 호환성, 캡처, 프레임 방향, V4L2 인코딩, 녹화 공존 및 표시는 대상 실기기 인수 항목입니다.
 
-The same exact-hash transaction adds one Comma Mirror tile to the pinned MICI
-Settings menu. Its optional native panel reads applied sender state, issues or
-issues short-lived one-time PINs separately for Gen5W or browser enrollment,
-and selects or revokes enrolled viewers through a same-user private Unix
-socket. The server stores only
-per-device credential hashes and closes that viewer's sessions on revoke. A
-missing panel import does not prevent stock Settings from loading. PINs are
-shown only in the local MICI panel; credentials and private keys are never
-returned by this interface.
+동일한 정확한 해시 기반 트랜잭션은 고정된 MICI 설정 메뉴에 Comma Mirror 타일 하나를 추가합니다. 선택적 네이티브 패널은 적용된 송신기 상태를 읽고 Gen5W 또는 브라우저 등록을 위해 각각 수명이 짧은 일회용 PIN을 발급하며 동일 사용자 전용 Unix 소켓을 통해 등록 뷰어를 선택하거나 철회합니다. 서버는 기기별 자격 증명 해시만 저장하며 철회 시 해당 뷰어의 세션을 종료합니다. 패널 가져오기에 실패해도 순정 설정은 로딩됩니다. PIN은 로컬 MICI 패널에만 표시하며 자격 증명 및 개인 키는 이 인터페이스에서 반환하지 않습니다.
 
-Pinned source and adapter details are in [ROAD_FEED.md](ROAD_FEED.md).
+고정된 소스와 어댑터 세부 정보는 [ROAD_FEED.md](ROAD_FEED.md)를 참고하세요.
