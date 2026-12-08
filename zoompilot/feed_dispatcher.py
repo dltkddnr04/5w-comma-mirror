@@ -943,6 +943,17 @@ class FeedDispatcher:
                 rate.low_loss_since = None
                 continue
 
+            active = self.active.get(key[0])
+            if active is None or key[1] not in active.ready_profiles:
+                # Receiver reports can outlive the encoder generation that
+                # produced them. Drain those revisions until this session's
+                # first validated IDR is published; only newer feedback may
+                # tune the ready generation.
+                rate.last_revision = max(rate.last_revision, feedback["revision"])
+                rate.high_loss_reports = 0
+                rate.low_loss_since = None
+                continue
+
             revision = feedback["revision"]
             if revision <= rate.last_revision:
                 continue

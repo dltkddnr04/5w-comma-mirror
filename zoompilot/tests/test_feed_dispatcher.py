@@ -17,6 +17,7 @@ from comma.media_ipc_v3 import EncodedEnvelope
 from zoompilot.feed_coordinator import FeedCoordinator, MediaInput, RawLayout, SourceFormat
 from zoompilot.feed_dispatcher import (FeedDispatcher, LocalFrameTrace, SyntheticRoadClient, SyntheticUiReader,
                                        CMIPPublisher, MirrorIntegrationProcess, _ActiveFeed,
+                                       _ReceiverRateState,
                                        _parse_args, _parse_keyframe_requests,
                                        main as dispatcher_main,
                                        pack_nv12, secondary_size)
@@ -731,7 +732,7 @@ class ReceiverBitrateFeedbackTests(unittest.TestCase):
         )
         self.dispatcher.active["ui"] = _ActiveFeed(
             lease=("ui", PRIMARY, 1), profiles={PRIMARY: 2}, last_sent={},
-            last_submitted={}, ready_profiles=set(), encoders={PRIMARY: self.session},
+            last_submitted={}, ready_profiles={PRIMARY}, encoders={PRIMARY: self.session},
             epochs={}, profile_retry={},
         )
 
@@ -757,6 +758,44 @@ class ReceiverBitrateFeedbackTests(unittest.TestCase):
 
     def wait_for_worker(self):
         self.dispatcher._bitrate_work.join()
+
+    def test_feedback_before_new_generation_idr_is_drained_not_applied(self):
+        active = self.dispatcher.active["ui"]
+        old_session = self.session
+        new_session = FakeNativeBitrateSession(1_200_000)
+        self.session = new_session
+        active.encoders[PRIMARY] = new_session
+        active.ready_profiles.clear()
+        old_session.close()
+        new_session.fail_next = True
+        self.dispatcher._receiver_rate[("ui", PRIMARY)] = _ReceiverRateState(
+            session=old_session, base_bps=1_200_000, current_bps=900_000,
+            minimum_bps=300_000, last_revision=16,
+        )
+        surviving_report = self.feedback(revision=17, loss=250_000)
+
+        self.reconcile_feedback([surviving_report])
+        self.wait_for_worker()
+        rate = self.dispatcher._receiver_rate[("ui", PRIMARY)]
+        self.assertIs(rate.session, new_session,
+                      "the receiver state from the replaced helper must be discarded")
+        self.assertEqual(new_session.call_count(), 0,
+                         "unready generation must not send a control and risk its ack deadline")
+        self.assertEqual(rate.last_revision, 17,
+                         "feedback observed before the first IDR must be drained")
+
+        active.ready_profiles.add(PRIMARY)  # Dispatcher has now published the validated IDR.
+        self.reconcile_feedback([surviving_report])
+        self.wait_for_worker()
+        self.assertEqual(new_session.call_count(), 0,
+                         "the old generation's still-fresh report is not new evidence")
+
+        new_session.fail_next = False
+        fresh = self.feedback(revision=18, loss=250_000)
+        self.reconcile_feedback([fresh])
+        self.wait_for_worker()
+        self.reconcile_feedback([fresh])
+        self.assertEqual(new_session.calls, [900_000])
 
     def test_fresh_distinct_loss_revisions_are_cadenced_and_duplicates_ignored(self):
         now = [10.0]
