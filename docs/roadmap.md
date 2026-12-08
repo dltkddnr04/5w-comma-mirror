@@ -1,76 +1,36 @@
-# Development roadmap
+# 개발 로드맵
 
-This document records planned work, not current implementation or verified
-capabilities. See [architecture](architecture.md) for the current design and
-[validation](validation.md) for acceptance criteria. Move implemented and
-validated architectural changes into the architecture document.
+이 문서는 계획된 작업을 기록하며 현재 구현 또는 검증된 기능을 설명하지 않습니다. 현재 설계는 [아키텍처](architecture.md), 인수 조건은 [검증 기준](validation.md)을 참고하세요. 구현과 검증이 완료된 아키텍처 변경은 아키텍처 문서로 옮깁니다.
 
-## Near term: stabilize the WebRTC preview
+## 단기: WebRTC 프리뷰 안정화
 
-- Complete clean-install and parked hardware acceptance on comma four and Gen5W.
-- Complete single-command sender installation, service startup and persistent
-  boot restoration, preserving the existing platform and safety boundaries.
-- Improve network reconnection and DHCP rebinding, discovery, and enrollment.
-- Resolve OEM launcher visibility and integrate its installation package.
-- Validate the native MICI settings panel, actual H.264 encoding and playback,
-  concurrent encoder/decoder capacity, recorder coexistence and performance.
-- Complete supported multi-feed playback and driver-monitoring visualization,
-  subject to measured capacity and explicit driver-video authorization.
-- Remove obsolete production and diagnostic code once replacement coverage is established.
+- comma four와 Gen5W에서 신규 설치 및 정차 상태 실기기 인수를 완료합니다.
+- 기존 플랫폼과 안전 경계를 유지하면서 단일 명령 송신기 설치, 서비스 시작 및 영구 부팅 복원을 완성합니다.
+- 네트워크 재연결, DHCP 재바인딩, 탐색 및 등록을 개선합니다.
+- 순정 런처 표시 문제를 해결하고 설치 패키지를 통합합니다.
+- 네이티브 MICI 설정 패널, 실제 H.264 인코딩·재생, 동시 인코더·디코더 용량, 순정 녹화 공존 및 성능을 검증합니다.
+- 실측 용량과 명시적인 운전자 영상 승인 조건을 충족하는 범위에서 멀티피드 재생 및 운전자 모니터링 시각화를 완성합니다.
+- 대체 구현의 검증 범위가 확보된 뒤 오래된 제품·진단 코드를 제거합니다.
 
-## Medium term: beta readiness
+## 중기: 베타 준비
 
-- Resolve remaining preview acceptance gaps and verify recovery and removal on hardware.
-- Defer cross-version migration until the formal beta stage.
-- Reassess the scope of additional features against hardware capability and
-  the existing vehicle safety boundaries before implementation.
+- 프리뷰의 남은 인수 조건을 충족하고 실기기에서 복구 및 제거를 검증합니다.
+- 버전 간 마이그레이션은 정식 베타 단계까지 연기합니다.
+- 추가 기능은 구현 전에 하드웨어 능력과 기존 차량 안전 경계에 비추어 범위를 재평가합니다.
 
-## Long term: distributed native rendering
+## 장기: 분산 네이티브 렌더링
 
-Status: planned / deferred. This is a future architectural direction, not a
-current preview acceptance criterion or an implementation claim. First complete
-the existing preview's installation, service lifecycle, launcher integration
-and parked hardware acceptance. Do not replace the current product path until
-the alternative is validated.
+상태: 계획 / 연기. 미래 아키텍처 방향이며 현재 프리뷰 인수 조건 또는 구현 완료 주장이 아닙니다. 먼저 기존 프리뷰의 설치, 서비스 생명주기, 런처 통합 및 정차 상태 실기기 인수를 완료합니다. 대안 검증 전에는 현재 제품 경로를 대체하지 않습니다.
 
-Goal: transmit the sources that compose the screen rather than the rendered
-screen itself. Keep inference, driver-monitoring decisions and vehicle control
-on comma four; Gen5W is a visualization-only distributed display client.
+목표: 합성된 화면 자체가 아니라 화면을 구성하는 원본 소스를 전송합니다. 추론, 운전자 모니터링 판단 및 차량 제어는 comma four에 남기며 Gen5W는 시각화 전용 분산 디스플레이 클라이언트로 동작합니다.
 
-- Separate video and telemetry transport: transmit the three original camera
-  feeds (wide, narrow and driver) as encoded video and the state needed for
-  rendering. Preserve source resolution and identity; do not capture or encode
-  the composed UI in the replacement path.
-- Use the matching ZoomPilot renderer as the reference implementation for
-  road paths, lane lines, road boundaries, lead vehicles, HUD, alerts and
-  driver-monitoring visualization. Share rendering logic, coordinate
-  transformations, constants, shaders, fonts and graphic assets where
-  practical. Version the canonical render-state contract and reference binding.
-- Retain the four-pane layout, sharing decoded camera textures across the
-  main and secondary views. Do not duplicate encoding, transport or decoding
-  of the same camera stream. Prefer GPU texture sharing without CPU readback.
-- Preserve camera frame IDs, capture timestamps, model input-frame identity
-  and telemetry timestamps; define time alignment and bounded buffering.
-  Decouple video, telemetry and UI rendering update rates.
-- Automatically test pixel parity of road and driver-monitoring renders at
-  identical resolution, frame inputs, state history and clock. Validate
-  projection, geometry, colors and layout separately; explicitly quantify
-  permitted GPU, antialiasing and font rasterization differences. Only after
-  reference parity, implement adaptive rendering for arbitrary resolutions
-  and aspect ratios.
-- Independently recover video and telemetry after delay, loss or disconnect;
-  never display stale state as current. Preserve existing privacy controls,
-  OEM display priority and safety restrictions. Driver video requires
-  explicit authorization.
-- Compare with the existing mirroring baseline: video quality, end-to-end
-  latency, CPU/GPU/RAM, network throughput, thermal and power consumption,
-  hardware encoder/decoder occupancy, and coexistence with stock recording
-  and inference. Validate actual Gen5W graphics and simultaneous decoding
-  capacity on hardware.
-- After the replacement passes these acceptance criteria, remove obsolete
-  screen-capture, composition, mirroring protocol, dependencies and tests.
-  Preserve the local ZoomPilot UI and native Sender management panel.
+- 영상과 텔레메트리 전송을 분리합니다. 원본 카메라 3개 피드(광각, 협각, 운전자)를 인코딩된 영상으로 보내고 렌더링에 필요한 상태를 전송합니다. 소스 해상도와 식별자를 보존하며 대체 경로에서는 합성 UI를 캡처하거나 인코딩하지 않습니다.
+- 도로 경로, 차선, 도로 경계, 선행 차량, HUD, 경고 및 운전자 모니터링 시각화는 대응하는 ZoomPilot 렌더러를 기준 구현으로 삼습니다. 가능한 경우 렌더링 로직, 좌표 변환, 상수, 셰이더, 글꼴 및 그래픽 자산을 공유합니다. 표준 렌더링 상태 계약과 기준 구현 바인딩을 버전 관리합니다.
+- 4분할 레이아웃을 유지하고 주·보조 화면 간에 디코딩된 카메라 텍스처를 공유합니다. 동일 카메라 스트림을 중복 인코딩·전송·디코딩하지 않습니다. CPU로 읽어 오지 않는 GPU 텍스처 공유를 우선합니다.
+- 카메라 프레임 ID, 캡처 시각, 모델 입력 프레임 식별자 및 텔레메트리 타임스탬프를 보존하고 시간 정렬과 제한된 버퍼링을 정의합니다. 영상·텔레메트리·UI 렌더링의 갱신 주기를 분리합니다.
+- 동일한 해상도, 프레임 입력, 상태 이력 및 시계를 사용해 도로·운전자 모니터링 렌더링의 픽셀 일치성을 자동 검사합니다. 투영, 기하 구조, 색상 및 레이아웃은 각각 검증하고 GPU, 안티앨리어싱 및 글꼴 래스터화의 허용 차이를 명시적으로 정량화합니다. 기준 구현과의 일치성을 확보한 뒤 임의 해상도·화면비를 지원하는 적응형 렌더링을 구현합니다.
+- 지연·손실·연결 해제 후 영상과 텔레메트리를 독립적으로 복구하며 오래된 상태를 현재 상태로 표시하지 않습니다. 기존 개인정보 보호 제어, 순정 디스플레이 우선순위 및 안전 제한을 보존합니다. 운전자 영상은 명시적인 승인이 필요합니다.
+- 기존 미러링 기준선과 영상 품질, 종단 간 지연, CPU/GPU/RAM, 네트워크 처리량, 발열 및 전력 소비, 하드웨어 인코더·디코더 점유율, 순정 녹화·추론과의 공존을 비교합니다. 실제 Gen5W 그래픽 및 동시 디코딩 용량을 실기기에서 검증합니다.
+- 대체 구현이 인수 기준을 통과한 뒤 기존 화면 캡처·합성·미러링 프로토콜·의존성·테스트를 제거합니다. 로컬 ZoomPilot UI와 네이티브 송신기 관리 패널은 보존합니다.
 
-The target is on-road and driver-monitoring visualization parity, not a claim
-of generic remote access to all ZoomPilot screens. Remote input is outside
-this rendering migration and does not alter the existing safety boundary.
+목표는 주행 및 운전자 모니터링 시각화의 동등성이며 모든 ZoomPilot 화면에 대한 범용 원격 접근을 주장하는 것이 아닙니다. 원격 입력은 이 렌더링 전환 범위 밖이며 기존 안전 경계를 변경하지 않습니다.
