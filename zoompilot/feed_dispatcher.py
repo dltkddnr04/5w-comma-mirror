@@ -982,6 +982,13 @@ class FeedDispatcher:
             session = state.encoders.get(profile)
             if session is None:
                 continue
+            if (self.encoder_backend == "native-v4l2"
+                    and profile not in state.ready_profiles):
+                # The Qualcomm helper forces and validates its first IDR
+                # during startup. Until that IDR has crossed this dispatcher,
+                # a pending initial PLI is already satisfied by startup and
+                # must not race the helper's SIGUSR1 handler installation.
+                continue
             request = getattr(session, "request_keyframe", None)
             if not callable(request):
                 self.last_errors[feed_id] = "encoder_keyframe_request_unsupported"
@@ -1272,11 +1279,15 @@ class FeedDispatcher:
                 if self.performance is not None and output.completed_at_ns is not None:
                     self.performance.record("encoded_for_dispatch", feed_id, profile, output.epoch,
                                             output.sequence, output.captured_at_ns, clock, output.completed_at_ns)
+                if output.kind == "idr" and profile not in state.ready_profiles:
+                    state.ready_profiles.add(profile)
+                    if self.encoder_backend == "native-v4l2":
+                        # Startup's IDR satisfies only the requests already
+                        # pending; publishing can surface newer CMIP feedback.
+                        self._pending_keyframes.discard((feed_id, profile))
                 self._publish_record(record)
                 self._profile_retry_after.pop((feed_id, profile), None)
                 state.last_sent[profile] = time.monotonic()
-                if output.kind == "idr":
-                    state.ready_profiles.add(profile)
                 self.last_errors.pop(feed_id, None)
                 self._retry_count.pop(feed_id, None)
                 published += 1
@@ -1445,6 +1456,7 @@ class FeedDispatcher:
 
     def _close_encoder(self, feed_id: str, state: _ActiveFeed, profile) -> None:
         state.epochs.pop(profile, None)
+        state.ready_profiles.discard(profile)
         session = state.encoders.pop(profile, None)
         self._receiver_rate.pop((feed_id, profile), None)
         if session is not None:

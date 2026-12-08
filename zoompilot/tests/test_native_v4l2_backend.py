@@ -315,6 +315,66 @@ class NativeProtocolTests(TestCase):
         self.assertFalse(session._decoder_ready)
         self.assertTrue(session._output.empty())
 
+    def test_keyframe_signal_is_serialized_with_close(self):
+        entered_signal = threading.Event()
+        finish_signal = threading.Event()
+
+        class Process:
+            def __init__(self):
+                self.events = []
+                self.returncode = None
+                self.stdin = io.BytesIO()
+                self.stdout = io.BytesIO()
+
+            def poll(self):
+                return self.returncode
+
+            def send_signal(self, _value):
+                self.events.append("signal-start")
+                entered_signal.set()
+                if not finish_signal.wait(2.0):
+                    raise OSError("test signal release timed out")
+                self.events.append("signal-done")
+
+            def terminate(self):
+                self.events.append("terminate")
+                self.returncode = -15
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+        process = Process()
+        session = self._session(process)
+        session._decoder_ready = True
+        request_error = []
+
+        def request():
+            try:
+                session.request_keyframe()
+            except Exception as exc:  # captured for assertion in the test thread
+                request_error.append(exc)
+
+        requester = threading.Thread(target=request)
+        requester.start()
+        self.assertTrue(entered_signal.wait(1.0))
+        state_lock_available = session._state_lock.acquire(blocking=False)
+        if state_lock_available:
+            session._state_lock.release()
+            finish_signal.set()
+            requester.join(1.0)
+            self.fail("request released ownership before the signal syscall completed")
+
+        closer = threading.Thread(target=session.close)
+        closer.start()
+        finish_signal.set()
+        requester.join(1.0)
+        closer.join(1.0)
+        self.assertFalse(requester.is_alive())
+        self.assertFalse(closer.is_alive())
+        self.assertEqual(request_error, [])
+        self.assertEqual(process.events, ["signal-start", "signal-done", "terminate"])
+        self.assertTrue(session._closed)
+
     def test_blocked_native_output_reader_does_not_block_sibling_session_and_close_releases_it(self):
         read_started = threading.Event()
         unblock_read = threading.Event()

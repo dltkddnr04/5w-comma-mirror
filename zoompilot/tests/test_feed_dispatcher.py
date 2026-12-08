@@ -419,6 +419,81 @@ class NativeAdmissionBackoffTests(unittest.TestCase):
             self.assertLessEqual(dispatcher.admission_snapshot()["encoder_processes"], 1)
             dispatcher.close()
 
+    def test_startup_pli_is_satisfied_by_first_idr_before_signalling_helper(self):
+        class StartupSession(self.NativeSession):
+            instances = []
+
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.outputs = deque()
+                self.keyframe_requests = 0
+
+            def submit_frame(self, sample, *, epoch):
+                super().submit_frame(sample, epoch=epoch)
+                self.outputs.append(NativeEncodedOutput(
+                    sample.sequence, sample.captured_at_ns, epoch, "idr",
+                    b"\x00\x00\x00\x01\x67\x42\xe0\x1f"
+                    b"\x00\x00\x00\x01\x68\xce\x06\xe2",
+                    b"\x00\x00\x00\x01\x65\x88",
+                ))
+                return True
+
+            def read_latest(self):
+                return self.outputs.popleft() if self.outputs else None
+
+            def request_keyframe(self):
+                if self.closed:
+                    raise RuntimeError("closed")
+                self.keyframe_requests += 1
+
+        coordinator = FakeCoordinator({"ui": [raw_ui(1), raw_ui(2), raw_ui(3)]})
+        publisher = FakePublisher()
+        dispatcher = self.make_dispatcher(coordinator)
+        dispatcher.publisher = publisher
+        request = {
+            "feeds": [{"id": "ui", "profile": "primary", "subscribers": 1}],
+            "keyframe_requests": [{"feed": "ui", "profile": "primary"}],
+        }
+        with patch("zoompilot.feed_dispatcher.NativeV4L2Session", StartupSession):
+            StartupSession.instances = []
+            dispatcher.reconcile(request)
+            dispatcher.dispatch_once()
+            session = StartupSession.instances[0]
+            self.assertTrue(session.started)
+            self.assertEqual(session.keyframe_requests, 0,
+                             "startup PLI must not signal before a validated first IDR")
+            self.assertIn(("ui", PRIMARY), dispatcher._pending_keyframes)
+
+            dispatcher.dispatch_once()
+            self.assertEqual([record.kind for record in publisher.records], ["idr"])
+            self.assertIn(PRIMARY, dispatcher.active["ui"].ready_profiles)
+            self.assertNotIn(("ui", PRIMARY), dispatcher._pending_keyframes,
+                             "the published startup IDR satisfies the coalesced PLI")
+
+            dispatcher.reconcile(request)
+            self.assertEqual(session.keyframe_requests, 1,
+                             "a later PLI after decoder readiness must signal normally")
+
+            state = dispatcher.active["ui"]
+            dispatcher._close_encoder("ui", state, PRIMARY)
+            state.last_submitted.pop(PRIMARY, None)
+            self.assertNotIn(PRIMARY, state.ready_profiles,
+                             "a replacement helper must not inherit old readiness")
+            dispatcher.reconcile(request)
+            dispatcher.dispatch_once()
+            replacement = StartupSession.instances[-1]
+            self.assertIsNot(replacement, session)
+            self.assertEqual(replacement.keyframe_requests, 0,
+                             "a PLI for a replacement helper must wait for its own first IDR")
+            self.assertIn(("ui", PRIMARY), dispatcher._pending_keyframes)
+
+            publisher_feedback = iter((set(), {("ui", PRIMARY)}))
+            publisher.take_keyframe_requests = lambda: next(publisher_feedback, set())
+            dispatcher.dispatch_once()
+            self.assertEqual(replacement.keyframe_requests, 1,
+                             "the startup IDR must not swallow newer publisher feedback")
+        dispatcher.close()
+
     def test_encoder_retry_backoff_yields_slot_and_survives_profile_release(self):
         clock = {"now": 200.0}
         coordinator = FakeCoordinator({

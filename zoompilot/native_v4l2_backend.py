@@ -444,6 +444,7 @@ class NativeV4L2Session:
         # not-yet-delivered P frame and gate concurrent reader completions until
         # a new IDR arrives. Use the same output lock as the reader and dequeue
         # path so an in-flight P cannot cross the recovery boundary.
+        signal_error = None
         with self._state_lock:
             if self._closed:
                 raise NativeV4L2Error("native encoder is unavailable for a keyframe request")
@@ -457,11 +458,16 @@ class NativeV4L2Session:
                     except queue.Empty:
                         break
                 self._decoder_ready = False
-        try:
-            process.send_signal(signal.SIGUSR1)
-        except (OSError, AttributeError) as exc:
+            # Serialize the local signal syscall with close() so teardown
+            # cannot mark the session closed and terminate the child between
+            # the availability check and SIGUSR1 delivery.
+            try:
+                process.send_signal(signal.SIGUSR1)
+            except (OSError, AttributeError) as exc:
+                signal_error = exc
+        if signal_error is not None:
             self._fail("native encoder keyframe request failed")
-            raise NativeV4L2Error("native encoder keyframe request failed") from exc
+            raise NativeV4L2Error("native encoder keyframe request failed") from signal_error
 
     def set_bitrate(self, bitrate_bps: int, *, timeout: float = _CONTROL_TIMEOUT_SECONDS) -> int:
         """Change only this helper's hardware rate, requiring exact readback.
