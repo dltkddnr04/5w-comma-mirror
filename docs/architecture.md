@@ -1,54 +1,21 @@
-# Architecture and acceptance status
+# 아키텍처 및 인수 검증 현황
 
-## Product path
+## 제품 실행 경로
 
-The product runtime is WebRTC-only. The comma sender acquires the final
-ZoomPilot UI through an opt-in renderer hook and can read the existing wide and
-narrow VisionIPC sources without changing their producers. A persistent native
-V4L2 H.264 backend feeds bounded CMIP access units into the authenticated
-WebRTC publisher. The Gen5W app receives H.264 through the maintained JNI
-receiver and renders to Android surfaces. Browser viewing uses authenticated
-HTTPS signaling and WebRTC. The former JPEG/HTTP polling implementation and
-its Android application/build are removed; no JPEG fallback is provided.
+제품 런타임은 WebRTC 전용입니다. comma 송신기는 명시적으로 활성화하는 렌더러 훅을 통해 최종 ZoomPilot 화면을 취득하고, 기존 광각 및 협각 VisionIPC 소스의 생산자를 변경하지 않고 읽을 수 있습니다. 지속적으로 동작하는 네이티브 V4L2 H.264 백엔드는 크기가 제한된 CMIP 액세스 유닛을 인증된 WebRTC 송신기에 전달합니다. Gen5W 앱은 유지보수 중인 JNI 수신기를 통해 H.264를 수신하고 Android Surface에 표시합니다. 브라우저 시청은 인증된 HTTPS 시그널링과 WebRTC를 사용합니다. 기존 JPEG/HTTP 폴링 구현과 Android 앱 및 빌드는 제거했으며 JPEG 대체 경로를 제공하지 않습니다.
 
-## Feed and privacy policy
+## 영상 피드 및 개인정보 보호 정책
 
-The canonical IDs remain `[ui, wide, narrow, driver]`. Public product playback
-supports UI, Wide Road, and Narrow Road. Driver is unavailable by default and
-is not subscribed, encoded, or transmitted by the product viewer. The driver
-source/DM research adapters are not a product path. No remote touch/input,
-vehicle control, driving restriction, OEM warning, rear-camera priority, or
-stock ZoomPilot recording behavior is changed.
+표준 피드 ID는 `[ui, wide, narrow, driver]`를 유지합니다. 공개 제품 재생은 UI, 광각 도로(Wide Road), 협각 도로(Narrow Road)를 지원합니다. 운전자 영상(Driver)은 기본적으로 사용할 수 없으며 제품 뷰어가 구독·인코딩·전송하지 않습니다. 운전자 영상 및 운전자 모니터링(DM) 연구용 어댑터는 제품 실행 경로에 포함되지 않습니다. 원격 터치·입력, 차량 제어, 주행 제한, 순정 경고, 후방 카메라 우선순위 또는 순정 ZoomPilot 녹화 동작은 변경하지 않습니다.
 
-UI capture is opt-in and copies owned RGBA bytes to a bounded local Unix
-socket. Camera paths retain source format metadata and use bounded source and
-encoder workers. The production encoder selection is explicit V4L2; libx264 is
-only for synthetic test fixtures. Unavailable or incompatible formats fail
-closed. Network signaling is authenticated HTTPS with enrolled trust and a
-private interface/subnet allowlist. Development listeners remain loopback.
+UI 캡처는 명시적으로 활성화해야 하며 소유권이 확보된 RGBA 바이트를 용량이 제한된 로컬 Unix 소켓으로 복사합니다. 카메라 경로는 원본 형식 메타데이터를 유지하고 자원 사용량이 제한된 소스·인코더 워커를 사용합니다. 제품 인코더는 V4L2를 명시적으로 선택하며 libx264는 합성 테스트 픽스처에만 사용합니다. 사용할 수 없거나 호환되지 않는 형식은 안전하게 거부합니다. 네트워크 시그널링은 등록된 신뢰 정보와 비공개 인터페이스·서브넷 허용 목록을 사용하는 인증된 HTTPS 기반입니다. 개발용 리스너는 루프백에만 바인딩합니다.
 
-Systemd registration is manually approved and current-boot only. The sender
-restarts a failed process within a bounded systemd start budget. The installer
-targets `/run/systemd/system`, verifies `/run` is a single tmpfs mount and the
-unit directory shares its filesystem, never remounts `/`, and does not write
-`/etc`. An intact approved installation can be explicitly restored after a
-reboot while preserving its private enrollment. The package has no persistent
-boot hook, so automatic restoration after power loss remains unsupported. A
-platform that does not satisfy the runtime-mount check is rejected.
+systemd 등록은 수동 승인 방식이며 현재 부팅 세션에만 유효합니다. 송신기는 제한된 systemd 시작 예산 내에서 실패한 프로세스를 재시작합니다. 설치기는 `/run/systemd/system`을 대상으로 하며 `/run`이 단일 tmpfs 마운트인지, 유닛 디렉터리가 동일한 파일시스템에 있는지 확인합니다. `/`를 다시 마운트하거나 `/etc`에 쓰지 않습니다. 승인된 설치본이 온전하다면 재부팅 후 기존 비공개 등록 정보를 보존하면서 명시적으로 복원할 수 있습니다. 패키지에 영구 부팅 훅이 없으므로 전원 손실 후 자동 복원은 아직 지원하지 않습니다. 런타임 마운트 검사를 만족하지 않는 플랫폼은 거부합니다.
 
-## Verification versus target behavior
+## 소프트웨어 검증과 실제 대상 기기 동작의 구분
 
-The repository includes synthetic H.264/browser/Android checks, Go concurrency
-and transport tests, Python source/installer tests, API 19 compilation, and
-fake-root transaction rehearsal. These tests establish software contracts and
-synthetic rendering only. They do not prove camera capture, V4L2 negotiation,
-encoder profile/SPS, recorder coexistence, installed UI hook loading, actual
-Gen5W ABI/MediaCodec behavior, OEM display priority, or target install/update/
-rollback.
+저장소는 합성 H.264·브라우저·Android 검사, Go 동시성 및 전송 테스트, Python 소스·설치기 테스트, API 19 컴파일 및 가상 루트 파일시스템을 이용한 트랜잭션 리허설을 포함합니다. 이 테스트들은 소프트웨어 계약과 합성 렌더링만 입증합니다. 실제 카메라 캡처, V4L2 협상, 인코더 프로파일/SPS, 순정 녹화와의 공존, 설치된 UI 훅 로딩, Gen5W ABI/MediaCodec 동작, 순정 디스플레이 우선순위 또는 실제 기기 설치·업데이트·롤백을 입증하지는 않습니다.
 
-The design goals remain primary 20 FPS, secondary 5 FPS, and end-to-end
-latency at or below 100 ms. They are not measured performance claims. See
-[validation gates](validation.md) and
-[pinned source evidence](../zoompilot/ROAD_FEED.md).
+설계 목표는 주 화면 초당 20프레임, 보조 화면 초당 5프레임, 종단 간 지연 100ms 이하입니다. 이는 실측 성능이 아닙니다. [검증 및 인수 기준](validation.md)과 [고정된 소스 근거](../zoompilot/ROAD_FEED.md)를 참고하세요.
 
-Planned architectural changes are tracked in the [development roadmap](roadmap.md), not as part of the current product design.
+계획된 아키텍처 변경은 현재 제품 설계에 포함하지 않고 [개발 로드맵](roadmap.md)에서 관리합니다.
