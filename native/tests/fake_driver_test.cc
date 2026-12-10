@@ -8,6 +8,8 @@
 namespace {
 std::vector<unsigned long> seen;
 std::map<uint32_t, int32_t> controls;
+std::map<uint32_t, int32_t> override_control_readback;
+uint32_t fail_control_readback=0;
 std::map<int32_t, size_t> ion_allocations;
 std::map<int32_t, int> ion_shared_fds;
 std::vector<int> exported_dma_buf_fds;
@@ -132,7 +134,10 @@ int fake_ioctl(int, unsigned long req, void *arg) {
       controls[c->id] = c->value;
     }
   } else if (req == VIDIOC_G_CTRL) {
-    auto *c = static_cast<v4l2_control *>(arg); c->value = controls[c->id];
+    auto *c = static_cast<v4l2_control *>(arg);
+    if (c->id==fail_control_readback) { errno=EINVAL; return -1; }
+    auto it=override_control_readback.find(c->id);
+    c->value=it==override_control_readback.end()?controls[c->id]:it->second;
   } else if (req == VIDIOC_REQBUFS) {
     auto *r = static_cast<v4l2_requestbuffers *>(arg);
     assert(r->memory == V4L2_MEMORY_USERPTR);
@@ -241,7 +246,7 @@ int main() {
   assert(std::count(seen.begin(), seen.end(), kIonIocAlloc) == kMinInputBuffers+kMinCaptureBuffers);
   assert(std::count(seen.begin(), seen.end(), kIonIocShare) == kMinInputBuffers+kMinCaptureBuffers);
   assert(std::count(seen.begin(), seen.end(), VIDIOC_STREAMON) == 2);
-  assert(controls[V4L2_CID_MPEG_VIDEO_H264_PROFILE] == V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE);
+  assert(controls[V4L2_CID_MPEG_VIDEO_H264_PROFILE] == V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE);
   assert(controls[V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE] == V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CAVLC);
   assert(controls[V4L2_CID_MPEG_VIDC_VIDEO_NUM_B_FRAMES] == 0);
   assert(controls[V4L2_CID_MPEG_VIDEO_BITRATE] == 1000000);
@@ -277,6 +282,36 @@ int main() {
   d.inputs.clear(); d.outputs.clear();
   assert(ion_allocations.empty() && ion_shared_fds.empty());
   d.ion.fd=-1; // do not close the synthetic descriptor
+
+  auto accepts_control_readback = [&] {
+    Device probe; probe.fd=-1; probe.ion.fd=99;
+    bool accepted=false;
+    try { probe.check_driver(); probe.configure(a); accepted=true; }
+    catch (const std::runtime_error &) {}
+    probe.inputs.clear(); probe.outputs.clear();
+    assert(ion_allocations.empty() && ion_shared_fds.empty());
+    probe.ion.fd=-1;
+    return accepted;
+  };
+  override_control_readback={{V4L2_CID_MPEG_VIDEO_H264_PROFILE,-EINVAL},
+                             {V4L2_CID_MPEG_VIDEO_H264_LEVEL,-EINVAL}};
+  assert(accepts_control_readback());
+  override_control_readback[V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE]=-EINVAL;
+  assert(!accepts_control_readback());
+  override_control_readback.erase(V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE);
+  override_control_readback[V4L2_CID_MPEG_VIDEO_H264_PROFILE]=V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE;
+  assert(!accepts_control_readback());
+  override_control_readback.clear();
+  fail_control_readback=V4L2_CID_MPEG_VIDEO_H264_PROFILE;
+  assert(!accepts_control_readback());
+  fail_control_readback=0;
+  // Plain Baseline output must not pass SPS validation even if the driver
+  // claimed to apply the Constrained Baseline request.
+  auto plain_baseline=sps_pps;
+  plain_baseline[5]=0x80;
+  bool saw_idr=false,saw_pframe=false;
+  std::vector<uint8_t> parsed_config;
+  assert(!parse_annexb(plain_baseline.data(),plain_baseline.size(),saw_idr,saw_pframe,parsed_config));
 
   // Exercise the actual UI geometry: MSM VIDC returns stride and Y scanlines
   // only through G_FMT, while sizeimage includes its padded Venus allocation.

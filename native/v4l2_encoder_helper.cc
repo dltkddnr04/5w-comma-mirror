@@ -438,7 +438,7 @@ struct Device {
     cap_bytes = out_pf[0].sizeimage;
     if (!in_bytes || in_bytes > kMaxRaw || !cap_bytes || cap_bytes > kMaxAu) fail("driver requested unsupported raw/encoded buffer size");
     v4l2_control controls[5]{};
-    controls[0].id = V4L2_CID_MPEG_VIDEO_H264_PROFILE; controls[0].value = V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE;
+    controls[0].id = V4L2_CID_MPEG_VIDEO_H264_PROFILE; controls[0].value = V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE;
     controls[1].id = V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE; controls[1].value = V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CAVLC;
     controls[2].id = V4L2_CID_MPEG_VIDEO_H264_LEVEL; controls[2].value = V4L2_MPEG_VIDEO_H264_LEVEL_3_1;
     controls[3].id = V4L2_CID_MPEG_VIDC_VIDEO_NUM_B_FRAMES; controls[3].value = 0;
@@ -446,10 +446,18 @@ struct Device {
     for (auto &control : controls) if (!ioctl_retry(fd, VIDIOC_S_CTRL, &control)) fail("required baseline/CAVLC/level control unsupported");
     v4l2_control header{}; header.id = V4L2_CID_MPEG_VIDEO_HEADER_MODE; header.value = V4L2_MPEG_VIDEO_HEADER_MODE_SEPARATE;
     if (!ioctl_retry(fd, VIDIOC_S_CTRL, &header)) fail("separate codec configuration output unsupported");
-    // Read back profile and entropy rather than trusting successful S_CTRL.
+    // On the enrolled MSM VIDC encoder, successful G_CTRL can return a
+    // negative sentinel for the AVC profile and level. The first output SPS
+    // must still prove the exact Constrained Baseline profile and level;
+    // never extend this exception to failed ioctls or other controls.
     for (auto expected : controls) {
       v4l2_control actual{}; actual.id = expected.id;
-      if (!ioctl_retry(fd, VIDIOC_G_CTRL, &actual) || actual.value != expected.value) fail("driver did not retain baseline/CAVLC controls");
+      if (!ioctl_retry(fd, VIDIOC_G_CTRL, &actual)) fail("driver could not read back H.264 controls");
+      const bool profile_or_level = expected.id == V4L2_CID_MPEG_VIDEO_H264_PROFILE ||
+                                    expected.id == V4L2_CID_MPEG_VIDEO_H264_LEVEL;
+      if (actual.value != expected.value && !(profile_or_level && actual.value == -EINVAL)) {
+        fail("driver did not retain H.264 controls");
+      }
     }
     bitrate=a.bitrate;
     v4l2_control actual_header{}; actual_header.id=header.id;
