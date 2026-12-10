@@ -708,6 +708,7 @@ std::pair<uint32_t,uint32_t> sps_dimensions(const std::vector<uint8_t> &nal) {
 }
 
 std::pair<uint32_t,uint32_t> config_dimensions(const std::vector<uint8_t> &config) {
+  std::pair<uint32_t,uint32_t> dimensions{};
   size_t i=0;
   while(i+3<config.size()) {
     size_t start=i,prefix=0;
@@ -722,11 +723,14 @@ std::pair<uint32_t,uint32_t> config_dimensions(const std::vector<uint8_t> &confi
       ++end;
     }
     if(end>start+prefix && (config[start+prefix]&0x1f)==7) {
-      return sps_dimensions(std::vector<uint8_t>(config.begin()+start+prefix,config.begin()+end));
+      const auto current=sps_dimensions(std::vector<uint8_t>(config.begin()+start+prefix,config.begin()+end));
+      if(dimensions.first && current!=dimensions) fail("H.264 SPS dimensions disagree within codec config");
+      dimensions=current;
     }
     i=end;
   }
-  fail("verified configuration lacks SPS dimensions");
+  if(!dimensions.first) fail("verified configuration lacks SPS dimensions");
+  return dimensions;
 }
 
 struct OutputEvent {

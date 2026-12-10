@@ -400,6 +400,12 @@ int main() {
   OutputValidator wrong_dimensions(320,180);
   try { wrong_dimensions.accept(false,sps_pps.data(),sps_pps.size()); } catch (const std::runtime_error &) { rejected=true; }
   assert(rejected);
+  auto mixed_sps=sps_pps;
+  const uint8_t other_size_sps[]={0,0,1,0x67,0x42,0xc0,0x1f,0x56,0x40,0x50,0x67,0xe7,0xc0,0x44,0x0,0x0,0x3,0x0,0x4,0x0,0x0,0x3,0x0,0xc8,0x3c,0x60,0xc9,0x20};
+  mixed_sps.insert(mixed_sps.end(),std::begin(other_size_sps),std::end(other_size_sps));
+  rejected=false;
+  try { validator.accept(true,mixed_sps.data(),mixed_sps.size()); } catch (const std::runtime_error &) { rejected=true; }
+  assert(rejected && validator.config()==sps_pps);
   events=validator.accept(false,idr_bytes,sizeof(idr_bytes));
   assert(events.size()==1 && events[0].kind==OutKind::kIdr && events[0].config.empty());
   events=validator.accept(false,p_au,sizeof(p_au));
