@@ -6,10 +6,11 @@ The dispatcher combines per-client demand by canonical `(feed, profile)` key.
 Identical subscriptions therefore share one capture lease and one encoder
 session. The explicitly synthetic FFmpeg path admits at most three persistent
 encoder processes for host fixtures only. The production native V4L2 path
-admits one encoder session. This is the only session ceiling supported by the
-available target evidence; simultaneous UI/Wide/Narrow hardware encoding
-remains deferred until separately authorized measurements prove additional
-capacity. Admission ranks all requested primary profiles before any secondary
+admits one encoder session as a software policy, not as a physical hardware
+limit. The [detached comma four benchmark](comma-four-full-resolution-bench-2026-12-10.md)
+measures a different workload on Sunnypilot and does not validate sustained
+UI/Wide/Narrow encoding on the supported ZoomPilot target or raise the product
+ceiling. Admission ranks all requested primary profiles before any secondary
 profile, then ranks secondaries by subscriber count and breaks ties in canonical
 `ui, wide, narrow` order. This makes admission independent of demand row order
 and keeps a newly selected primary from losing a slot to a thumbnail.

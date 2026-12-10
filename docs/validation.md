@@ -16,6 +16,8 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s zoompilot/tests -v
 
 ## 정차 상태 실기기 인수
 
+차량과 분리한 comma four의 [2688×1520 원본 및 동시 인코딩 관측 기록](comma-four-full-resolution-bench-2026-12-10.md)은 아래 인수 기준과 별개입니다.
+
 실기기 인수는 독립된 검증 단계이며 정확한 comma four, ZoomPilot 빌드, Gen5W, NEMESIS 버전 및 보호된 서명 패키지를 정차 상태에서 시험하기 전까지 완료되지 않습니다. 다음 항목은 소프트웨어 테스트만으로 입증할 수 없습니다.
 
 - 런타임의 읽기 전용 V4L2 형식 및 버퍼 레이아웃, 실제 constrained baseline/CAVLC SPS, 키프레임 복구 및 지속적인 인코딩 성공.
