@@ -13,7 +13,7 @@ NEGOTIATED_PROFILE_LEVEL_ID = bytes((0x42, 0xE0, 0x1F))
 
 
 def matches_negotiated_profile(config: bytes) -> bool:
-    """Return true only when a bounded CMIP config contains the negotiated SPS."""
+    """Return true only if every SPS in a bounded CMIP config matches."""
     if not isinstance(config, bytes) or not config:
         return False
     if len(config) > MAX_CONFIG_BYTES:
@@ -27,7 +27,7 @@ def matches_negotiated_profile(config: bytes) -> bool:
     # 42c01f while the receiver advertises 42e01f; both satisfy that exact
     # constrained-baseline set at level 3.1. The SPS is inspected, never
     # rewritten or relabeled. High/Main and other levels fail closed.
-    return any(
+    return bool(found) and all(
         len(nal) >= 4
         and nal[1] == NEGOTIATED_PROFILE_LEVEL_ID[0]
         and (nal[2] & 0x4F) == 0x40

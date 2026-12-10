@@ -24,18 +24,21 @@ func matchesNegotiatedH264ProfileID(nals [][]byte, profileLevelID [3]byte) bool 
 	if !supportedH264ProfileLevelID(profileLevelID) {
 		return false
 	}
+	foundSPS := false
 	for _, nal := range nals {
-		// RFC 6184 Table 5 defines profile_idc=42/profile-iop=x1xx0000 as
-		// Constrained Baseline. Validate the SPS against the profile-level-id
-		// actually present in the generated answer; never relabel the stream.
-		if len(nal) >= 4 && nal[0]&0x1f == 7 &&
-			nal[1] == profileLevelID[0] &&
-			(nal[2]&0x4f) == (profileLevelID[1]&0x4f) &&
-			nal[3] == profileLevelID[2] {
-			return true
+		if len(nal) == 0 || nal[0]&0x1f != 7 {
+			continue
 		}
+		// RFC 6184 Table 5 defines profile_idc=42/profile-iop=x1xx0000 as
+		// Constrained Baseline. Every SPS must match: a decoder can select
+		// a parameter set other than the first one.
+		if len(nal) < 4 || nal[1] != profileLevelID[0] ||
+			(nal[2]&0x4f) != (profileLevelID[1]&0x4f) || nal[3] != profileLevelID[2] {
+			return false
+		}
+		foundSPS = true
 	}
-	return false
+	return foundSPS
 }
 
 func supportedH264ProfileLevelID(value [3]byte) bool {

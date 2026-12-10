@@ -29,6 +29,14 @@ class NegotiatedH264ProfileTests(unittest.TestCase):
             annexb(bytes((0x67, 0x42, 0xE0, 0x20)), bytes((0x68, 0xCE)))
         ))
 
+    def test_rejects_mixed_sps_levels(self):
+        config = annexb(
+            bytes((0x67, 0x42, 0xC0, 0x1F)),
+            bytes((0x67, 0x42, 0xC0, 0x20)),
+            bytes((0x68, 0xCE)),
+        )
+        self.assertFalse(matches_negotiated_profile(config))
+
     def test_rejects_malformed_or_oversized_configuration(self):
         self.assertFalse(matches_negotiated_profile(b""))
         self.assertFalse(matches_negotiated_profile(b"not-annex-b"))
