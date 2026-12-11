@@ -325,7 +325,8 @@ int main() {
 
   // The output-mode selector accepts only the measured road-primary exception
   // at Level 3.2; all smaller modes remain at the existing Level 3.1.
-  auto sps_level32=sps_pps; sps_level32[7]=0x20;
+  // Three-byte Annex B start code, NAL header, profile, constraints, level.
+  auto sps_level32=sps_pps; sps_level32[6]=0x20;
   OutputValidator level32_validator(640,360,0x20);
   auto level32_events=level32_validator.accept(true,sps_level32.data(),sps_level32.size());
   assert(level32_events.size()==1 && level32_events[0].kind==OutKind::kConfig);
