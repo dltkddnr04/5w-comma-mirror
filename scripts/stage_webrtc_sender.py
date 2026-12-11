@@ -22,6 +22,7 @@ MAX_BINARY_BYTES = 64 * 1024 * 1024
 MAX_ENCODER_BYTES = 32 * 1024 * 1024
 BUILD_PATH = "github.com/dltkddnr04/5w-comma-mirror/webrtc/cmd/mirror-integration"
 ENCODER_PATH = "bin/msm-v4l2-encoder-helper"
+OPENPILOT_IMPORT_ROOT = "/data/openpilot"
 SOURCES = (
     "comma/media_contract.py", "comma/media_ipc_v3.py",
     "zoompilot/feed_dispatcher.py", "zoompilot/h264_access_unit.py", "zoompilot/h264_profile.py",
@@ -47,11 +48,12 @@ User=comma
 WorkingDirectory={DEVICE_PATH}
 UMask=0077
 Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONPATH={OPENPILOT_IMPORT_ROOT}
 NoNewPrivileges=true
 Restart=on-failure
 RestartSec=3s
 TimeoutStopSec=15s
-ExecStart=/usr/local/venv/bin/python -m zoompilot.feed_dispatcher --go-binary {DEVICE_PATH}/bin/mirror-integration --go-workdir {DEVICE_PATH} --ui-socket {DEVICE_PATH}/private/ui.sock --mici-socket {DEVICE_PATH}/private/mici.sock --lan-config {DEVICE_PATH}/private/lan.json --approval-marker {DEVICE_PATH}/private/approved --encoder-backend native-v4l2 --encoder-binary {DEVICE_PATH}/{ENCODER_PATH}
+ExecStart=/usr/local/venv/bin/python -s -m zoompilot.feed_dispatcher --go-binary {DEVICE_PATH}/bin/mirror-integration --go-workdir {DEVICE_PATH} --ui-socket {DEVICE_PATH}/private/ui.sock --mici-socket {DEVICE_PATH}/private/mici.sock --lan-config {DEVICE_PATH}/private/lan.json --approval-marker {DEVICE_PATH}/private/approved --encoder-backend native-v4l2 --encoder-binary {DEVICE_PATH}/{ENCODER_PATH}
 """
 
 

@@ -57,6 +57,7 @@ SUPPORTED_AGNOS_RELEASE = "20.6"
 PINNED_ZOOMPILOT_ROOT = "/data/openpilot"
 SERVICE_PYTHON = "/usr/local/venv/bin/python"
 SENDER_INSTALL_ROOT = "/data/5w-comma-mirror-webrtc"
+OPENPILOT_IMPORT_ROOT = PINNED_ZOOMPILOT_ROOT
 REQUIRED_IMPORTS = ("openpilot.cereal.messaging", "openpilot.cereal.visionipc",
                     "msgq.visionipc", "zoompilot.feed_dispatcher")
 MAX_OBSERVATION_BYTES = 8192
@@ -401,9 +402,12 @@ def probe_service_python() -> dict:
     read_fd, write_fd = os.pipe()
     code = (
         "import importlib, json, os, sys; "
+        f"sys.path.insert(0, {SENDER_INSTALL_ROOT!r}); "
+        f"sys.path.insert(1, {OPENPILOT_IMPORT_ROOT!r}); "
         f"names={REQUIRED_IMPORTS!r}; "
-        "[importlib.import_module(name) for name in names]; "
-        f"os.write({write_fd}, json.dumps({{'version': '.'.join(map(str, sys.version_info[:3])), 'imports': names}}).encode('ascii'))"
+        "modules=[importlib.import_module(name) for name in names]; "
+        "origins={name: module.__file__ for name, module in zip(names, modules)}; "
+        f"os.write({write_fd}, json.dumps({{'version': '.'.join(map(str, sys.version_info[:3])), 'imports': names, 'origins': origins}}).encode('ascii'))"
     )
     try:
         try:
@@ -424,11 +428,22 @@ def probe_service_python() -> dict:
     if result.returncode != 0 or not output or len(output) > 4096:
         raise ValueError("service Python import probe failed")
     value = _strict_json(output, "service Python probe")
-    if (set(value) != {"version", "imports"}
+    if (set(value) != {"version", "imports", "origins"}
             or not isinstance(value["version"], str)
             or re.fullmatch(r"3\.[0-9]+(?:\.[0-9]+)?", value["version"]) is None
-            or value["imports"] != list(REQUIRED_IMPORTS)):
+            or value["imports"] != list(REQUIRED_IMPORTS)
+            or not isinstance(value["origins"], dict)
+            or set(value["origins"]) != set(REQUIRED_IMPORTS)):
         raise ValueError("service Python probe returned incomplete results")
+    for name, origin in value["origins"].items():
+        expected_root = SENDER_INSTALL_ROOT if name.startswith("zoompilot.") else OPENPILOT_IMPORT_ROOT
+        try:
+            if (not isinstance(origin, str) or not os.path.isabs(origin)
+                    or os.path.commonpath((expected_root, origin)) != expected_root
+                    or origin == expected_root):
+                raise ValueError("service Python import came from an unexpected checkout")
+        except ValueError as exc:
+            raise ValueError("service Python import came from an unexpected checkout") from exc
     return value
 
 

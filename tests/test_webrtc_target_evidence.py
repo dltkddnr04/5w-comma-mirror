@@ -592,7 +592,11 @@ class ReadOnlyTargetEvidenceTests(unittest.TestCase):
             self.assertEqual(list(data.iterdir()), [])
 
     def test_service_python_probe_is_bounded_and_never_runs_zoom_pilot_main(self):
-        payload = json.dumps({"version": "3.12.3", "imports": list(collector.REQUIRED_IMPORTS)}).encode()
+        payload = json.dumps({
+            "version": "3.12.3", "imports": list(collector.REQUIRED_IMPORTS),
+            "origins": {name: f"{(collector.SENDER_INSTALL_ROOT if name.startswith('zoompilot.') else collector.OPENPILOT_IMPORT_ROOT)}/{name.replace('.', '/')}.py"
+                        for name in collector.REQUIRED_IMPORTS},
+        }).encode()
         calls = []
 
         def fake_run(argv, **kwargs):
@@ -602,13 +606,58 @@ class ReadOnlyTargetEvidenceTests(unittest.TestCase):
 
         with patch.object(collector.subprocess, "run", side_effect=fake_run):
             self.assertEqual(collector.probe_service_python(), {
-                "version": "3.12.3", "imports": list(collector.REQUIRED_IMPORTS)})
+                "version": "3.12.3", "imports": list(collector.REQUIRED_IMPORTS),
+                "origins": {name: f"{(collector.SENDER_INSTALL_ROOT if name.startswith('zoompilot.') else collector.OPENPILOT_IMPORT_ROOT)}/{name.replace('.', '/')}.py"
+                            for name in collector.REQUIRED_IMPORTS}})
         argv, kwargs = calls[0]
         self.assertEqual(argv[:4], [collector.SERVICE_PYTHON, "-E", "-s", "-B"])
         self.assertEqual(kwargs["cwd"], collector.SENDER_INSTALL_ROOT)
         self.assertEqual(kwargs["timeout"], 15)
         self.assertIn("importlib.import_module", argv[-1])
         self.assertNotIn("selfdrive.ui", argv[-1])
+        self.assertIn("sys.path.insert(0,", argv[-1])
+
+    def test_service_python_probe_uses_fixed_checkout_path_with_isolation_and_hostile_shell_env(self):
+        with tempfile.TemporaryDirectory(prefix="sender-pythonpath-") as temp:
+            checkout = Path(temp) / "checkout"
+            hostile = Path(temp) / "hostile"
+            checkout.mkdir()
+            hostile.mkdir()
+            for package, module in (("openpilot", "cereal.messaging"),
+                                    ("openpilot", "cereal.visionipc"),
+                                    ("msgq", "visionipc")):
+                current = checkout / package
+                for part in module.split(".")[:-1]:
+                    current /= part
+                current.mkdir(parents=True, exist_ok=True)
+                (current / "__init__.py").touch()
+                (current / (module.split(".")[-1] + ".py")).write_text("ORIGIN = 'fixed-checkout'\n")
+            stage = Path(temp) / "stage"
+            (stage / "zoompilot").mkdir(parents=True)
+            (stage / "zoompilot/__init__.py").touch()
+            (stage / "zoompilot/feed_dispatcher.py").write_text("ORIGIN = 'staged-sender'\n")
+            (checkout / "zoompilot").mkdir()
+            (checkout / "zoompilot/__init__.py").touch()
+            (checkout / "zoompilot/feed_dispatcher.py").write_text(
+                "raise RuntimeError('target checkout shadowed staged sender')\n")
+            (hostile / "openpilot").mkdir()
+            (hostile / "openpilot/__init__.py").write_text("raise RuntimeError('hostile PYTHONPATH used')\n")
+            with patch.object(collector, "OPENPILOT_IMPORT_ROOT", str(checkout)), \
+                    patch.object(collector, "SENDER_INSTALL_ROOT", str(stage)), \
+                    patch.object(collector, "SERVICE_PYTHON", sys.executable), \
+                    patch.dict(os.environ, {"PYTHONPATH": str(hostile)}):
+                result = collector.probe_service_python()
+            self.assertEqual(result["imports"], list(collector.REQUIRED_IMPORTS))
+            self.assertEqual(result["origins"]["zoompilot.feed_dispatcher"],
+                             str(stage / "zoompilot/feed_dispatcher.py"))
+            for name in ("openpilot.cereal.messaging", "openpilot.cereal.visionipc", "msgq.visionipc"):
+                self.assertEqual(result["origins"][name], str(checkout / Path(*name.split(".")).with_suffix(".py")))
+
+        from scripts import stage_webrtc_sender as stager
+        self.assertEqual(stager.OPENPILOT_IMPORT_ROOT, collector.OPENPILOT_IMPORT_ROOT)
+        self.assertEqual(collector.OPENPILOT_IMPORT_ROOT, collector.PINNED_ZOOMPILOT_ROOT)
+        self.assertIn(f"Environment=PYTHONPATH={collector.OPENPILOT_IMPORT_ROOT}", stager.UNIT)
+        self.assertIn(f"ExecStart={collector.SERVICE_PYTHON} -s -m zoompilot.feed_dispatcher ", stager.UNIT)
 
     def test_encoder_observation_is_bounded_private_json(self):
         observation = {"schema": collector.ENCODER_OBSERVATION_SCHEMA, "operator_reviewed": True}
