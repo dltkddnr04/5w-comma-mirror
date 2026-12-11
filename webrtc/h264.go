@@ -12,10 +12,11 @@ import (
 )
 
 var negotiatedH264ProfileLevelID = [3]byte{0x42, 0xe0, 0x1f}
+var h264ConstrainedBaselineLevel32 = [3]byte{0x42, 0xe0, 0x20}
 
-// matchesNegotiatedH264Profile validates the SPS bytes against the exact
-// profile-level-id advertised by the receive-only clients. An encoder's
-// requested controls are not evidence of its resulting bitstream profile.
+// matchesNegotiatedH264Profile validates the legacy/default Level 3.1 SPS.
+// Mode-specific sends use matchesNegotiatedH264ProfileID; encoder controls
+// are not evidence of the resulting bitstream profile.
 func matchesNegotiatedH264Profile(nals [][]byte) bool {
 	return matchesNegotiatedH264ProfileID(nals, negotiatedH264ProfileLevelID)
 }
@@ -41,15 +42,44 @@ func matchesNegotiatedH264ProfileID(nals [][]byte, profileLevelID [3]byte) bool 
 	return foundSPS
 }
 
+func matchesSupportedH264Profile(nals [][]byte) bool {
+	var selected [3]byte
+	found := false
+	for _, nal := range nals {
+		if len(nal) == 0 || nal[0]&0x1f != 7 {
+			continue
+		}
+		if len(nal) < 4 {
+			return false
+		}
+		id := [3]byte{nal[1], nal[2], nal[3]}
+		if !supportedH264ProfileLevelID(id) || (found && id[2] != selected[2]) {
+			return false
+		}
+		selected, found = id, true
+	}
+	return found
+}
+
 func supportedH264ProfileLevelID(value [3]byte) bool {
 	return value[0] == negotiatedH264ProfileLevelID[0] &&
 		(value[1]&0x4f) == (negotiatedH264ProfileLevelID[1]&0x4f) &&
-		value[2] == negotiatedH264ProfileLevelID[2]
+		(value[2] == negotiatedH264ProfileLevelID[2] || value[2] == h264ConstrainedBaselineLevel32[2])
 }
 
-func negotiatedH264SDPFmtpLine() string {
+func requiredH264ProfileLevelID(feed string, profile Profile) [3]byte {
+	// ZoomPilot's pinned primary road streams are 1344x760 at 20 fps and
+	// require Level 3.2 by MaxFS. UI, secondary road profiles, and the
+	// fail-closed Driver path remain at the existing Level 3.1 contract.
+	if (feed == "wide" || feed == "narrow") && profile == Primary {
+		return h264ConstrainedBaselineLevel32
+	}
+	return negotiatedH264ProfileLevelID
+}
+
+func negotiatedH264SDPFmtpLine(level [3]byte) string {
 	return "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=" +
-		hex.EncodeToString(negotiatedH264ProfileLevelID[:])
+		hex.EncodeToString(level[:])
 }
 
 // negotiatedH264ProfileLevels parses the actual generated answer, requiring
@@ -64,33 +94,49 @@ func negotiatedH264ProfileLevels(answer string) ([][3]byte, error) {
 		if media.MediaName.Media != "video" {
 			continue
 		}
-		if media.MediaName.Port.Value == 0 {
-			return nil, errors.New("video m-line was rejected during H.264 negotiation")
+		id, err := negotiatedH264ProfileLevelsForMedia(media)
+		if err != nil {
+			return nil, err
 		}
-		if _, ok := media.Attribute("sendonly"); !ok {
-			return nil, errors.New("video answer is not sendonly")
+		levels = append(levels, id...)
+	}
+	if len(levels) == 0 {
+		return nil, errors.New("H.264 answer has no active video m-lines")
+	}
+	return levels, nil
+}
+
+func negotiatedH264ProfileLevelsForMedia(media *sdp.MediaDescription) ([][3]byte, error) {
+	if media == nil || media.MediaName.Media != "video" || media.MediaName.Port.Value == 0 {
+		return nil, errors.New("video m-line was rejected during H.264 negotiation")
+	}
+	if _, ok := media.Attribute("sendonly"); !ok {
+		return nil, errors.New("video answer is not sendonly")
+	}
+	payloads := make(map[string]bool)
+	for _, format := range media.MediaName.Formats {
+		payloads[format] = true
+	}
+	h264Payloads := make([]string, 0, 2)
+	for _, attr := range media.Attributes {
+		if attr.Key != "rtpmap" {
+			continue
 		}
-		payloads := make(map[string]bool)
-		for _, format := range media.MediaName.Formats {
-			payloads[format] = true
+		fields := strings.Fields(attr.Value)
+		if len(fields) != 2 || !payloads[fields[0]] {
+			continue
 		}
-		h264Payloads := make([]string, 0, 1)
-		for _, attr := range media.Attributes {
-			if attr.Key != "rtpmap" {
-				continue
-			}
-			fields := strings.Fields(attr.Value)
-			if len(fields) != 2 || !payloads[fields[0]] {
-				continue
-			}
-			codec := strings.Split(fields[1], "/")
-			if len(codec) == 2 && strings.EqualFold(codec[0], "H264") && codec[1] == "90000" {
-				h264Payloads = append(h264Payloads, fields[0])
-			}
+		codec := strings.Split(fields[1], "/")
+		if len(codec) == 2 && strings.EqualFold(codec[0], "H264") && codec[1] == "90000" {
+			h264Payloads = append(h264Payloads, fields[0])
 		}
-		if len(h264Payloads) != 1 {
-			return nil, errors.New("video answer must select one H.264/90000 payload")
-		}
+	}
+	if len(h264Payloads) == 0 || len(h264Payloads) > 2 {
+		return nil, errors.New("video answer must select one or two supported H.264/90000 payloads")
+	}
+	levels := make([][3]byte, 0, len(h264Payloads))
+	seenProfiles := make(map[[3]byte]bool, len(h264Payloads))
+	for _, payload := range h264Payloads {
 		var fmtp string
 		found := false
 		for _, attr := range media.Attributes {
@@ -98,7 +144,7 @@ func negotiatedH264ProfileLevels(answer string) ([][3]byte, error) {
 				continue
 			}
 			fields := strings.Fields(attr.Value)
-			if len(fields) >= 2 && fields[0] == h264Payloads[0] {
+			if len(fields) >= 2 && fields[0] == payload {
 				if found {
 					return nil, errors.New("duplicate H.264 fmtp parameters")
 				}
@@ -117,13 +163,11 @@ func negotiatedH264ProfileLevels(answer string) ([][3]byte, error) {
 			return nil, errors.New("H.264 answer selected unsupported packetization-mode")
 		}
 		id, err := parseH264ProfileLevelID(params["profile-level-id"])
-		if err != nil || !supportedH264ProfileLevelID(id) {
-			return nil, errors.New("H.264 answer selected unsupported profile-level-id")
+		if err != nil || !supportedH264ProfileLevelID(id) || seenProfiles[id] {
+			return nil, errors.New("H.264 answer selected unsupported or duplicate profile-level-id")
 		}
+		seenProfiles[id] = true
 		levels = append(levels, id)
-	}
-	if len(levels) == 0 {
-		return nil, errors.New("H.264 answer has no active video m-lines")
 	}
 	return levels, nil
 }
@@ -146,6 +190,49 @@ func validateH264ConfigForAnswer(config []byte, answer string) error {
 		if !matchesNegotiatedH264ProfileID(nals, level) {
 			return errors.New("sender SPS does not match negotiated H.264 profile-level-id")
 		}
+	}
+	return nil
+}
+
+func validateH264AnswerForFeeds(answer string, feeds []requestFeed) error {
+	var parsed sdp.SessionDescription
+	if err := parsed.UnmarshalString(answer); err != nil {
+		return fmt.Errorf("invalid negotiated SDP: %w", err)
+	}
+	seen := make(map[string]bool, len(feeds))
+	for _, media := range parsed.MediaDescriptions {
+		if media.MediaName.Media != "video" {
+			continue
+		}
+		msid, ok := media.Attribute("msid")
+		parts := strings.Fields(msid)
+		if !ok || len(parts) != 2 || parts[0] != "comma-mirror" {
+			return errors.New("H.264 answer omitted the authenticated feed identity")
+		}
+		feedID := parts[1]
+		var request *requestFeed
+		for i := range feeds {
+			if feeds[i].ID == feedID {
+				request = &feeds[i]
+				break
+			}
+		}
+		if request == nil || seen[feedID] {
+			return errors.New("H.264 answer has an unknown or duplicate feed identity")
+		}
+		level := requiredH264ProfileLevelID(request.ID, request.Profile)
+		levels, err := negotiatedH264ProfileLevelsForMedia(media)
+		matched := false
+		for _, selected := range levels {
+			matched = matched || selected == level
+		}
+		if err != nil || len(levels) != 1 || !matched {
+			return errors.New("H.264 answer level does not match the feed's output mode")
+		}
+		seen[feedID] = true
+	}
+	if len(seen) != len(feeds) {
+		return errors.New("H.264 answer did not bind every requested feed")
 	}
 	return nil
 }

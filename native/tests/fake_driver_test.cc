@@ -215,6 +215,15 @@ int main() {
   fake_query_capabilities=V4L2_CAP_STREAMING | V4L2_CAP_VIDEO_M2M_MPLANE;
   assert(querycap_accepts()); // combined M2M MPLANE remains supported
   fake_query_capabilities=V4L2_CAP_DEVICE_CAPS;
+  const H264Level mode31 = h264_level_for_output(536,240,20);
+  const H264Level road32 = h264_level_for_output(1344,760,20);
+  const H264Level secondary31 = h264_level_for_output(448,254,5);
+  assert(mode31.idc==0x1f && mode31.v4l2==V4L2_MPEG_VIDEO_H264_LEVEL_3_1);
+  assert(secondary31.idc==0x1f && secondary31.v4l2==V4L2_MPEG_VIDEO_H264_LEVEL_3_1);
+  assert(road32.idc==0x20 && road32.v4l2==V4L2_MPEG_VIDEO_H264_LEVEL_3_2);
+  bool unsupported_level=false;
+  try { (void)h264_level_for_output(1920,720,20); } catch(const std::runtime_error &) { unsupported_level=true; }
+  assert(unsupported_level);
   fake_query_device_caps=V4L2_CAP_STREAMING | V4L2_CAP_VIDEO_OUTPUT_MPLANE;
   assert(!querycap_accepts()); // one direction cannot identify an encoder
   fake_query_device_caps=V4L2_CAP_VIDEO_OUTPUT_MPLANE | V4L2_CAP_VIDEO_CAPTURE_MPLANE;
@@ -229,6 +238,7 @@ int main() {
   Args a; a.feed="wide"; a.format=Format::kNv12; a.profile=Profile::kPrimary;
   a.width=640; a.height=360; a.stride=640; a.uv_offset=640*360;
   a.out_width=640; a.out_height=360; a.fps=20; a.bitrate=1000000;
+  a.h264_level_idc=0x1f; a.v4l2_h264_level=V4L2_MPEG_VIDEO_H264_LEVEL_3_1;
   Device d; d.fd=9;
   d.ion.fd=99; // injected ION client descriptor; no target /dev/ion access
   d.check_driver();
@@ -311,7 +321,33 @@ int main() {
   plain_baseline[5]=0x80;
   bool saw_idr=false,saw_pframe=false;
   std::vector<uint8_t> parsed_config;
-  assert(!parse_annexb(plain_baseline.data(),plain_baseline.size(),saw_idr,saw_pframe,parsed_config));
+  assert(!parse_annexb(plain_baseline.data(),plain_baseline.size(),saw_idr,saw_pframe,parsed_config,0x1f));
+
+  // The output-mode selector accepts only the measured road-primary exception
+  // at Level 3.2; all smaller modes remain at the existing Level 3.1.
+  auto sps_level32=sps_pps; sps_level32[7]=0x20;
+  OutputValidator level32_validator(640,360,0x20);
+  auto level32_events=level32_validator.accept(true,sps_level32.data(),sps_level32.size());
+  assert(level32_events.size()==1 && level32_events[0].kind==OutKind::kConfig);
+  OutputValidator level31_validator(640,360,0x1f);
+  bool wrong_level_rejected=false;
+  try { level31_validator.accept(true,sps_level32.data(),sps_level32.size()); }
+  catch(const std::runtime_error &) { wrong_level_rejected=true; }
+  assert(wrong_level_rejected);
+
+  // Exercise the actual product encoder control path at 1344x760@20. A fake
+  // driver is used; this proves selection/control wiring, not hardware output.
+  format_width=1344; format_height=760;
+  Args road_args=a; road_args.width=1344; road_args.height=760; road_args.stride=1344;
+  road_args.uv_offset=1344*760; road_args.out_width=1344; road_args.out_height=760;
+  road_args.h264_level_idc=0x20; road_args.v4l2_h264_level=V4L2_MPEG_VIDEO_H264_LEVEL_3_2;
+  Device road_device; road_device.fd=-1; road_device.ion.fd=99;
+  road_device.check_driver(); road_device.configure(road_args);
+  assert(controls[V4L2_CID_MPEG_VIDEO_H264_LEVEL]==V4L2_MPEG_VIDEO_H264_LEVEL_3_2);
+  road_device.inputs.clear(); road_device.outputs.clear();
+  assert(ion_allocations.empty() && ion_shared_fds.empty());
+  road_device.ion.fd=-1;
+  format_width=640; format_height=360;
 
   // Exercise the actual UI geometry: MSM VIDC returns stride and Y scanlines
   // only through G_FMT, while sizeimage includes its padded Venus allocation.
@@ -320,6 +356,7 @@ int main() {
   Args ui_args=a; ui_args.feed="ui"; ui_args.format=Format::kRgba;
   ui_args.width=format_width; ui_args.height=format_height; ui_args.stride=format_width*4;
   ui_args.uv_offset=0; ui_args.out_width=format_width; ui_args.out_height=format_height;
+  ui_args.h264_level_idc=0x1f; ui_args.v4l2_h264_level=V4L2_MPEG_VIDEO_H264_LEVEL_3_1;
   Device ui_device; ui_device.fd=-1; ui_device.ion.fd=99;
   ui_device.check_driver(); ui_device.configure(ui_args);
   assert(ui_device.in_stride==640 && ui_device.in_scanlines==256);
@@ -383,21 +420,21 @@ int main() {
   assert(yuv[0]==235 && yuv[4]==128 && yuv[5]==128);
   const uint8_t au[] = {0,0,0,1,0x67,0x42,0xe0,0x1f,0x80,0,0,1,0x68,0x80,0,0,1,0x65,0x80};
   bool idr=false,p=false; std::vector<uint8_t> config;
-  assert(parse_annexb(au,sizeof(au),idr,p,config));
+  assert(parse_annexb(au,sizeof(au),idr,p,config,0x1f));
   assert(idr && !p && !config.empty());
   const uint8_t final_sps[] = {0,0,1,0x67,0x42,0xe0,0x1f,0x80};
   idr=false;p=false;config.clear();
-  assert(!parse_annexb(final_sps,sizeof(final_sps),idr,p,config)); // PPS absent
+  assert(!parse_annexb(final_sps,sizeof(final_sps),idr,p,config,0x1f)); // PPS absent
   assert(config.size()==sizeof(final_sps) && config.back()==0x80); // final NAL not truncated
   const uint8_t p_au[] = {0,0,1,0x41,0x80}; idr=false;p=false;config.clear();
-  assert(parse_annexb(p_au,sizeof(p_au),idr,p,config));
+  assert(parse_annexb(p_au,sizeof(p_au),idr,p,config,0x1f));
   assert(!idr && p && config.empty());
-  OutputValidator validator(640,360);
+  OutputValidator validator(640,360,0x1f);
   auto events=validator.accept(true,sps_pps.data(),sps_pps.size()); // separate CODECCONFIG output
   assert(events.size()==1 && events[0].kind==OutKind::kConfig);
   assert(validator.accept(false,p_au,sizeof(p_au)).empty()); // no P before initial IDR
   bool rejected=false;
-  OutputValidator wrong_dimensions(320,180);
+  OutputValidator wrong_dimensions(320,180,0x1f);
   try { wrong_dimensions.accept(false,sps_pps.data(),sps_pps.size()); } catch (const std::runtime_error &) { rejected=true; }
   assert(rejected);
   auto mixed_sps=sps_pps;
@@ -427,7 +464,7 @@ int main() {
   const uint8_t partial[]={0,0,1,0x67,0x42}; rejected=false;
   try { validator.accept(false,partial,sizeof(partial)); } catch (const std::runtime_error &) { rejected=true; }
   assert(rejected);
-  OutputValidator no_config_validator(640,360); rejected=false;
+  OutputValidator no_config_validator(640,360,0x1f); rejected=false;
   try { no_config_validator.accept(false,p_au,sizeof(p_au)); } catch (const std::runtime_error &) { rejected=true; }
   assert(rejected);
 
@@ -440,7 +477,7 @@ int main() {
   timeout_device.capture_timeout=std::chrono::milliseconds(3); timeout_device.start();
   InputFrame timeout_frame; timeout_frame.sequence=8; timeout_frame.captured_ns=9000000000ULL;
   timeout_frame.epoch="epoch"; timeout_frame.pixels.assign(640*360*3/2,128);
-  OutputValidator timeout_validator(640,360);
+  OutputValidator timeout_validator(640,360,0x1f);
   events=timeout_validator.accept(true,sps_pps.data(),sps_pps.size());
   assert(events.size()==1 && events[0].kind==OutKind::kConfig);
   events=timeout_validator.accept(false,idr_bytes,sizeof(idr_bytes));

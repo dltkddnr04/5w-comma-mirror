@@ -11,6 +11,7 @@ from comma.media_contract import PRIMARY, SECONDARY, ClockDomain
 from zoompilot.feed_coordinator import MediaInput, RawLayout, SourceFormat
 from zoompilot.feed_dispatcher import FeedDispatcher, _parse_args, secondary_size
 from zoompilot.h264_profile import matches_negotiated_profile
+from zoompilot.h264_profile import LEVEL_31, LEVEL_32
 from zoompilot.native_v4l2_backend import (
     NativeEncodedOutput, NativeV4L2Error, NativeV4L2Session, PRODUCT_DEVICE, _INPUT_HEADER, _OUTPUT_HEADER,
     _CONTROL_ACK, _CONTROL_REQUEST, _BitrateAck, _InputFrame, _decode_output,
@@ -22,6 +23,7 @@ from zoompilot.native_v4l2_backend import (
 SPS = b"\x00\x00\x00\x01\x67\x42\xe0\x1f\x01"
 PPS = b"\x00\x00\x00\x01\x68\xce"
 CONFIG = SPS + PPS
+CONFIG_32 = b"\x00\x00\x00\x01\x67\x42\xe0\x20\x01\x00\x00\x00\x01\x68\xce"
 IDR = b"\x00\x00\x00\x01\x65\x88\x84"
 PFRAME = b"\x00\x00\x00\x01\x41\x9a\x20"
 
@@ -52,6 +54,31 @@ class NativeProtocolTests(TestCase):
         width, height = secondary_size(320, 240)
         self.assertEqual((width % 2, height % 2), (0, 0))
         self.assertLess(abs(width / height - 320 / 240), 0.02)
+
+    def test_native_session_selects_only_supported_output_level(self):
+        session = NativeV4L2Session(
+            helper="/data/5w-comma-mirror-webrtc/bin/msm-v4l2-encoder-helper",
+            feed_id="wide", profile=PRIMARY, input_format="nv12", width=1344, height=760,
+            stride=1344, uv_offset=1344 * 760,
+            bitrate_bps=target_bitrate_bps(1344, 760, PRIMARY.fps),
+        )
+        self.assertEqual(session.expected_profile_level, LEVEL_32)
+        smaller = self._session()
+        self.assertEqual(smaller.expected_profile_level, LEVEL_31)
+        with self.assertRaisesRegex(ValueError, "output mode"):
+            NativeV4L2Session(
+                helper="/data/5w-comma-mirror-webrtc/bin/msm-v4l2-encoder-helper",
+                feed_id="wide", profile=PRIMARY, input_format="nv12", width=1920, height=720,
+                stride=1920, uv_offset=1920 * 720,
+                bitrate_bps=target_bitrate_bps(1920, 720, PRIMARY.fps),
+            )
+
+    def test_config_decoder_requires_the_mode_specific_actual_sps_level(self):
+        event = _decode_output(io.BytesIO(cmro(0, width=1344, height=760, config=CONFIG_32)), (1344, 760),
+                                expected_profile_level=LEVEL_32)
+        self.assertEqual(_sps_profile_level(event.config), (0x42, 0xE0, 0x20))
+        with self.assertRaisesRegex(NativeV4L2Error, "invalid or incompatible"):
+            _decode_output(io.BytesIO(cmro(0, width=1344, height=760, config=CONFIG_32)), (1344, 760))
 
     def test_native_bitrate_is_explicit_bounded_and_profile_derived(self):
         self.assertEqual(target_bitrate_bps(1344, 760, 20), 2_042_880)

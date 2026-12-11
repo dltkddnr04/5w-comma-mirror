@@ -320,6 +320,7 @@ class NativeAdmissionBackoffTests(unittest.TestCase):
 
         def __init__(self, **kwargs):
             self.feed_id = kwargs["feed_id"]
+            self.output_size = kwargs.get("output_size") or (kwargs["width"], kwargs["height"])
             self.started = False
             self.closed = False
             self.is_reaped = True

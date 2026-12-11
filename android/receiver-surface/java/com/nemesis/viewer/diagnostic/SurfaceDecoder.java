@@ -30,11 +30,18 @@ final class SurfaceDecoder implements DiagnosticPeer.Decoder {
         }
 
         synchronized SurfaceDecoder open(DiagnosticPeer.Attempt attempt) throws IOException {
+            return open(attempt, null);
+        }
+
+        synchronized SurfaceDecoder open(DiagnosticPeer.Attempt attempt, String decoderName) throws IOException {
             if (!attached || inUse || !attempt.isActive()) {
                 throw new IOException("Surface unavailable or previous codec closing");
             }
+            if (decoderName != null && (decoderName.isEmpty() || decoderName.length() > 256)) {
+                throw new IOException("Invalid selected AVC decoder name");
+            }
             inUse = true;
-            return new SurfaceDecoder(this, attempt);
+            return new SurfaceDecoder(this, attempt, decoderName, decoderName == null ? 31 : 32);
         }
 
         synchronized boolean render(MediaCodec codec, int index, DiagnosticPeer.Attempt attempt) {
@@ -63,6 +70,8 @@ final class SurfaceDecoder implements DiagnosticPeer.Decoder {
 
     private final Target target;
     private final DiagnosticPeer.Attempt attempt;
+    private final String decoderName;
+    private final int maximumLevelIdc;
     private final AnnexBInput stream = new AnnexBInput();
     private final long originNs = System.nanoTime();
     private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
@@ -71,20 +80,24 @@ final class SurfaceDecoder implements DiagnosticPeer.Decoder {
     private boolean started;
     private boolean closed;
 
-    private SurfaceDecoder(Target target, DiagnosticPeer.Attempt attempt) {
+    private SurfaceDecoder(Target target, DiagnosticPeer.Attempt attempt, String decoderName, int maximumLevelIdc) {
         this.target = target;
         this.attempt = attempt;
+        this.decoderName = decoderName;
+        this.maximumLevelIdc = maximumLevelIdc;
     }
 
     @Override public byte[] decode(byte[] accessUnit) throws IOException {
         if (closed) throw new IOException("Surface decoder closed");
         AnnexBInput.Frame frame = stream.accept(accessUnit, (System.nanoTime() - originNs) / 1000);
         if (frame == null) return null;
+        AnnexBInput.requireDecoderLevel(frame, maximumLevelIdc);
         if (codec == null) {
             MediaFormat format = MediaFormat.createVideoFormat("video/avc", frame.width, frame.height);
             format.setByteBuffer("csd-0", ByteBuffer.wrap(frame.sps));
             format.setByteBuffer("csd-1", ByteBuffer.wrap(frame.pps));
-            codec = MediaCodec.createDecoderByType("video/avc");
+            codec = decoderName == null ? MediaCodec.createDecoderByType("video/avc")
+                    : MediaCodec.createByCodecName(decoderName);
             codec.configure(format, target.surface, null, 0);
             codec.start();
             started = true;

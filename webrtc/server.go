@@ -222,8 +222,8 @@ func (b *Broker) Publish(unit AccessUnit) error {
 	if err != nil || !containsType(config, 7) || !containsType(config, 8) {
 		return errors.New("codec config must contain SPS and PPS")
 	}
-	if !matchesNegotiatedH264Profile(config) {
-		return errors.New("H.264 SPS is outside negotiated Constrained Baseline level 3.1")
+	if !matchesSupportedH264Profile(config) {
+		return errors.New("H.264 SPS is outside the supported Constrained Baseline levels")
 	}
 	frames, err := parseNALs(unit.Payload)
 	if err != nil {
@@ -943,7 +943,8 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "source unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		track, e := newVideoRTPTrack(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: videoRTPClock, SDPFmtpLine: negotiatedH264SDPFmtpLine()}, f.ID)
+		profileLevel := requiredH264ProfileLevelID(f.ID, f.Profile)
+		track, e := newVideoRTPTrack(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: videoRTPClock, SDPFmtpLine: negotiatedH264SDPFmtpLine(profileLevel)}, f.ID)
 		if e != nil {
 			sub.Close()
 			cleanupPrepared()
@@ -951,7 +952,9 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "track setup failed", http.StatusInternalServerError)
 			return
 		}
-		sender, e := pc.AddTrack(track)
+		transceiver, e := pc.AddTransceiverFromTrack(track, webrtc.RTPTransceiverInit{
+			Direction: webrtc.RTPTransceiverDirectionSendonly,
+		})
 		if e != nil {
 			sub.Close()
 			cleanupPrepared()
@@ -959,7 +962,15 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "track setup failed", http.StatusInternalServerError)
 			return
 		}
-		pf := &peerFeed{request: f, sub: sub, sender: sender, track: track}
+		sender := transceiver.Sender()
+		if e = transceiver.SetCodecPreferences([]webrtc.RTPCodecParameters{h264CodecParameters(profileLevel)}); e != nil {
+			sub.Close()
+			cleanupPrepared()
+			session.Close()
+			http.Error(w, "track codec setup failed", http.StatusInternalServerError)
+			return
+		}
+		pf := &peerFeed{request: f, sub: sub, sender: sender, track: track, profileLevel: profileLevel}
 		if f.ID == "driver" {
 			pf.grant = *grant
 		}
@@ -976,6 +987,16 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 		session.Close()
 		http.Error(w, "invalid remote offer", http.StatusBadRequest)
 		return
+	}
+	// SetRemoteDescription may create or associate transceivers from the
+	// offer's m-lines. Reapply the exact feed codec preference to the now
+	// associated sender before Pion constructs the answer.
+	for _, feed := range prepared {
+		if err = setTrackH264ProfilePreference(pc, feed.sender, feed.profileLevel); err != nil {
+			session.Close()
+			http.Error(w, "track codec setup failed", http.StatusInternalServerError)
+			return
+		}
 	}
 	answer, err := pc.CreateAnswer(nil)
 	if err != nil {
@@ -1005,9 +1026,9 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "non-host ICE candidate rejected", http.StatusInternalServerError)
 		return
 	}
-	if err = validateNegotiatedH264SDP(local.SDP); err != nil {
+	if err = validateH264AnswerForFeeds(local.SDP, feeds); err != nil {
 		session.Close()
-		http.Error(w, "negotiated H.264 format is incompatible with the sender", http.StatusInternalServerError)
+		http.Error(w, "negotiated H.264 format is incompatible with the requested feed mode", http.StatusUnsupportedMediaType)
 		return
 	}
 	register := func() error {
@@ -1061,19 +1082,39 @@ func (s *Server) newPeerConnectionFor(peer netip.Addr) (*webrtc.PeerConnection, 
 		engine.SetRemoteIPFilter(func(ip net.IP) bool { return ip.Equal(peer.AsSlice()) })
 	}
 	mediaEngine := &webrtc.MediaEngine{}
-	if err := mediaEngine.RegisterCodec(webrtc.RTPCodecParameters{
-		RTPCodecCapability: webrtc.RTPCodecCapability{
-			MimeType:     webrtc.MimeTypeH264,
-			ClockRate:    90000,
-			SDPFmtpLine:  negotiatedH264SDPFmtpLine(),
-			RTCPFeedback: []webrtc.RTCPFeedback{{Type: "nack"}, {Type: "nack", Parameter: "pli"}},
-		},
-		PayloadType: 102,
-	}, webrtc.RTPCodecTypeVideo); err != nil {
+	if err := mediaEngine.RegisterCodec(h264CodecParameters(negotiatedH264ProfileLevelID), webrtc.RTPCodecTypeVideo); err != nil {
+		return nil, err
+	}
+	if err := mediaEngine.RegisterCodec(h264CodecParameters(h264ConstrainedBaselineLevel32), webrtc.RTPCodecTypeVideo); err != nil {
 		return nil, err
 	}
 	api := webrtc.NewAPI(webrtc.WithMediaEngine(mediaEngine), webrtc.WithSettingEngine(engine))
 	return api.NewPeerConnection(webrtc.Configuration{})
+}
+
+func h264CodecParameters(level [3]byte) webrtc.RTPCodecParameters {
+	payloadType := webrtc.PayloadType(102)
+	if level == h264ConstrainedBaselineLevel32 {
+		payloadType = 103
+	}
+	return webrtc.RTPCodecParameters{
+		RTPCodecCapability: webrtc.RTPCodecCapability{
+			MimeType:     webrtc.MimeTypeH264,
+			ClockRate:    videoRTPClock,
+			SDPFmtpLine:  negotiatedH264SDPFmtpLine(level),
+			RTCPFeedback: []webrtc.RTCPFeedback{{Type: "nack"}, {Type: "nack", Parameter: "pli"}},
+		},
+		PayloadType: payloadType,
+	}
+}
+
+func setTrackH264ProfilePreference(pc *webrtc.PeerConnection, sender *webrtc.RTPSender, level [3]byte) error {
+	for _, transceiver := range pc.GetTransceivers() {
+		if transceiver.Sender() == sender {
+			return transceiver.SetCodecPreferences([]webrtc.RTPCodecParameters{h264CodecParameters(level)})
+		}
+	}
+	return errors.New("video sender has no matching transceiver")
 }
 
 func validateFeeds(feeds []requestFeed) ([]requestFeed, error) {
@@ -1120,13 +1161,14 @@ type peerSession struct {
 	establishTimer  *time.Timer
 }
 type peerFeed struct {
-	request requestFeed
-	sub     *Subscription
-	sender  *webrtc.RTPSender
-	track   webrtc.TrackLocal
-	grant   DriverGrant
-	sendMu  sync.RWMutex
-	write   func(media.Sample) error
+	request      requestFeed
+	profileLevel [3]byte
+	sub          *Subscription
+	sender       *webrtc.RTPSender
+	track        webrtc.TrackLocal
+	grant        DriverGrant
+	sendMu       sync.RWMutex
+	write        func(media.Sample) error
 }
 
 func (p *peerSession) installFeeds(feeds []*peerFeed) error {
@@ -1214,6 +1256,14 @@ func (p *peerSession) sendAccessUnit(feed *peerFeed, unit AccessUnit, duration t
 	}
 	if feed.request.ID == "driver" && unit.DriverGrant != feed.grant {
 		return errors.New("driver access unit grant mismatch")
+	}
+	level := feed.profileLevel
+	if level == ([3]byte{}) {
+		level = requiredH264ProfileLevelID(feed.request.ID, feed.request.Profile)
+	}
+	nals, err := parseNALs(unit.Config)
+	if err != nil || !matchesNegotiatedH264ProfileID(nals, level) {
+		return errors.New("access unit SPS does not match this feed's negotiated H.264 level")
 	}
 	writeActive := func() error {
 		feed.sendMu.RLock()

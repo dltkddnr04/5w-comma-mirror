@@ -1,6 +1,8 @@
 package webrtcmirror
 
 import (
+	"errors"
+	"strings"
 	"time"
 
 	"github.com/pion/rtp"
@@ -107,11 +109,56 @@ func (t *rtpTimeline) next(unit AccessUnit, now time.Time, initial uint32) (uint
 
 type videoRTPTrack struct {
 	*webrtc.TrackLocalStaticRTP
-	packetizer rtp.Packetizer
-	timeline   rtpTimeline
+	packetizer   rtp.Packetizer
+	timeline     rtpTimeline
+	profileLevel [3]byte
+}
+
+type exactCodecTrackContext struct {
+	webrtc.TrackLocalContext
+	codecs []webrtc.RTPCodecParameters
+}
+
+func (c exactCodecTrackContext) CodecParameters() []webrtc.RTPCodecParameters { return c.codecs }
+
+// Bind narrows Pion's sender context to this feed's exact H.264 mode. Pion's
+// default TrackLocalStaticRTP fuzzy match can bind Level 3.2 media to the
+// first equivalent Level 3.1 payload when level asymmetry is enabled.
+func (v *videoRTPTrack) Bind(context webrtc.TrackLocalContext) (webrtc.RTPCodecParameters, error) {
+	var selected []webrtc.RTPCodecParameters
+	for _, codec := range context.CodecParameters() {
+		if !strings.EqualFold(codec.MimeType, webrtc.MimeTypeH264) || codec.ClockRate != videoRTPClock {
+			continue
+		}
+		params, err := parseFMTPParameters(codec.SDPFmtpLine)
+		if err != nil || params["packetization-mode"] != "1" {
+			continue
+		}
+		level, err := parseH264ProfileLevelID(params["profile-level-id"])
+		if err == nil && level == v.profileLevel {
+			selected = append(selected, codec)
+		}
+	}
+	if len(selected) != 1 {
+		return webrtc.RTPCodecParameters{}, webrtc.ErrUnsupportedCodec
+	}
+	// Pion's track context carries the offerer's dynamic PT, while its answer
+	// emits the PT selected from this server's MediaEngine preferences. Keep the
+	// RTP writer on that answer PT; otherwise an exact profile match can still
+	// send packets on a PT absent from the answer's m-line.
+	selected[0].PayloadType = h264CodecParameters(v.profileLevel).PayloadType
+	return v.TrackLocalStaticRTP.Bind(exactCodecTrackContext{TrackLocalContext: context, codecs: selected})
 }
 
 func newVideoRTPTrack(codec webrtc.RTPCodecCapability, feed string) (*videoRTPTrack, error) {
+	params, err := parseFMTPParameters(codec.SDPFmtpLine)
+	if err != nil || params["packetization-mode"] != "1" {
+		return nil, errors.New("video track requires packetized H.264 profile parameters")
+	}
+	profileLevel, err := parseH264ProfileLevelID(params["profile-level-id"])
+	if err != nil || !supportedH264ProfileLevelID(profileLevel) {
+		return nil, errors.New("video track H.264 profile-level-id is unsupported")
+	}
 	track, err := webrtc.NewTrackLocalStaticRTP(codec, feed, "comma-mirror")
 	if err != nil {
 		return nil, err
@@ -120,7 +167,7 @@ func newVideoRTPTrack(codec webrtc.RTPCodecCapability, feed string) (*videoRTPTr
 	// bound track still supplies the negotiated SSRC and payload type.
 	packetizer := rtp.NewPacketizerWithOptions(1200, &codecs.H264Payloader{},
 		rtp.NewRandomSequencer(), videoRTPClock)
-	return &videoRTPTrack{TrackLocalStaticRTP: track, packetizer: packetizer}, nil
+	return &videoRTPTrack{TrackLocalStaticRTP: track, packetizer: packetizer, profileLevel: profileLevel}, nil
 }
 
 func (v *videoRTPTrack) writeUnit(unit AccessUnit) error {

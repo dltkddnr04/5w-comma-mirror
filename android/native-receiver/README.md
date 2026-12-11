@@ -5,13 +5,17 @@ native callbacks never call Java. They enqueue at most two complete Annex B
 access units for the worker that owns and destroys the peer. Overflow closes
 the attempt so a new decode session can start from a fresh random access point.
 
-`DiagnosticPeer` adapts this worker to `ViewerSession.Peer`. It sends SDP
-over `LanOfferClient` with enrolled TLS trust, accepts only the enrolled
-private IPv4 sender's UDP host candidates, and offers UI, wide, or narrow.
-The decoder factory takes complete access units on the worker thread. A
-future MediaCodec Surface implementation must own its codec for the attempt,
-gate rendering on the active generation, and close without retaining frames.
-The provided host harness decodes one received fixture with FFmpeg.
+`DiagnosticPeer` adapts this worker to `ViewerSession.Peer` in the product
+viewer. It sends SDP over `LanOfferClient` with enrolled TLS trust, accepts
+only the enrolled private IPv4 sender's UDP host candidates, and offers UI,
+wide, or narrow. Wide/Narrow primary offers use Constrained Baseline Level
+3.2 only when API 19's `MediaCodecList` reports a matching decoder; the
+attempt pins that decoder name to the Surface and uses the matching H.264 SDP
+payload (103 for Level 3.2; 102 for Level 3.1). Otherwise the offer stays at
+Level 3.1, and the Surface parser rejects a 3.2 SPS (including 1344×760)
+before creating a decoder. Other feeds/profiles keep Level 3.1. The host
+harness decodes synthetic fixture media; neither API reporting nor host
+decoding proves Gen5W playback or performance.
 
 ## Host media check
 
@@ -63,6 +67,6 @@ loads the JNI library through Dalvik and checks H.264 receive-only SDP and
 handle disposal. It requires `ANDROID_JNI_RECEIVER_PROBE_PASS`.
 
 The host media test covers JNI transport and actual fixture pixels. The
-Android loader check covers JNI compatibility and offer generation. Android
-authenticated LAN media, MediaCodec Surface rendering and Gen5W performance
-remain separate acceptance checks.
+Android loader check covers JNI compatibility and offer generation. An
+official API 19 compile/runtime check and Gen5W Level 3.2 decode/display and
+performance remain separate acceptance checks.

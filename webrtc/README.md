@@ -27,6 +27,16 @@ receiver are required for a product candidate. See
 [Android WebRTC feasibility](../docs/android-webrtc.md) and
 [validation gates](../docs/validation.md).
 
+## H.264 mode levels
+
+Constrained Baseline Level 3.1 remains the default for UI, secondary feeds,
+and smaller outputs. The 1344×760 at 20 FPS road-primary mode uses Level 3.2;
+the dispatcher and broker validate the actual SPS, the server binds the exact
+per-feed RTP payload, and the Android receiver requests that mode only when
+its MediaCodec list reports Baseline Level 3.2 support. This is a software
+negotiation path. Gen5W decoding and display of Level 3.2 still require a
+separate device check.
+
 ## Capture-clock RTP timestamps
 
 For versioned CMIP media, each peer track maps capture timestamps from its

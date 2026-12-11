@@ -6,11 +6,13 @@ reuse ZoomPilot source. It opens only the reported path
 `msm_vidc_driver` / `msm_vidc_venc` identity and streaming multi-planar encoder
 capability (either the combined M2M bit or both direction queue bits), and
 fails closed unless the driver accepts single-plane contiguous
-NV12 input, H.264 output at exact requested dimensions, Baseline/CAVLC/Level
-3.1, zero MSM VIDC B frames, USERPTR buffers, separate codec config, explicit
+NV12 input, H.264 output at exact requested dimensions, Constrained
+Baseline/CAVLC with a level selected from the output mode (Level 3.1 within its
+limits, or Level 3.2 only for 1344×760 at 20 FPS), zero MSM VIDC B frames,
+USERPTR buffers, separate codec config, explicit
 bitrate, and the MSM VIDC I-frame request control. The emitted SPS is parsed;
-only constrained baseline Level 3.1 with coded dimensions equal to the
-negotiated output format is forwarded. These checks do not prove
+only constrained baseline with the exact selected level and coded dimensions
+equal to the negotiated output format is forwarded. These checks do not prove
 the target driver supports them.
 
 For generic Linux build headers that omit Qualcomm private control names, the

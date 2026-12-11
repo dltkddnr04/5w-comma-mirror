@@ -18,7 +18,7 @@ public final class DiagnosticPeer implements ViewerSession.Peer {
     }
 
     public interface Attempt { boolean isActive(); }
-    public interface DecoderFactory { Decoder open(Attempt attempt) throws IOException; }
+    public interface DecoderFactory { Decoder open(Attempt attempt, String decoderName) throws IOException; }
 
     /** Receives only complete depacketized access units, before decoding. */
     public interface AccessUnitObserver { void onAccessUnit(); }
@@ -97,7 +97,9 @@ public final class DiagnosticPeer implements ViewerSession.Peer {
     private void receive(ViewerSession.Callback callback) {
         try {
             requireSelectedRoute();
-            try (NativeReceiver peer = new NativeReceiver(localAddress)) {
+            String decoderName = NativeReceiver.level32DecoderFor(feed, profile);
+            String profileLevelId = NativeReceiver.H264CapabilityPolicy.profileLevelIdFor(decoderName);
+            try (NativeReceiver peer = new NativeReceiver(localAddress, profileLevelId)) {
                 String offer = peer.localOffer();
                 if (stopped.get()) return;
                 requireSelectedRoute();
@@ -108,7 +110,7 @@ public final class DiagnosticPeer implements ViewerSession.Peer {
                 String sdp = answer.getString("sdp");
                 requireLocalCandidates(sdp, senderAddress);
                 peer.remoteAnswer(sdp);
-                try (Decoder decoder = decoders.open(() -> !stopped.get())) {
+                try (Decoder decoder = decoders.open(() -> !stopped.get(), decoderName)) {
                     while (!stopped.get()) {
                         byte[] accessUnit = peer.nextAccessUnit();
                         if (accessUnit == null || stopped.get()) continue;

@@ -26,7 +26,8 @@ struct Receiver {
     rtc::PeerConnection peer;
     std::shared_ptr<rtc::Track> track;
 
-    explicit Receiver(const std::string &bind) : peer(configuration(bind)) {
+    explicit Receiver(const std::string &bind, const std::string &profileLevelId, int payloadType)
+        : peer(configuration(bind)) {
         peer.onGatheringStateChange([state = queue](auto progress) {
             if (progress != rtc::PeerConnection::GatheringState::Complete) return;
             std::lock_guard guard(state->lock);
@@ -41,7 +42,7 @@ struct Receiver {
             state->ready.notify_all();
         });
         rtc::Description::Video video("0", rtc::Description::Direction::RecvOnly);
-        video.addH264Codec(102, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f");
+        video.addH264Codec(payloadType, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=" + profileLevelId);
         track = peer.addTrack(video);
         track->setMediaHandler(std::make_shared<rtc::H264RtpDepacketizer>());
         track->onFrame([state = queue](rtc::binary frame, rtc::FrameInfo) {
@@ -77,8 +78,15 @@ void failed(JNIEnv *env) {
 }
 
 extern "C" JNIEXPORT jlong JNICALL
-Java_com_nemesis_viewer_diagnostic_NativeReceiver_open(JNIEnv *env, jclass, jstring bind) {
-    try { return reinterpret_cast<jlong>(new Receiver(text(env, bind))); }
+Java_com_nemesis_viewer_diagnostic_NativeReceiver_open(JNIEnv *env, jclass, jstring bind,
+                                                       jstring profileLevelId, jint payloadType) {
+    try {
+        auto level = text(env, profileLevelId);
+        if (level != "42e01f" && level != "42e020") throw std::invalid_argument("unsupported H.264 profile-level-id");
+        const int expectedPayloadType = level == "42e01f" ? 102 : 103;
+        if (payloadType != expectedPayloadType) throw std::invalid_argument("H.264 payload type does not match profile-level-id");
+        return reinterpret_cast<jlong>(new Receiver(text(env, bind), level, payloadType));
+    }
     catch (...) { failed(env); return 0; }
 }
 

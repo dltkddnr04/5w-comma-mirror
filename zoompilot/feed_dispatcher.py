@@ -27,7 +27,7 @@ from comma.media_contract import ClockDomain, PRIMARY, SECONDARY, CapturedFrame
 from comma.media_ipc_v3 import EncodedEnvelope
 from zoompilot.h264_access_unit import H264StreamError, MAX_HEIGHT, MAX_RAW_BYTES, MAX_WIDTH
 from zoompilot.feed_coordinator import BackendUnavailable, FeedCoordinator, MediaInput, SourceFormat
-from zoompilot.h264_profile import matches_negotiated_profile
+from zoompilot.h264_profile import matches_negotiated_profile, matches_profile_level, profile_level_for_output
 from zoompilot.native_v4l2_backend import (
     NativeV4L2Error,
     NativeV4L2Session,
@@ -1268,7 +1268,16 @@ class FeedDispatcher:
                     continue
                 if output is None:
                     continue
-                if not matches_negotiated_profile(output.config):
+                if (self.encoder_backend == "native-v4l2"
+                        and not matches_profile_level(
+                            output.config,
+                            profile_level_for_output(*session.output_size, profile.fps))):
+                    self._close_encoder(feed_id, state, profile)
+                    self._schedule_profile_retry(feed_id, state, profile, time.monotonic() + 0.5)
+                    self.last_errors[feed_id] = "encoder_profile_incompatible"
+                    continue
+                if (self.encoder_backend != "native-v4l2"
+                        and not matches_negotiated_profile(output.config)):
                     self._close_encoder(feed_id, state, profile)
                     self._schedule_profile_retry(feed_id, state, profile, time.monotonic() + 0.5)
                     self.last_errors[feed_id] = "encoder_profile_incompatible"

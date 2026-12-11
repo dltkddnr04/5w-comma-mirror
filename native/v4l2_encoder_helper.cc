@@ -2,7 +2,9 @@
 //
 // This is a new implementation against the Linux V4L2 UAPI. It deliberately
 // does not copy ZoomPilot's V4LEncoder. The only accepted output is an Annex-B
-// H.264 access unit whose SPS is Constrained Baseline level 3.1.
+// H.264 access unit whose SPS proves the minimum supported Constrained
+// Baseline level for its exact output mode (3.1, or the pinned 1344x760@20
+// road mode at 3.2).
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -128,6 +130,8 @@ struct Args {
   Profile profile = Profile::kPrimary;
   uint32_t width = 0, height = 0, stride = 0, uv_offset = 0;
   uint32_t out_width = 0, out_height = 0, fps = 0, bitrate = 0;
+  uint8_t h264_level_idc = 0;
+  uint32_t v4l2_h264_level = 0;
 };
 
 struct InputFrame {
@@ -276,6 +280,24 @@ uint32_t parse_u32(const std::string &s) {
   return uint32_t(value);
 }
 
+struct H264Level {
+  uint8_t idc;
+  uint32_t v4l2;
+};
+
+H264Level h264_level_for_output(uint32_t width, uint32_t height, uint32_t fps) {
+  if (!width || !height || !fps || width > kMaxDimension || height > kMaxDimension || fps > 20 ||
+      (width & 1) || (height & 1)) fail("invalid H.264 output mode");
+  const uint64_t mb_per_frame = uint64_t((width + 15) / 16) * ((height + 15) / 16);
+  const uint64_t mb_per_second = mb_per_frame * fps;
+  if (mb_per_frame <= 3600 && mb_per_second <= 108000)
+    return {0x1f, V4L2_MPEG_VIDEO_H264_LEVEL_3_1};
+  if (width == 1344 && height == 760 && fps == 20 &&
+      mb_per_frame <= 5120 && mb_per_second <= 216000)
+    return {0x20, V4L2_MPEG_VIDEO_H264_LEVEL_3_2};
+  fail("H.264 output mode exceeds the verified Level 3.1/3.2 product modes");
+}
+
 Args parse_args(int argc, char **argv) {
   Args a;
   auto value = [&](int &i) -> std::string { if (++i >= argc) fail("missing option value"); return argv[i]; };
@@ -304,6 +326,9 @@ Args parse_args(int argc, char **argv) {
   if ((a.width | a.height | a.out_width | a.out_height) & 1) fail("NV12 dimensions must be even");
   if (!a.fps || a.fps > 20 || (a.profile == Profile::kPrimary && a.fps != 20) || (a.profile == Profile::kSecondary && a.fps != 5)) fail("profile FPS mismatch");
   if (a.bitrate < 96000 || a.bitrate > 20000000) fail("bitrate must be explicitly between 96 kbps and 20 Mbps");
+  const H264Level level = h264_level_for_output(a.out_width, a.out_height, a.fps);
+  a.h264_level_idc = level.idc;
+  a.v4l2_h264_level = level.v4l2;
   const uint32_t minimum = a.format == Format::kRgba ? a.width * 4 : a.width;
   if (a.stride < minimum || (a.format == Format::kNv12 && (a.stride & 1))) fail("invalid input stride");
   if (a.stride > kMaxRaw) fail("input stride exceeds bound");
@@ -440,7 +465,8 @@ struct Device {
     v4l2_control controls[5]{};
     controls[0].id = V4L2_CID_MPEG_VIDEO_H264_PROFILE; controls[0].value = V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE;
     controls[1].id = V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE; controls[1].value = V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CAVLC;
-    controls[2].id = V4L2_CID_MPEG_VIDEO_H264_LEVEL; controls[2].value = V4L2_MPEG_VIDEO_H264_LEVEL_3_1;
+    controls[2].id = V4L2_CID_MPEG_VIDEO_H264_LEVEL;
+    controls[2].value = h264_level_for_output(a.out_width,a.out_height,a.fps).v4l2;
     controls[3].id = V4L2_CID_MPEG_VIDC_VIDEO_NUM_B_FRAMES; controls[3].value = 0;
     controls[4].id = V4L2_CID_MPEG_VIDEO_BITRATE; controls[4].value = a.bitrate;
     for (auto &control : controls) if (!ioctl_retry(fd, VIDIOC_S_CTRL, &control)) fail("required baseline/CAVLC/level control unsupported");
@@ -602,7 +628,7 @@ void pack_input(const Device &d, const Args &a, const InputFrame &f, uint8_t *ds
 }
 
 bool parse_annexb(const uint8_t *data, size_t size, bool &idr, bool &pframe,
-                  std::vector<uint8_t> &config) {
+                  std::vector<uint8_t> &config, uint8_t expected_level_idc) {
   idr = pframe = false; bool sps=false, pps=false, seen=false;
   size_t i=0;
   while (i + 3 < size) {
@@ -624,7 +650,7 @@ bool parse_annexb(const uint8_t *data, size_t size, bool &idr, bool &pframe,
     if (type==7) {
       if (end-start-prefix<4) return false;
       uint8_t profile=data[start+prefix+1], constraints=data[start+prefix+2], level=data[start+prefix+3];
-      if (profile!=0x42 || (constraints&0x4f)!=0x40 || level!=0x1f) return false;
+      if (profile!=0x42 || (constraints&0x4f)!=0x40 || level!=expected_level_idc) return false;
       config.insert(config.end(), data+start, data+end); sps=true;
     } else if (type==8) { config.insert(config.end(), data+start, data+end); pps=true; }
     else if (type==5) idr=true; else if (type==1) pframe=true;
@@ -667,9 +693,11 @@ class BitReader {
   size_t bit_=0;
 };
 
-std::pair<uint32_t,uint32_t> sps_dimensions(const std::vector<uint8_t> &nal) {
-  if(nal.size()<5 || (nal[0]&0x1f)!=7 || nal[1]!=0x42 || (nal[2]&0x4f)!=0x40 || nal[3]!=0x1f)
-    fail("SPS profile is not negotiated constrained baseline level 3.1");
+std::pair<uint32_t,uint32_t> sps_dimensions(const std::vector<uint8_t> &nal,
+                                            uint8_t expected_level_idc) {
+  if(nal.size()<5 || (nal[0]&0x1f)!=7 || nal[1]!=0x42 ||
+     (nal[2]&0x4f)!=0x40 || nal[3]!=expected_level_idc)
+    fail("SPS profile/level does not match the negotiated constrained-baseline output mode");
   std::vector<uint8_t> rbsp; rbsp.reserve(nal.size()-1);
   unsigned zeros=0;
   for(size_t i=1;i<nal.size();++i) {
@@ -707,7 +735,8 @@ std::pair<uint32_t,uint32_t> sps_dimensions(const std::vector<uint8_t> &nal) {
   return {uint32_t(width),uint32_t(height)};
 }
 
-std::pair<uint32_t,uint32_t> config_dimensions(const std::vector<uint8_t> &config) {
+std::pair<uint32_t,uint32_t> config_dimensions(const std::vector<uint8_t> &config,
+                                               uint8_t expected_level_idc) {
   std::pair<uint32_t,uint32_t> dimensions{};
   size_t i=0;
   while(i+3<config.size()) {
@@ -723,7 +752,8 @@ std::pair<uint32_t,uint32_t> config_dimensions(const std::vector<uint8_t> &confi
       ++end;
     }
     if(end>start+prefix && (config[start+prefix]&0x1f)==7) {
-      const auto current=sps_dimensions(std::vector<uint8_t>(config.begin()+start+prefix,config.begin()+end));
+      const auto current=sps_dimensions(std::vector<uint8_t>(config.begin()+start+prefix,config.begin()+end),
+                                        expected_level_idc);
       if(dimensions.first && current!=dimensions) fail("H.264 SPS dimensions disagree within codec config");
       dimensions=current;
     }
@@ -741,7 +771,8 @@ struct OutputEvent {
 
 class OutputValidator {
  public:
-  OutputValidator(uint32_t width,uint32_t height):expected_width_(width),expected_height_(height) {}
+  OutputValidator(uint32_t width,uint32_t height,uint8_t level_idc)
+      :expected_width_(width),expected_height_(height),expected_level_idc_(level_idc) {}
   void require_idr() {
     waiting_for_idr_ = true;
     reemit_config_ = !cached_config_.empty();
@@ -750,7 +781,7 @@ class OutputValidator {
     if (!bytes || !count || count > kMaxAu) fail("empty or over-limit MSM VIDC output");
     bool idr=false,pframe=false;
     std::vector<uint8_t> found_config;
-    if (!parse_annexb(bytes,count,idr,pframe,found_config)) fail("invalid H.264 NAL framing or SPS");
+    if (!parse_annexb(bytes,count,idr,pframe,found_config,expected_level_idc_)) fail("invalid H.264 NAL framing or SPS");
     if (idr && pframe) fail("mixed IDR and P access units are unsupported");
     std::vector<OutputEvent> events;
     if (config_flag || (!idr && !pframe && !found_config.empty())) {
@@ -786,10 +817,11 @@ class OutputValidator {
   const std::vector<uint8_t> &config() const { return cached_config_; }
  private:
   void check_dimensions(const std::vector<uint8_t> &config) const {
-    auto dims=config_dimensions(config);
+    auto dims=config_dimensions(config,expected_level_idc_);
     if(dims.first!=expected_width_||dims.second!=expected_height_) fail("H.264 SPS dimensions disagree with coded format");
   }
   uint32_t expected_width_,expected_height_;
+  uint8_t expected_level_idc_;
   std::vector<uint8_t> cached_config_;
   bool waiting_for_idr_ = true;
   bool reemit_config_ = false;
@@ -895,7 +927,7 @@ bool capture_one(Device &d, const Args &a, Buffer &in, uint32_t in_index,
   d.check_driver(); d.configure(a); d.start(); d.request_keyframe();
   // One input in flight; bounded latency and no dependent access units dropped.
   uint32_t next=0; bool eof=false;
-  OutputValidator validator(a.out_width,a.out_height);
+  OutputValidator validator(a.out_width,a.out_height,a.h264_level_idc);
   validator.require_idr();
   std::string source_epoch;
   uint64_t last_sequence=0,last_capture=0;

@@ -27,7 +27,7 @@ from comma.media_contract import MAX_IPC_PAYLOAD, PRIMARY, SECONDARY
 from zoompilot.h264_access_unit import (
     MAX_AU_BYTES, MAX_CONFIG_BYTES, AnnexBError, H264StreamError, parse_annex_b_units,
 )
-from zoompilot.h264_profile import matches_negotiated_profile
+from zoompilot.h264_profile import matches_profile_level, profile_level_for_output
 
 
 PRODUCT_DEVICE = "/dev/v4l/by-path/platform-aa00000.qcom_vidc-video-index1"
@@ -187,7 +187,8 @@ def _encode_input(frame: _InputFrame, profile) -> bytes:
     return header + epoch + payload
 
 
-def _decode_output(stream, expected_size: tuple[int, int], completion_clock=None):
+def _decode_output(stream, expected_size: tuple[int, int], completion_clock=None,
+                   expected_profile_level=bytes((0x42, 0xE0, 0x1F))):
     record_size = int.from_bytes(_read_exact(stream, 4), "big")
     if record_size == _CONTROL_ACK.size:
         record = _CONTROL_ACK.unpack(_read_exact(stream, record_size))
@@ -227,7 +228,7 @@ def _decode_output(stream, expected_size: tuple[int, int], completion_clock=None
     offset += config_len
     payload = raw[offset:]
     if kind == "config":
-        if not epoch or not matches_negotiated_profile(config):
+        if not epoch or not matches_profile_level(config, expected_profile_level):
             raise NativeV4L2Error("native H.264 codec config is invalid or incompatible")
         nals = _annex_b_units(config)
         if {nal_type for nal_type, _ in nals} != {7, 8}:
@@ -305,6 +306,7 @@ class NativeV4L2Session:
         self.input_format = input_format
         self.width, self.height, self.stride, self.uv_offset = width, height, stride, uv_offset
         self.output_size = target
+        self.expected_profile_level = profile_level_for_output(*target, profile.fps)
         self.bitrate_bps = bitrate_bps
         self._completion_clock = completion_clock
         self._popen = popen_factory
@@ -425,8 +427,8 @@ class NativeV4L2Session:
         if not self._config:
             self._fail("native encoder emitted AU without SPS/PPS")
             raise NativeV4L2Error(self._failure)
-        if not matches_negotiated_profile(self._config):
-            self._fail("native encoder SPS does not match constrained-baseline offer")
+        if not matches_profile_level(self._config, self.expected_profile_level):
+            self._fail("native encoder SPS does not match this output mode's constrained-baseline level")
             raise NativeV4L2Error(self._failure)
         nals = _annex_b_units(output.payload)
         kinds = {kind for kind, _ in nals}
@@ -554,7 +556,8 @@ class NativeV4L2Session:
         process = self._process
         try:
             while not self._stop.is_set():
-                event = _decode_output(process.stdout, self.output_size, self._completion_clock)
+                event = _decode_output(process.stdout, self.output_size, self._completion_clock,
+                                       self.expected_profile_level)
                 if isinstance(event, _BitrateAck):
                     with self._control_lock:
                         pending = self._pending_bitrate

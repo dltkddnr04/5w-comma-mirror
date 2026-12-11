@@ -12,6 +12,7 @@ final class AnnexBInput {
     private int ppsId = -1;
     private int width;
     private int height;
+    private int levelIdc;
     private boolean started;
     private long previousPts = -1;
 
@@ -21,14 +22,16 @@ final class AnnexBInput {
         final byte[] pps;
         final int width;
         final int height;
+        final int levelIdc;
         final long ptsUs;
 
-        Frame(byte[] accessUnit, byte[] sps, byte[] pps, int width, int height, long ptsUs) {
+        Frame(byte[] accessUnit, byte[] sps, byte[] pps, int width, int height, int levelIdc, long ptsUs) {
             this.accessUnit = accessUnit;
             this.sps = sps;
             this.pps = pps;
             this.width = width;
             this.height = height;
+            this.levelIdc = levelIdc;
             this.ptsUs = ptsUs;
         }
     }
@@ -82,12 +85,34 @@ final class AnnexBInput {
         long pts = Math.max(Math.max(0, clockUs), previousPts + 1);
         previousPts = pts;
         started = true;
-        return new Frame(unit, sps, pps, width, height, pts);
+        return new Frame(unit, sps, pps, width, height, levelIdc, pts);
+    }
+
+    static void requireDecoderLevel(Frame frame, int maximumLevelIdc) throws IOException {
+        if (maximumLevelIdc != 31 && maximumLevelIdc != 32) {
+            throw new IOException("Unsupported advertised AVC decoder level");
+        }
+        boolean roadLevel32Mode = frame.width == 1344 && frame.height == 760;
+        if (roadLevel32Mode && maximumLevelIdc < 32) {
+            throw new IOException("1344x760 requires a reported AVC Level 3.2 decoder");
+        }
+        if (roadLevel32Mode && frame.levelIdc != 32) {
+            throw new IOException("1344x760 stream must signal AVC Level 3.2");
+        }
+        if (frame.levelIdc > maximumLevelIdc) {
+            throw new IOException("AVC SPS level exceeds the receiver's advertised decoder capability");
+        }
+        long macroblocks = ((frame.width + 15L) / 16L) * ((frame.height + 15L) / 16L);
+        long maxMacroblocksPerFrame = maximumLevelIdc == 31 ? 3600L : 5120L;
+        if (macroblocks > maxMacroblocksPerFrame) {
+            throw new IOException("AVC frame dimensions exceed the receiver's advertised level");
+        }
     }
 
     private void readSps(Bits bits) throws IOException {
         if (bits.read(8) != 66) throw new IOException("Only Baseline AVC is supported by this probe");
-        bits.read(16);
+        bits.read(8); // profile_iop / constraint flags
+        levelIdc = bits.read(8);
         spsId = bits.ue(31);
         bits.ue(12);
         int order = bits.ue(2);

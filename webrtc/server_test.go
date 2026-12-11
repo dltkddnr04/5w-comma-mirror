@@ -25,6 +25,36 @@ func testIDR() AccessUnit {
 	return AccessUnit{Feed: "ui", Profile: Primary, Sequence: 1, Timestamp: time.Second, Config: annexB([]byte{0x67, 0x42, 0xe0, 0x1f, 0xe5, 0x88, 0x68}, []byte{0x68, 0xce, 0x06, 0xe2}), Payload: annexB([]byte{0x65, 0x88, 0x84}), Keyframe: true}
 }
 
+func testIDRAtLevel(feed string, profile Profile, level byte) AccessUnit {
+	unit := testIDR()
+	unit.Feed, unit.Profile = feed, profile
+	unit.Config = annexB([]byte{0x67, 0x42, 0xe0, level, 0xe5, 0x88, 0x68}, []byte{0x68, 0xce, 0x06, 0xe2})
+	return unit
+}
+
+func newH264OfferPeer(t *testing.T, levels ...[3]byte) *webrtc.PeerConnection {
+	t.Helper()
+	engine := &webrtc.MediaEngine{}
+	for index, level := range levels {
+		if err := engine.RegisterCodec(webrtc.RTPCodecParameters{
+			RTPCodecCapability: webrtc.RTPCodecCapability{
+				MimeType: webrtc.MimeTypeH264, ClockRate: 90000,
+				SDPFmtpLine: negotiatedH264SDPFmtpLine(level),
+			},
+			// Deliberately differ from the server's 102/103 mapping. A track
+			// must emit the payload number in its own generated answer m-line.
+			PayloadType: webrtc.PayloadType(116 + index),
+		}, webrtc.RTPCodecTypeVideo); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pc, err := webrtc.NewAPI(webrtc.WithMediaEngine(engine)).NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pc
+}
+
 func TestScopeTighteningSelectsOnlyTargetDeviceSessionsUsingDeniedFeeds(t *testing.T) {
 	blocked := map[string]struct{}{"wide": {}, "narrow": {}}
 	road := &peerSession{deviceID: "viewer-a", feeds: map[string]*peerFeed{
@@ -167,12 +197,16 @@ func TestBrokerRejectsEncoderProfileThatWasNotNegotiated(t *testing.T) {
 		t.Fatalf("accepted baseline fixture rejected: %v", err)
 	}
 	unit.Config = annexB([]byte{0x67, 0x64, 0x00, 0x1f, 0x01}, []byte{0x68, 0xce}) // High
-	if err := broker.Publish(unit); err == nil || !strings.Contains(err.Error(), "Constrained Baseline level 3.1") {
+	if err := broker.Publish(unit); err == nil || !strings.Contains(err.Error(), "supported Constrained Baseline levels") {
 		t.Fatalf("unnegotiated High profile accepted: %v", err)
 	}
 	unit.Config = annexB([]byte{0x67, 0x42, 0xc0, 0x1f}, []byte{0x68, 0xce}) // RFC-equivalent constrained baseline
 	if err := broker.Publish(unit); err != nil {
 		t.Fatalf("compatible constrained-baseline SPS rejected: %v", err)
+	}
+	unit = testIDRAtLevel("wide", Primary, 0x20)
+	if err := broker.Publish(unit); err != nil {
+		t.Fatalf("constrained-baseline level-3.2 SPS rejected: %v", err)
 	}
 	unit.Config = annexB([]byte{0x67, 0x42, 0xa0, 0x1f}, []byte{0x68, 0xce}) // incompatible constraints
 	if err := broker.Publish(unit); err == nil {
@@ -181,6 +215,35 @@ func TestBrokerRejectsEncoderProfileThatWasNotNegotiated(t *testing.T) {
 	unit.Config = annexB([]byte{0x67, 0x42, 0xe0}, []byte{0x68, 0xce}) // truncated SPS
 	if err := broker.Publish(unit); err == nil {
 		t.Fatal("truncated SPS accepted")
+	}
+}
+
+func TestFeedModeRequiresItsExactH264LevelInTheBoundAnswer(t *testing.T) {
+	answer := "v=0\r\n" +
+		"o=- 1 1 IN IP4 127.0.0.1\r\n" + "s=-\r\n" + "t=0 0\r\n" +
+		"m=video 9 UDP/TLS/RTP/SAVPF 102\r\n" + "c=IN IP4 0.0.0.0\r\n" +
+		"a=mid:0\r\n" + "a=sendonly\r\n" + "a=msid:comma-mirror ui\r\n" +
+		"a=rtpmap:102 H264/90000\r\n" +
+		"a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n" +
+		"m=video 9 UDP/TLS/RTP/SAVPF 103\r\n" + "c=IN IP4 0.0.0.0\r\n" +
+		"a=mid:1\r\n" + "a=sendonly\r\n" + "a=msid:comma-mirror wide\r\n" +
+		"a=rtpmap:103 H264/90000\r\n" +
+		"a=fmtp:103 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e020\r\n"
+	feeds := []requestFeed{{ID: "ui", Profile: Primary}, {ID: "wide", Profile: Primary}}
+	if err := validateH264AnswerForFeeds(answer, feeds); err != nil {
+		t.Fatalf("matching per-feed profile-level answer rejected: %v", err)
+	}
+	wrongRoadLevel := strings.Replace(answer, "profile-level-id=42e020", "profile-level-id=42e01f", 1)
+	if err := validateH264AnswerForFeeds(wrongRoadLevel, feeds); err == nil {
+		t.Fatal("Level 3.1 answer accepted for 1344x760@20 road primary")
+	}
+	wrongFeed := strings.Replace(answer, "a=msid:comma-mirror wide", "a=msid:comma-mirror narrow", 1)
+	if err := validateH264AnswerForFeeds(wrongFeed, feeds); err == nil {
+		t.Fatal("cross-feed answer identity accepted")
+	}
+	if !matchesNegotiatedH264ProfileID([][]byte{{0x67, 0x42, 0xe0, 0x20}}, h264ConstrainedBaselineLevel32) ||
+		matchesNegotiatedH264ProfileID([][]byte{{0x67, 0x42, 0xe0, 0x1f}}, h264ConstrainedBaselineLevel32) {
+		t.Fatal("SPS level was not bound exactly to the selected receiver capability")
 	}
 }
 
@@ -268,7 +331,7 @@ func newReceiverReportPeer(t *testing.T, server *Server, id uint64, deviceID, fe
 		t.Fatal(err)
 	}
 	track, err := newVideoRTPTrack(webrtc.RTPCodecCapability{
-		MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: negotiatedH264SDPFmtpLine(),
+		MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: negotiatedH264SDPFmtpLine(requiredH264ProfileLevelID(feedID, profile)),
 	}, feedID)
 	if err != nil {
 		t.Fatal(err)
@@ -407,7 +470,7 @@ func TestReceiverReportsRequireAuthenticationAndNeverIncludeDriver(t *testing.T)
 	}
 	defer pc.Close()
 	track, err := newVideoRTPTrack(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264,
-		ClockRate: 90000, SDPFmtpLine: negotiatedH264SDPFmtpLine()}, "ui")
+		ClockRate: 90000, SDPFmtpLine: negotiatedH264SDPFmtpLine(negotiatedH264ProfileLevelID)}, "ui")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -709,10 +772,7 @@ func TestOfferAnswerFourCanonicalTracksAndDriverRevocation(t *testing.T) {
 	httpServer.Listener = listener
 	httpServer.Start()
 	defer httpServer.Close()
-	client, err := webrtc.NewPeerConnection(webrtc.Configuration{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	client := newH264OfferPeer(t, negotiatedH264ProfileLevelID, h264ConstrainedBaselineLevel32)
 	defer client.Close()
 	feeds := []requestFeed{{ID: "ui", Profile: Primary}, {ID: "wide", Profile: Primary}, {ID: "narrow", Profile: Primary}, {ID: "driver", Profile: Primary}}
 	for range feeds {
@@ -755,8 +815,8 @@ func TestOfferAnswerFourCanonicalTracksAndDriverRevocation(t *testing.T) {
 	if err = json.NewDecoder(resp.Body).Decode(&answer); err != nil {
 		t.Fatal(err)
 	}
-	if err = validateH264ConfigForAnswer(testIDR().Config, answer.Answer.SDP); err != nil {
-		t.Fatalf("actual Pion answer does not match emitted constrained-baseline SPS/PPS: %v", err)
+	if err = validateH264AnswerForFeeds(answer.Answer.SDP, feeds); err != nil {
+		t.Fatalf("actual Pion answer does not bind per-feed constrained-baseline levels: %v", err)
 	}
 	sections := videoAnswerSectionsByMID(answer.Answer.SDP)
 	transceivers := client.GetTransceivers()
@@ -793,6 +853,10 @@ func TestOfferAnswerFourCanonicalTracksAndDriverRevocation(t *testing.T) {
 		unit := testIDR()
 		unit.Feed = feed.ID
 		unit.Payload = annexB([]byte{0x65, 0x88, byte(i + 1)})
+		if feed.ID == "wide" || feed.ID == "narrow" {
+			unit = testIDRAtLevel(feed.ID, feed.Profile, 0x20)
+			unit.Payload = annexB([]byte{0x65, 0x88, byte(i + 1)})
+		}
 		if feed.ID == "driver" {
 			unit.DriverGrant = driverGrant
 		}
@@ -816,12 +880,18 @@ func TestOfferAnswerFourCanonicalTracksAndDriverRevocation(t *testing.T) {
 		if track == nil {
 			t.Fatalf("canonical feed %q did not map to a remote track (got %v)", feed.ID, tracks)
 		}
-		if !strings.EqualFold(track.Codec().MimeType, webrtc.MimeTypeH264) {
-			t.Fatalf("feed %s negotiated unexpected codec %q", feed.ID, track.Codec().MimeType)
-		}
 		payloads, readErr := readRTPAccessUnit(track, 3*time.Second)
 		if readErr != nil {
 			t.Fatalf("feed %s received no initial RTP sample: %v", feed.ID, readErr)
+		}
+		if !strings.EqualFold(track.Codec().MimeType, webrtc.MimeTypeH264) {
+			t.Fatalf("feed %s negotiated unexpected codec %q", feed.ID, track.Codec().MimeType)
+		}
+		params, parseErr := parseFMTPParameters(track.Codec().SDPFmtpLine)
+		level, levelErr := parseH264ProfileLevelID(params["profile-level-id"])
+		if parseErr != nil || levelErr != nil || level != requiredH264ProfileLevelID(feed.ID, feed.Profile) {
+			t.Fatalf("feed %s bound unexpected H.264 level %q (params=%v, parse=%v, level=%v)",
+				feed.ID, track.Codec().SDPFmtpLine, params, parseErr, levelErr)
 		}
 		if !hasRTPPayload(payloads, []byte{0x65, 0x88, byte(i + 1)}) {
 			t.Fatalf("feed %s did not receive its distinct synthetic payload", feed.ID)
@@ -835,7 +905,11 @@ func TestOfferAnswerFourCanonicalTracksAndDriverRevocation(t *testing.T) {
 			continue
 		}
 		unit := testIDR()
-		unit.Feed = feed.ID
+		if feed.ID == "wide" || feed.ID == "narrow" {
+			unit = testIDRAtLevel(feed.ID, feed.Profile, 0x20)
+		} else {
+			unit.Feed = feed.ID
+		}
 		unit.Keyframe = false
 		unit.Sequence++
 		unit.Payload = annexB([]byte{0x41, byte(i + 11)})
