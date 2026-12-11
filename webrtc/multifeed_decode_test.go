@@ -75,6 +75,9 @@ func TestThreePublicFeedsRouteAndDecodeDistinctH264Pixels(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("ICE gather timeout")
 	}
+	if _, err = offeredH264ProfileLevels(client.LocalDescription().SDP, feeds); err != nil {
+		t.Fatalf("offer H.264 profile/m-line contract rejected: %v", err)
+	}
 	body, err := json.Marshal(offerRequest{Offer: *client.LocalDescription(), Feeds: feeds})
 	if err != nil {
 		t.Fatal(err)

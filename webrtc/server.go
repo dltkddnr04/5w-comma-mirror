@@ -870,6 +870,10 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if !requestFeedsAreCanonical(req.Feeds, feeds) {
+		http.Error(w, "feed list must match canonical video m-line order", http.StatusBadRequest)
+		return
+	}
 	if containsFeed(feeds, "driver") && (req.DriverGrant == nil || !s.gate.valid(*req.DriverGrant)) {
 		http.Error(w, "driver feed requires current grant", http.StatusForbidden)
 		return
@@ -895,6 +899,15 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 			s.mu.Unlock()
 		}
 	}()
+	feedLevels, err := offeredH264ProfileLevels(req.Offer.SDP, feeds)
+	if err != nil {
+		http.Error(w, "unsupported or ambiguous H.264 receive offer", http.StatusUnsupportedMediaType)
+		return
+	}
+	profileLevels := make(map[string][3]byte, len(feeds))
+	for i, feed := range feeds {
+		profileLevels[feed.ID] = feedLevels[i]
+	}
 	peer, peerErr := netip.ParseAddrPort(r.RemoteAddr)
 	if peerErr != nil {
 		http.Error(w, "invalid peer address", http.StatusForbidden)
@@ -943,7 +956,7 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "source unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		profileLevel := requiredH264ProfileLevelID(f.ID, f.Profile)
+		profileLevel := profileLevels[f.ID]
 		track, e := newVideoRTPTrack(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: videoRTPClock, SDPFmtpLine: negotiatedH264SDPFmtpLine(profileLevel)}, f.ID)
 		if e != nil {
 			sub.Close()
@@ -1026,7 +1039,7 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "non-host ICE candidate rejected", http.StatusInternalServerError)
 		return
 	}
-	if err = validateH264AnswerForFeeds(local.SDP, feeds); err != nil {
+	if err = validateH264AnswerForFeeds(local.SDP, feeds, feedLevels); err != nil {
 		session.Close()
 		http.Error(w, "negotiated H.264 format is incompatible with the requested feed mode", http.StatusUnsupportedMediaType)
 		return
@@ -1146,6 +1159,18 @@ func validateFeeds(feeds []requestFeed) ([]requestFeed, error) {
 	return out, nil
 }
 
+func requestFeedsAreCanonical(requested, canonical []requestFeed) bool {
+	if len(requested) != len(canonical) {
+		return false
+	}
+	for i := range canonical {
+		if requested[i].ID != canonical[i].ID {
+			return false
+		}
+	}
+	return true
+}
+
 type peerSession struct {
 	mu              sync.Mutex
 	id              uint64
@@ -1259,10 +1284,10 @@ func (p *peerSession) sendAccessUnit(feed *peerFeed, unit AccessUnit, duration t
 	}
 	level := feed.profileLevel
 	if level == ([3]byte{}) {
-		level = requiredH264ProfileLevelID(feed.request.ID, feed.request.Profile)
+		level = negotiatedH264ProfileLevelID
 	}
 	nals, err := parseNALs(unit.Config)
-	if err != nil || !matchesNegotiatedH264ProfileID(nals, level) {
+	if err != nil || !matchesH264SourceWithinLevel(nals, level) {
 		return errors.New("access unit SPS does not match this feed's negotiated H.264 level")
 	}
 	writeActive := func() error {

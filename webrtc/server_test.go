@@ -230,20 +230,197 @@ func TestFeedModeRequiresItsExactH264LevelInTheBoundAnswer(t *testing.T) {
 		"a=rtpmap:103 H264/90000\r\n" +
 		"a=fmtp:103 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e020\r\n"
 	feeds := []requestFeed{{ID: "ui", Profile: Primary}, {ID: "wide", Profile: Primary}}
-	if err := validateH264AnswerForFeeds(answer, feeds); err != nil {
+	if err := validateH264AnswerForFeeds(answer, feeds, [][3]byte{negotiatedH264ProfileLevelID, h264ConstrainedBaselineLevel32}); err != nil {
 		t.Fatalf("matching per-feed profile-level answer rejected: %v", err)
 	}
 	wrongRoadLevel := strings.Replace(answer, "profile-level-id=42e020", "profile-level-id=42e01f", 1)
-	if err := validateH264AnswerForFeeds(wrongRoadLevel, feeds); err == nil {
+	if err := validateH264AnswerForFeeds(wrongRoadLevel, feeds, [][3]byte{negotiatedH264ProfileLevelID, h264ConstrainedBaselineLevel32}); err == nil {
 		t.Fatal("Level 3.1 answer accepted for 1344x760@20 road primary")
 	}
 	wrongFeed := strings.Replace(answer, "a=msid:comma-mirror wide", "a=msid:comma-mirror narrow", 1)
-	if err := validateH264AnswerForFeeds(wrongFeed, feeds); err == nil {
+	if err := validateH264AnswerForFeeds(wrongFeed, feeds, [][3]byte{negotiatedH264ProfileLevelID, h264ConstrainedBaselineLevel32}); err == nil {
 		t.Fatal("cross-feed answer identity accepted")
 	}
 	if !matchesNegotiatedH264ProfileID([][]byte{{0x67, 0x42, 0xe0, 0x20}}, h264ConstrainedBaselineLevel32) ||
 		matchesNegotiatedH264ProfileID([][]byte{{0x67, 0x42, 0xe0, 0x1f}}, h264ConstrainedBaselineLevel32) {
 		t.Fatal("SPS level was not bound exactly to the selected receiver capability")
+	}
+	if !matchesH264SourceWithinLevel([][]byte{{0x67, 0x42, 0xe0, 0x1f}}, h264ConstrainedBaselineLevel32) ||
+		matchesH264SourceWithinLevel([][]byte{{0x67, 0x42, 0xe0, 0x20}}, negotiatedH264ProfileLevelID) {
+		t.Fatal("source SPS was not bounded by the negotiated decoder level")
+	}
+}
+
+func TestRoadPrimaryOfferSelectsLevelByDecoderCapability(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		feed    requestFeed
+		offered [][3]byte
+		want    [3]byte
+		ok      bool
+	}{
+		{"legacy road primary", requestFeed{ID: "wide", Profile: Primary}, [][3]byte{negotiatedH264ProfileLevelID}, negotiatedH264ProfileLevelID, true},
+		{"capable road primary", requestFeed{ID: "narrow", Profile: Primary}, [][3]byte{negotiatedH264ProfileLevelID, h264ConstrainedBaselineLevel32}, h264ConstrainedBaselineLevel32, true},
+		{"UI remains level 31", requestFeed{ID: "ui", Profile: Primary}, [][3]byte{negotiatedH264ProfileLevelID, h264ConstrainedBaselineLevel32}, negotiatedH264ProfileLevelID, true},
+		{"secondary remains level 31", requestFeed{ID: "wide", Profile: Secondary}, [][3]byte{negotiatedH264ProfileLevelID, h264ConstrainedBaselineLevel32}, negotiatedH264ProfileLevelID, true},
+		{"UI rejects level-32-only decoder", requestFeed{ID: "ui", Profile: Primary}, [][3]byte{h264ConstrainedBaselineLevel32}, [3]byte{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := profileLevelForFeedOffer(tc.feed.ID, tc.feed.Profile, tc.offered)
+			if (err == nil) != tc.ok || (tc.ok && got != tc.want) {
+				t.Fatalf("selection = %x, %v; want %x, ok=%v", got, err, tc.want, tc.ok)
+			}
+		})
+	}
+}
+
+func TestOfferedProfileCapabilitiesBindToCanonicalVideoMlines(t *testing.T) {
+	media := func(mid, payload, level string) string {
+		return "m=video 9 UDP/TLS/RTP/SAVPF " + payload + "\r\n" +
+			"c=IN IP4 0.0.0.0\r\n" + "a=mid:" + mid + "\r\n" + "a=recvonly\r\n" +
+			"a=rtpmap:" + payload + " H264/90000\r\n" +
+			"a=fmtp:" + payload + " level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=" + level + "\r\n"
+	}
+	base := "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
+	feeds := []requestFeed{{ID: "wide", Profile: Primary}, {ID: "narrow", Profile: Primary}}
+	offer := base + media("0", "116", "42e020") + media("1", "117", "42e01f")
+	levels, err := offeredH264ProfileLevels(offer, feeds)
+	if err != nil || !reflect.DeepEqual(levels, [][3]byte{h264ConstrainedBaselineLevel32, negotiatedH264ProfileLevelID}) {
+		t.Fatalf("offered levels = %x, err=%v", levels, err)
+	}
+	for name, invalid := range map[string]string{
+		"wrong direction":   strings.Replace(offer, "a=recvonly", "a=sendonly", 1),
+		"missing m-line":    base + media("0", "116", "42e01f"),
+		"unsupported level": base + media("0", "116", "42e029") + media("1", "117", "42e01f"),
+		"missing MID":       strings.Replace(offer, "a=mid:0\r\n", "", 1),
+		"duplicate MID":     strings.Replace(offer, "a=mid:1\r\n", "a=mid:0\r\n", 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := offeredH264ProfileLevels(invalid, feeds); err == nil {
+				t.Fatal("ambiguous or unsupported offer accepted")
+			}
+		})
+	}
+	canonical, err := validateFeeds(feeds)
+	if err != nil || !requestFeedsAreCanonical(feeds, canonical) {
+		t.Fatalf("canonical feed order rejected: canonical=%v err=%v", canonical, err)
+	}
+	if requestFeedsAreCanonical([]requestFeed{{ID: "narrow", Profile: Primary}, {ID: "wide", Profile: Primary}}, canonical) {
+		t.Fatal("permuted request feeds were allowed to bind capabilities to canonical m-lines")
+	}
+}
+
+func TestOfferAnswerLegacyLevel31RoadPrimaryStillDeliversRTP(t *testing.T) {
+	broker := NewBroker()
+	server := NewServer(broker)
+	defer server.Close()
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpServer := httptest.NewUnstartedServer(server.Handler())
+	httpServer.Listener = listener
+	httpServer.Start()
+	defer httpServer.Close()
+
+	feeds := []requestFeed{{ID: "wide", Profile: Primary}, {ID: "narrow", Profile: Primary}}
+	client := newH264OfferPeer(t, negotiatedH264ProfileLevelID)
+	defer client.Close()
+	for range feeds {
+		if _, err = client.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo,
+			webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gotTrack := make(chan *webrtc.TrackRemote, len(feeds))
+	client.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) { gotTrack <- track })
+	offer, err := client.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gather := webrtc.GatheringCompletePromise(client)
+	if err = client.SetLocalDescription(offer); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-gather:
+	case <-time.After(3 * time.Second):
+		t.Fatal("legacy client ICE gather timeout")
+	}
+	offered, err := offeredH264ProfileLevels(client.LocalDescription().SDP, feeds)
+	if err != nil || len(offered) != 2 || offered[0] != negotiatedH264ProfileLevelID || offered[1] != negotiatedH264ProfileLevelID {
+		t.Fatalf("legacy offer levels = %x, err=%v", offered, err)
+	}
+	body, err := json.Marshal(offerRequest{Offer: *client.LocalDescription(), Feeds: feeds})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Post(httpServer.URL+"/v1/offer", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("legacy Level 3.1 road offer returned %s", resp.Status)
+	}
+	var answer answerResponse
+	if err = json.NewDecoder(resp.Body).Decode(&answer); err != nil {
+		t.Fatal(err)
+	}
+	if err = validateH264AnswerForFeeds(answer.Answer.SDP, feeds, offered); err != nil {
+		t.Fatalf("legacy Level 3.1 road answer rejected: %v", err)
+	}
+	if err = client.SetRemoteDescription(answer.Answer); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for client.ConnectionState() != webrtc.PeerConnectionStateConnected && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if client.ConnectionState() != webrtc.PeerConnectionStateConnected {
+		t.Fatalf("legacy peer did not connect: %s", client.ConnectionState())
+	}
+	server.mu.Lock()
+	var legacyWide *peerFeed
+	for _, session := range server.peers {
+		legacyWide = session.feeds["wide"]
+		if legacyWide != nil {
+			break
+		}
+	}
+	server.mu.Unlock()
+	if legacyWide == nil || legacyWide.profileLevel != negotiatedH264ProfileLevelID {
+		t.Fatal("legacy wide session did not retain its Level 3.1 limit")
+	}
+	if err := (&peerSession{closed: make(chan struct{})}).sendAccessUnit(
+		legacyWide, testIDRAtLevel("wide", Primary, h264ConstrainedBaselineLevel32[2]), nominalFrameInterval(Primary)); err == nil {
+		t.Fatal("Level 3.2 source was accepted by the legacy Level 3.1 road session")
+	}
+	for i, feed := range feeds {
+		unit := testIDRAtLevel(feed.ID, feed.Profile, negotiatedH264ProfileLevelID[2])
+		unit.Payload = annexB([]byte{0x65, 0x88, byte(i + 21)})
+		if err = broker.Publish(unit); err != nil {
+			t.Fatalf("publish Level 3.1 %s: %v", feed.ID, err)
+		}
+	}
+	tracks := make(map[string]*webrtc.TrackRemote, len(feeds))
+	for range feeds {
+		select {
+		case track := <-gotTrack:
+			tracks[track.ID()] = track
+		case <-time.After(5 * time.Second):
+			t.Fatal("legacy road receiver track timeout")
+		}
+	}
+	for i, feed := range feeds {
+		track := tracks[feed.ID]
+		if track == nil {
+			t.Fatalf("missing legacy track %q (tracks=%v)", feed.ID, tracks)
+		}
+		packets, readErr := readRTPAccessUnit(track, 3*time.Second)
+		if readErr != nil || !hasRTPPayload(packets, []byte{0x65, 0x88, byte(i + 21)}) {
+			t.Fatalf("legacy Level 3.1 %s frame not delivered: err=%v", feed.ID, readErr)
+		}
 	}
 }
 
@@ -331,7 +508,7 @@ func newReceiverReportPeer(t *testing.T, server *Server, id uint64, deviceID, fe
 		t.Fatal(err)
 	}
 	track, err := newVideoRTPTrack(webrtc.RTPCodecCapability{
-		MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: negotiatedH264SDPFmtpLine(requiredH264ProfileLevelID(feedID, profile)),
+		MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: negotiatedH264SDPFmtpLine(negotiatedH264ProfileLevelID),
 	}, feedID)
 	if err != nil {
 		t.Fatal(err)
@@ -815,7 +992,11 @@ func TestOfferAnswerFourCanonicalTracksAndDriverRevocation(t *testing.T) {
 	if err = json.NewDecoder(resp.Body).Decode(&answer); err != nil {
 		t.Fatal(err)
 	}
-	if err = validateH264AnswerForFeeds(answer.Answer.SDP, feeds); err != nil {
+	feedLevels, levelErr := offeredH264ProfileLevels(offer.SDP, feeds)
+	if levelErr != nil {
+		t.Fatalf("could not derive offered decoder levels: %v", levelErr)
+	}
+	if err = validateH264AnswerForFeeds(answer.Answer.SDP, feeds, feedLevels); err != nil {
 		t.Fatalf("actual Pion answer does not bind per-feed constrained-baseline levels: %v", err)
 	}
 	sections := videoAnswerSectionsByMID(answer.Answer.SDP)
@@ -889,7 +1070,8 @@ func TestOfferAnswerFourCanonicalTracksAndDriverRevocation(t *testing.T) {
 		}
 		params, parseErr := parseFMTPParameters(track.Codec().SDPFmtpLine)
 		level, levelErr := parseH264ProfileLevelID(params["profile-level-id"])
-		if parseErr != nil || levelErr != nil || level != requiredH264ProfileLevelID(feed.ID, feed.Profile) {
+		wantLevel := feedLevels[i]
+		if parseErr != nil || levelErr != nil || level != wantLevel {
 			t.Fatalf("feed %s bound unexpected H.264 level %q (params=%v, parse=%v, level=%v)",
 				feed.ID, track.Codec().SDPFmtpLine, params, parseErr, levelErr)
 		}
