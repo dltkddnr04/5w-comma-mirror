@@ -9,7 +9,11 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.SurfaceTexture;
+import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.InsetDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -58,6 +62,10 @@ import javax.net.ssl.SSLPeerUnverifiedException;
 
 public class ProductViewerActivity extends Activity implements TextureView.SurfaceTextureListener {
     private static final int REQUEST_ENROLLMENT_FILE = 7401;
+    private static final int CHROME = 0xff1a1a1a;
+    private static final int CARD = 0xff262626;
+    private static final int LABEL = 0xffe8e8e8;
+    private static final int SECONDARY_LABEL = 0xffb3b3b3;
     private static final Set<String> LOCAL_DOCUMENT_PROVIDERS = new HashSet<String>(Arrays.asList(
             "com.android.externalstorage.documents", "com.android.providers.media.documents",
             "com.android.providers.downloads.documents"));
@@ -154,7 +162,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         screen.setBackgroundColor(Color.BLACK);
         rail = new LinearLayout(this);
         rail.setOrientation(LinearLayout.VERTICAL);
-        rail.setBackgroundColor(Color.rgb(24, 29, 36));
+        rail.setBackgroundColor(CHROME);
         screen.addView(rail, new FrameLayout.LayoutParams(dp(80), -1, Gravity.LEFT | Gravity.TOP));
         addIconButton(rail, IconButton.BACK, "Back", this::finish);
         addIconButton(rail, IconButton.CONNECTION, "Connection settings", this::showSettings);
@@ -163,8 +171,8 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
                 () -> setLiveThumbnails(!liveThumbnails));
         status = new TextView(this);
         status.setGravity(Gravity.CENTER);
-        status.setTextColor(Color.rgb(163, 175, 190));
-        status.setTextSize(9);
+        status.setTextColor(SECONDARY_LABEL);
+        status.setTextSize(11);
         status.setPadding(dp(2), dp(4), dp(2), dp(4));
         status.setText("Enroll sender");
         rail.addView(status, new LinearLayout.LayoutParams(-1, -2));
@@ -207,22 +215,16 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
 
     private void addFeedTile(String feed) {
         FrameLayout tile = new FrameLayout(this);
-        tile.setBackgroundColor(Color.rgb(36, 45, 55));
+        tile.setBackgroundColor(Color.BLACK);
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         tile.addView(content, new FrameLayout.LayoutParams(-1, -1));
-        TextView title = new TextView(this);
-        title.setText(FeedSelectorModel.title(feed));
-        title.setTextColor(Color.rgb(228, 234, 240));
-        title.setTextSize(12);
-        title.setGravity(Gravity.CENTER_VERTICAL);
-        title.setPadding(dp(8), 0, dp(4), 0);
-        content.addView(title, new LinearLayout.LayoutParams(-1, dp(28)));
+        addCardTitle(content, FeedSelectorModel.title(feed));
         FrameLayout previewArea = new FrameLayout(this);
-        previewArea.setBackgroundColor(Color.rgb(9, 11, 14));
+        previewArea.setBackgroundColor(Color.BLACK);
         TextView preview = new TextView(this);
         preview.setGravity(Gravity.CENTER);
-        preview.setTextColor(Color.rgb(163, 175, 190));
+        preview.setTextColor(SECONDARY_LABEL);
         preview.setTextSize(11);
         previewArea.addView(preview, new FrameLayout.LayoutParams(-1, -1));
         content.addView(previewArea, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -238,28 +240,49 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
 
     private FrameLayout createDriverUnavailableTile() {
         FrameLayout tile = new FrameLayout(this);
-        tile.setBackgroundColor(Color.rgb(36, 45, 55));
+        tile.setBackgroundColor(Color.BLACK);
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         tile.addView(content, new FrameLayout.LayoutParams(-1, -1));
-        TextView title = new TextView(this);
-        title.setText("Driver Monitoring");
-        title.setTextColor(Color.rgb(228, 234, 240));
-        title.setTextSize(12);
-        title.setGravity(Gravity.CENTER_VERTICAL);
-        title.setPadding(dp(8), 0, dp(4), 0);
-        content.addView(title, new LinearLayout.LayoutParams(-1, dp(28)));
+        addCardTitle(content, "Driver Monitoring");
         TextView unavailable = new TextView(this);
         unavailable.setGravity(Gravity.CENTER);
         unavailable.setText("Unavailable");
-        unavailable.setTextColor(Color.rgb(163, 175, 190));
+        unavailable.setTextColor(SECONDARY_LABEL);
         unavailable.setTextSize(11);
-        unavailable.setBackgroundColor(Color.rgb(9, 11, 14));
+        unavailable.setBackgroundColor(Color.BLACK);
         content.addView(unavailable, new LinearLayout.LayoutParams(-1, 0, 1));
         tile.setContentDescription("Driver Monitoring unavailable");
         tile.setClickable(false);
         tile.setFocusable(false);
         return tile;
+    }
+
+    private void addCardTitle(LinearLayout content, String text) {
+        GradientDrawable header = new GradientDrawable();
+        header.setColor(CARD);
+        float r = dp(10);
+        // Round only the header; TextureView retains its original rectangular video bounds.
+        header.setCornerRadii(new float[] {r, r, r, r, 0, 0, 0, 0});
+        TextView title = new TextView(this);
+        title.setText(text);
+        title.setTextColor(LABEL);
+        title.setTextSize(14);
+        title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        title.setSingleLine(true);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        title.setGravity(Gravity.CENTER_VERTICAL);
+        title.setPadding(dp(10), 0, dp(6), 0);
+        title.setBackground(header);
+        content.addView(title, new LinearLayout.LayoutParams(-1, dp(28)));
+    }
+
+    private InsetDrawable railButtonFill(int fill, boolean outlined) {
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(fill);
+        shape.setCornerRadius(dp(10));
+        if (outlined) shape.setStroke(dp(1), LABEL);
+        return new InsetDrawable(shape, dp(5));
     }
 
     private void applyPaneLayout() {
@@ -354,6 +377,12 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
             setFocusable(true);
             setClickable(true);
             setMinimumHeight(dp(48));
+            StateListDrawable background = new StateListDrawable();
+            background.addState(new int[] {android.R.attr.state_focused}, railButtonFill(CARD, true));
+            background.addState(new int[] {android.R.attr.state_pressed}, railButtonFill(0xff4a4a4a, false));
+            background.addState(new int[] {android.R.attr.state_activated}, railButtonFill(CARD, true));
+            background.addState(new int[0], railButtonFill(Color.TRANSPARENT, false));
+            setBackground(background);
         }
 
         @Override protected void onDraw(Canvas canvas) {
@@ -361,7 +390,7 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
             float cx = getWidth() / 2f;
             float cy = getHeight() / 2f;
             float unit = dp(1);
-            paint.setColor(isActivated() ? Color.rgb(131, 200, 170) : Color.rgb(228, 234, 240));
+            paint.setColor(LABEL);
             paint.setStrokeWidth(Math.max(1f, dp(2)));
             paint.setStrokeCap(Paint.Cap.ROUND);
             paint.setStyle(Paint.Style.STROKE);
@@ -955,8 +984,8 @@ public class ProductViewerActivity extends Activity implements TextureView.Surfa
         void mount() {
             view.setSurfaceTextureListener(this);
             shade.setGravity(Gravity.CENTER);
-            shade.setTextColor(Color.LTGRAY);
-            shade.setTextSize(10);
+            shade.setTextColor(SECONDARY_LABEL);
+            shade.setTextSize(11);
             shade.setBackgroundColor(Color.BLACK);
             shade.setText("Connecting");
             frame.setBackgroundColor(Color.BLACK);
